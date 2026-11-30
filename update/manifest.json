@@ -1,16 +1,16 @@
 {
   "schema": 1,
-  "version": "2.0.0",
-  "published": "2026-11-26",
+  "version": "2.0.2",
+  "published": "2026-11-30",
   "_doc": [
     "GitHub 是主仓库。Gitee master 保存相同的清单，供现有客户端读取。",
     "用顶层 app 段提供经过公开下载验证的程序附件。单文件需要 url、size、sha256。分片时填写整包 size、sha256 和按拼接顺序排列的 parts。",
     "发布后通过公开直链下载并核对字节数与 SHA-256，再提交清单并检查客户端能够发现更新。"
   ],
   "app": {
-    "url": "https://github.com/wuhaotian-door/transcript-lens/releases/download/v2.0.0/zhaoxi-workbench-2.0.0-r2.exe",
-    "size": 168173943,
-    "sha256": "ee30473dafd4356a869b5f5a1aad67da848e906361db3e3cb325685d35dc248f",
-    "notes": "导师自核新增大图、每轮 20 题、错题练习与按轮统计。模型中心把已安装、推荐和高级对话模型分组展示。已使用 2.0.0 的用户可退出后用安装向导覆盖安装，或手动更换单文件 EXE。"
+    "url": "https://github.com/wuhaotian-door/transcript-lens/releases/download/v2.0.2/zhaoxi-workbench-2.0.2.exe",
+    "size": 168423714,
+    "sha256": "0c54b67a0562170af4d2d3cd17b6f70adbe8f2c2fcc699f76c07a7a62be90b95",
+    "notes": "全工作台晨雾材质与低频呼吸动效；AI 界面流式「从模糊到清晰」、跨片段脱敏与锁库后停止并清屏；学生资料编辑、心理辅导与党员发展名单；切页回落到约 150ms。已安装 2.0.0 或更早版本的用户可退出后用安装向导覆盖安装，或手动替换单文件 EXE。"
   }
 }
