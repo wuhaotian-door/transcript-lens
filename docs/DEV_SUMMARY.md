@@ -2810,4 +2810,4 @@ v1.9.2 发出去之后，现场报回来四个症状。四个都不是"功能没
 - **冻结 exe 验证**：启动日志 `frozen=True · v2.0.2`；源码与 exe 的 `--selfcheck` / `--bootcheck` 均通过。
 - **D1 阶段列最终像素回归**：150% DPI 真窗口带对照组，红 2776/3528（78.7%）、金 354、白 2；卸掉 delegate 时红底归零（证明用例能真失败）。修法为 `_PartyStageCellDelegate` 自绘 + `setItemDelegateForColumn`，QSS 未动。
 - **安装与迁移实证**：全新安装、同版覆盖均 `Installation process succeeded`；1.9.9 旧档迁移生成 `backup_v1.9.9_20261130_223017`（含 `app.salt` / `session.enc` / `u_*` / `users.json`），迁移后现库 `__vault_version__="2.0.2"`，`u_*/grade_history.json.enc` 与 `students.json.enc` 留存。
-- **发布口径**：2.0.2 为**本地验收包**，**未对外发布**；对外发布动作等 human 确认。
+- **发布口径（2026-11-30 更新）**：2.0.2 已由 human 授权发布 —— GitHub 发行版 `v2.0.2`（tag 指向 `04c6ee1`）与在线清单提交 `050ed1c` 均已推送 GitHub / Gitee；两个附件经公开直链流式下载核对，字节数与 SHA-256 与上表一致。此前「本地验收包、未对外发布」的口径不再适用。
