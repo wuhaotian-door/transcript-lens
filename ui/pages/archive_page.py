@@ -31,13 +31,14 @@ from concurrent.futures import Future
 from time import monotonic
 from typing import Any
 
-from PySide6.QtCore import QSize, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QFontMetrics
+from PySide6.QtCore import QRectF, QSize, QTimer, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
     QDialogButtonBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -63,10 +64,15 @@ from core.archival import Archive, archive_key, partition, semester_rank, trend
 from core.calculator import CalculationScope
 from core.crypto_store import CryptoError, CryptoStore
 from core.database import GradeHistoryDB
+from core.party import load_party_roster
+from core.psych_counseling import PsychState, PsychStatus, load_psych_states
 from core.scholarship import list_classes
 from core.student_deletion import StudentDeletionControl, audit_student_deletion, purge_class, purge_student
 from core.user_store import load_user_json, save_user_json
 from ui.anim import make_card
+from ui.intentions import student_key
+from ui.materials import DEFAULT_STATIC_PHASE, BreathingIndicator, make_glass_card, make_page_hero
+from ui.psych_counseling_dialog import format_psych_timestamp, psych_tone_palette
 from ui.pages.analysis_page import ARCHIVE_FILE
 from ui.pages.profile_page import (
     ITEM_HEIGHT,
@@ -98,6 +104,12 @@ from ui.pages.profile_shared import (
 from ui.pages.semester_side_profile import SemesterSideProfilePage
 from ui.pages.student_overview import StudentOverviewPage
 from ui.widgets.grade_trend import GradeTrendChart
+from ui.widgets.party_badge import (
+    PARTY_BADGE_HEIGHT,
+    PartyGlowTicker,
+    badge_width,
+    paint_party_badge,
+)
 from ui.widgets.profile_reading import profile_scroll
 from ui.workers import run_async
 
@@ -123,6 +135,12 @@ DELETE_PREPARE_TIMEOUT = 8.0
 DELETE_POLL_INTERVAL_MS = 50
 _ROLE_CLASS_GROUP = Qt.ItemDataRole.UserRole + 40
 _ROLE_CLASS_NAME = Qt.ItemDataRole.UserRole + 41
+_ROLE_PSYCH_STATUS = Qt.ItemDataRole.UserRole + 42
+_ROLE_PSYCH_TONE = Qt.ItemDataRole.UserRole + 43
+_ROLE_PSYCH_NOTE = Qt.ItemDataRole.UserRole + 44
+_ROLE_PSYCH_UPDATED = Qt.ItemDataRole.UserRole + 45
+_ROLE_PARTY_STAGE = Qt.ItemDataRole.UserRole + 46
+_PSYCH_ITEM_HEIGHT = 72
 CLASS_SHORTCUTS_FILE = "profile_class_shortcuts.json.enc"
 
 
@@ -131,14 +149,26 @@ def _fmt(value: float | None, digits: int = 2) -> str:
 
 
 class _ClassRosterDelegate(StudentItemDelegate):
+    """成长档案名单 delegate：在学生条目上叠加心理状态与党员阶段标识。"""
+
+    def __init__(self, *args, phase_provider=None, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._party_phase_provider = phase_provider
+
     def sizeHint(self, option, index):  # noqa: N802 - Qt API
         if index.data(_ROLE_CLASS_GROUP):
             return QSize(0, 34)
+        psych_status = str(index.data(_ROLE_PSYCH_STATUS) or "")
+        if psych_status and psych_status != PsychStatus.UNMARKED.value:
+            return QSize(0, _PSYCH_ITEM_HEIGHT)
         return super().sizeHint(option, index)
 
     def paint(self, painter, option, index) -> None:
         if not index.data(_ROLE_CLASS_GROUP):
             super().paint(painter, option, index)
+            psych_status = str(index.data(_ROLE_PSYCH_STATUS) or "")
+            if psych_status and psych_status != PsychStatus.UNMARKED.value:
+                self._paint_psych_badge(painter, option, index, psych_status)
             return
         painter.save()
         frame = option.rect.adjusted(10, 5, -10, -2)
@@ -153,6 +183,107 @@ class _ClassRosterDelegate(StudentItemDelegate):
         painter.setPen(QColor("#FFFFFF" if selected else "#234873"))
         text = QFontMetrics(font).elidedText(str(index.data()), Qt.TextElideMode.ElideRight, frame.width() - 18)
         painter.drawText(frame.adjusted(9, 0, -9, 0), Qt.AlignmentFlag.AlignVCenter, text)
+        painter.restore()
+
+    # -- 党员阶段徽章（红底金字 + 金色呼吸光，见 ui/widgets/party_badge.py） --
+    @staticmethod
+    def _party_badge_font(option) -> QFont:
+        font = QFont(option.font)
+        base = option.font.pointSizeF()
+        if base <= 0:
+            base = 10.0
+        font.setPointSizeF(max(8.0, base - 1.5))
+        font.setBold(True)
+        return font
+
+    def _extra_right_reserve(self, index, option) -> int:
+        stage = str(index.data(_ROLE_PARTY_STAGE) or "")
+        if not stage:
+            return 0
+        return badge_width(stage, self._party_badge_font(option)) + 12
+
+    def _paint_extra(self, painter: QPainter, option, index) -> None:
+        stage = str(index.data(_ROLE_PARTY_STAGE) or "")
+        if not stage:
+            return
+        font = self._party_badge_font(option)
+        width = badge_width(stage, font)
+        badge_rect = QRectF(
+            float(option.rect.right() - 26 - width),
+            float(option.rect.top() + (option.rect.height() - PARTY_BADGE_HEIGHT) // 2),
+            float(width),
+            float(PARTY_BADGE_HEIGHT),
+        )
+        phase = DEFAULT_STATIC_PHASE
+        if callable(self._party_phase_provider):
+            try:
+                phase = float(self._party_phase_provider())
+            except Exception:  # noqa: BLE001 - 呼吸相位读取失败不该影响绘制
+                phase = DEFAULT_STATIC_PHASE
+        paint_party_badge(painter, badge_rect, stage, phase=phase, font=font)
+
+    @staticmethod
+    def _paint_psych_badge(painter: QPainter, option, index, status_text: str) -> None:
+        tone = str(index.data(_ROLE_PSYCH_TONE) or "muted")
+        dot_hex, text_hex, bg_hex, border_hex = psych_tone_palette(tone)
+        rect = option.rect
+        tx = rect.left() + 59
+        max_w = rect.right() - 16 - tx
+        if max_w < 44:
+            return
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+        badge_font = QFont(option.font)
+        base_pt = option.font.pointSizeF()
+        if base_pt <= 0:
+            base_pt = 10.0
+        badge_font.setPointSizeF(max(8.0, base_pt - 1.5))
+        badge_font.setWeight(QFont.Weight.Medium)
+        painter.setFont(badge_font)
+        metrics = QFontMetrics(badge_font)
+
+        dot_d = 6.0
+        pad_l, gap, pad_r = 7.0, 5.0, 7.0
+        text_avail = max(16, int(max_w - pad_l - dot_d - gap - pad_r))
+        shown_text = metrics.elidedText(status_text, Qt.TextElideMode.ElideRight, text_avail)
+        text_w = metrics.horizontalAdvance(shown_text)
+        badge_w = min(float(max_w), pad_l + dot_d + gap + text_w + pad_r)
+        badge_h = 18.0
+        badge_y = float(rect.top() + 47)
+        badge_rect = QRectF(float(tx), badge_y, badge_w, badge_h)
+
+        bg_color = QColor(dot_hex) if tone == "danger" else QColor(bg_hex)
+        if tone == "danger":
+            bg_color.setAlpha(26)
+        border_color = QColor(border_hex)
+        if tone == "danger":
+            border_color.setAlpha(95)
+
+        painter.setBrush(bg_color)
+        painter.setPen(QPen(border_color, 1.0))
+        painter.drawRoundedRect(badge_rect, badge_h / 2.0, badge_h / 2.0)
+
+        dot_x = badge_rect.left() + pad_l
+        dot_y = badge_rect.center().y() - dot_d / 2.0
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(dot_hex))
+        painter.drawEllipse(QRectF(dot_x, dot_y, dot_d, dot_d))
+
+        text_rect = QRectF(
+            dot_x + dot_d + gap,
+            badge_rect.top(),
+            max(10.0, badge_rect.right() - (dot_x + dot_d + gap) - pad_r + 2.0),
+            badge_h,
+        )
+        painter.setPen(QColor(text_hex))
+        painter.drawText(
+            text_rect,
+            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+            shown_text,
+        )
         painter.restore()
 
 
@@ -201,10 +332,158 @@ class ArchivePage(QWidget):
         self._show_archived = False
         self._key_by_row: dict[int, str] = {}
         self._class_by_sid: dict[str, str] = {}
+        #: ★ 学生主档里的最新姓名（按裸学号）。归档快照里的姓名是导入时的旧值，
+        #:   主档改名后若不同步，返回成长档案仍会显示旧名（#386 返工项）。
+        self._name_by_sid: dict[str, str] = {}
         self._archived_sids: set[str] = set()
+        self._psych_states: dict[str, PsychState] = {}
+        self._psych_vault_unlocked = False
+        #: 党员发展阶段（裸学号 → 阶段名），只从 core.party 读，不另立名单。
+        self._party_stage_by_sid: dict[str, str] = {}
         self._semester_page: SemesterSideProfilePage | None = None
         self._detail_stack: QStackedWidget | None = None
         self._build()
+        #: 只为 delegate 提供共享呼吸相位；名单里没有标记学生时保持 detach。
+        self._party_ticker = PartyGlowTicker(self._list.viewport(), self)
+        self._psych_poll = QTimer(self, interval=1000)
+        self._psych_poll.timeout.connect(self._check_psych_vault_state)
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().showEvent(event)
+        self.refresh_psych_states()
+        if not self._psych_poll.isActive():
+            self._psych_poll.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if self._psych_poll.isActive():
+            self._psych_poll.stop()
+        super().hideEvent(event)
+
+    def _check_psych_vault_state(self) -> None:
+        unlocked = bool(self.vault is not None and self.vault.unlocked)
+        if unlocked != self._psych_vault_unlocked:
+            self.refresh_psych_states()
+
+    # -- 党员发展阶段（唯一真源：core.party） ------------------------------
+    def _party_phase(self) -> float:
+        ticker = getattr(self, "_party_ticker", None)
+        return ticker.phase if ticker is not None else DEFAULT_STATIC_PHASE
+
+    def _load_party_stages(self) -> dict[str, str]:
+        """读出在册学生的党员阶段（裸学号 → 阶段名）。
+
+        ★ 只调 :func:`core.party.load_party_roster`，**不在档案页另存名单**。
+        """
+        if not self._username:
+            return {}
+        try:
+            members = load_party_roster(self._store, self._username)
+        except Exception:  # noqa: BLE001 - 读不到只影响标识，不该拦截档案页
+            logger.warning("读取党员发展阶段失败", exc_info=True)
+            return {}
+        return {
+            member.student_id: member.stage
+            for member in members
+            if member.student_id and member.stage
+        }
+
+    def _sync_party_ticker(self) -> None:
+        ticker = getattr(self, "_party_ticker", None)
+        if ticker is None:
+            return
+        if any(self._party_stage_by_sid.values()):
+            ticker.attach()
+        else:
+            ticker.detach()
+
+    def _load_psych_states_map(self, keys: list[str] | None = None) -> dict[str, PsychState]:
+        unlocked = bool(self.vault is not None and self.vault.unlocked)
+        self._psych_vault_unlocked = unlocked
+        if not unlocked:
+            return {}
+        if keys is None:
+            keys = []
+            for i in range(self._list.count()):
+                item = self._list.item(i)
+                if item.data(_ROLE_CLASS_GROUP):
+                    continue
+                sid = _bare_sid(item.data(_ROLE_ID))
+                if sid:
+                    keys.append(student_key(sid, str(item.data(_ROLE_NAME) or "")))
+        if not keys:
+            return {}
+        try:
+            return load_psych_states(self.vault, keys)
+        except Exception:  # noqa: BLE001
+            logger.warning("读取成长档案心理状态失败", exc_info=True)
+            return {}
+
+    @staticmethod
+    def _format_roster_tooltip(label_text: str, class_title: str, state: PsychState | None) -> str:
+        lines = [label_text, class_title]
+        if state is not None and (state.status != PsychStatus.UNMARKED or state.note or state.updated_at):
+            lines.append(f"心理状态：{state.status.value}")
+            lines.append(f"备注：{state.note if state.note else '无'}")
+            stamp = format_psych_timestamp(state.updated_at)
+            lines.append(f"更新时间：{stamp if stamp else '暂无'}")
+        return "\n".join(lines)
+
+    @classmethod
+    def _apply_psych_to_item(
+        cls,
+        item: QListWidgetItem,
+        label_text: str,
+        class_title: str,
+        state: PsychState | None,
+    ) -> bool:
+        is_marked = state is not None and state.status != PsychStatus.UNMARKED
+        status_text = state.status.value if is_marked else ""
+        tone = state.tone if is_marked else ""
+        note = state.note if state is not None else ""
+        updated = state.updated_at if state is not None else ""
+        target_height = _PSYCH_ITEM_HEIGHT if is_marked else ITEM_HEIGHT
+        tooltip = cls._format_roster_tooltip(label_text, class_title, state)
+        party_stage = str(item.data(_ROLE_PARTY_STAGE) or "")
+        if party_stage:
+            tooltip = f"{tooltip}\n党员发展阶段：{party_stage}"
+
+        changed = (
+            item.data(_ROLE_PSYCH_STATUS) != status_text
+            or item.data(_ROLE_PSYCH_TONE) != tone
+            or item.data(_ROLE_PSYCH_NOTE) != note
+            or item.data(_ROLE_PSYCH_UPDATED) != updated
+            or item.sizeHint().height() != target_height
+            or item.toolTip() != tooltip
+        )
+        if not changed:
+            return False
+
+        item.setData(_ROLE_PSYCH_STATUS, status_text)
+        item.setData(_ROLE_PSYCH_TONE, tone)
+        item.setData(_ROLE_PSYCH_NOTE, note)
+        item.setData(_ROLE_PSYCH_UPDATED, updated)
+        item.setSizeHint(QSize(0, target_height))
+        item.setToolTip(tooltip)
+        return True
+
+    def refresh_psych_states(self) -> None:
+        """同步加密敏感资料库中的心理状态到成长档案名单。"""
+        self._psych_states = self._load_psych_states_map()
+        any_changed = False
+        for i in range(self._list.count()):
+            item = self._list.item(i)
+            if item.data(_ROLE_CLASS_GROUP):
+                continue
+            sid = _bare_sid(item.data(_ROLE_ID))
+            name = str(item.data(_ROLE_NAME) or "")
+            klass = str(item.data(_ROLE_CLASS_NAME) or "") or "未填写班级"
+            label_text = f"{name}（{sid}）" if sid else name
+            state = self._psych_states.get(student_key(sid, name)) if sid else None
+            if self._apply_psych_to_item(item, label_text, klass, state):
+                any_changed = True
+        if any_changed:
+            self._list.doItemsLayout()
+            self._list.viewport().update()
 
     # ---------------------------------------------------------------- 外部
     def set_user(self, username: str) -> None:
@@ -230,6 +509,7 @@ class ArchivePage(QWidget):
         """
         self._archive = None
         self._class_by_sid.clear()
+        self._name_by_sid.clear()
         self._archived_sids.clear()
         if self._username:
             payload = load_user_json(self._store, self._username, ARCHIVE_FILE)
@@ -248,6 +528,23 @@ class ArchivePage(QWidget):
                     _bare_sid(r.student_id): r.class_name.strip()
                     for r in records
                 })
+                self._name_by_sid.update({
+                    _bare_sid(r.student_id): str(r.name or "").strip()
+                    for r in records if _bare_sid(r.student_id) and str(r.name or "").strip()
+                })
+                # ★ 把主档最新姓名写回归档快照：档案页详情、个人侧写与下次导入
+                #   都读这份快照，只改列表显示的话别处仍是旧名（#386 返工项）。
+                renamed = False
+                for student in self._archive.students.values() if self._archive else ():
+                    student_sid = _bare_sid(student.student_id)
+                    latest = self._name_by_sid.get(student_sid)
+                    if latest and latest != student.student:
+                        student.student = latest
+                        for record in student.records:
+                            record.student = latest
+                        renamed = True
+                if renamed:
+                    self._save_archive()
                 if records and self._archive is None:
                     self._archive = Archive()
                 if self._archive is not None:
@@ -319,12 +616,29 @@ class ArchivePage(QWidget):
     # ---------------------------------------------------------------- 搭界面
     def _build(self) -> None:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(22, 20, 22, 20)
+        outer.setContentsMargins(22, 18, 22, 18)
         outer.setSpacing(14)
 
-        self._archive_title = QLabel("📈  成长档案")
-        self._archive_title.setObjectName("H1")
-        outer.addWidget(self._archive_title)
+        self._archive_hero = make_page_hero()
+        hero_row = QHBoxLayout(self._archive_hero)
+        hero_row.setContentsMargins(20, 14, 20, 14)
+        hero_row.setSpacing(12)
+        hero_col = QVBoxLayout()
+        hero_col.setSpacing(3)
+        title_line = QHBoxLayout()
+        title_line.setSpacing(8)
+        title_line.addWidget(BreathingIndicator("primary", size=11))
+        self._archive_title = QLabel("成长档案")
+        self._archive_title.setObjectName("PageHeroTitle")
+        title_line.addWidget(self._archive_title)
+        title_line.addStretch(1)
+        hero_col.addLayout(title_line)
+        hero_sub = QLabel("按班级管理在册学生、跟踪多学期成长轨迹与 AI 专属侧写")
+        hero_sub.setObjectName("PageHeroSub")
+        hero_sub.setWordWrap(True)
+        hero_col.addWidget(hero_sub)
+        hero_row.addLayout(hero_col, 1)
+        outer.addWidget(self._archive_hero)
 
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
@@ -335,7 +649,7 @@ class ArchivePage(QWidget):
         outer.addLayout(body, 1)
 
     def _build_list_pane(self) -> QFrame:
-        card = make_card()
+        card = make_glass_card(object_name="Card", reveal=True, tone="primary")
         card.setFixedWidth(LIST_WIDTH)
         box = QVBoxLayout(card)
         box.setContentsMargins(0, 0, 0, 0)
@@ -368,12 +682,14 @@ class ArchivePage(QWidget):
 
         self._list = QListWidget()
         self._list.setObjectName("StudentList")
-        self._list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+        self._list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerItem)
         self._list.setMouseTracking(True)
         self._list.viewport().setMouseTracking(True)
         self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._list.setFrameShape(QFrame.Shape.NoFrame)
-        self._list.setItemDelegate(_ClassRosterDelegate(self._list))
+        self._list.setItemDelegate(
+            _ClassRosterDelegate(self._list, phase_provider=self._party_phase)
+        )
         self._list.itemClicked.connect(self._on_item_clicked)
         self._list.currentItemChanged.connect(self._on_current_item_changed)
         self._list.itemActivated.connect(self._open_details_from_item)
@@ -391,44 +707,44 @@ class ArchivePage(QWidget):
         self._note.setContentsMargins(14, 8, 14, 10)
         box.addWidget(self._note)
 
-        buttons = QHBoxLayout()
-        buttons.setContentsMargins(14, 6, 14, 12)
-        buttons.setSpacing(6)
+        actions_grid = QGridLayout()
+        actions_grid.setContentsMargins(14, 6, 14, 12)
+        actions_grid.setSpacing(6)
+        actions_grid.setColumnStretch(0, 1)
+        actions_grid.setColumnStretch(1, 1)
+
         self._new_btn = QPushButton("新建")
         self._new_btn.setObjectName("Ghost")
         self._new_btn.setMinimumHeight(32)
         self._new_btn.clicked.connect(self._open_new_student)
-        buttons.addWidget(self._new_btn)
+        actions_grid.addWidget(self._new_btn, 0, 0)
 
         self._edit_btn = QPushButton("编辑")
         self._edit_btn.setObjectName("Ghost")
         self._edit_btn.setMinimumHeight(32)
         self._edit_btn.setEnabled(False)
         self._edit_btn.clicked.connect(self._open_edit_student)
-        buttons.addWidget(self._edit_btn)
+        actions_grid.addWidget(self._edit_btn, 0, 1)
 
         self._delete_btn = QPushButton("删除")
         self._delete_btn.setObjectName("RowAction")
         self._delete_btn.setMinimumHeight(32)
         self._delete_btn.setEnabled(False)
         self._delete_btn.clicked.connect(self._delete_student)
-        buttons.addWidget(self._delete_btn)
-        box.addLayout(buttons)
+        actions_grid.addWidget(self._delete_btn, 1, 0)
 
-        shortcuts = QHBoxLayout()
-        shortcuts.setContentsMargins(14, 0, 14, 12)
         self._class_shortcuts = QToolButton()
         self._class_shortcuts.setObjectName("ClassShortcuts")
         self._class_shortcuts.setText("快捷班级")
         self._class_shortcuts.setToolTip("展开班级堆叠，定位或编辑快捷班级")
         self._class_shortcuts.setMinimumHeight(32)
+        self._class_shortcuts.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._class_shortcuts.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self._class_menu = QMenu(self._class_shortcuts)
         self._class_menu.aboutToShow.connect(self._rebuild_class_menu)
         self._class_shortcuts.setMenu(self._class_menu)
-        shortcuts.addWidget(self._class_shortcuts)
-        shortcuts.addStretch()
-        box.addLayout(shortcuts)
+        actions_grid.addWidget(self._class_shortcuts, 1, 1)
+        box.addLayout(actions_grid)
         return card
 
     def _class_names(self) -> list[str]:
@@ -586,46 +902,51 @@ class ArchivePage(QWidget):
         return self._detail_stack
 
     def _on_detail_page_changed(self, index: int) -> None:
+        self._archive_hero.setVisible(index == 0)
         self._archive_title.setVisible(index == 0)
         self._list_panel.setVisible(index == 0)
 
     def _build_portrait_card(self) -> QFrame:
-        card = make_card()
-        box = QHBoxLayout(card)
+        card = make_glass_card(object_name="Card", reveal=True, tone="primary")
+        box = QVBoxLayout(card)
         box.setContentsMargins(20, 16, 20, 16)
-        box.setSpacing(12)
+        box.setSpacing(8)
 
+        top = QHBoxLayout()
+        top.setSpacing(10)
         self._who = QLabel("—")
         self._who.setObjectName("H2")
         self._who.setWordWrap(True)
-        box.addWidget(self._who)
-
-        self._cumulative = QLabel("—")
-        self._cumulative.setObjectName("H1")
-        box.addWidget(self._cumulative)
-
-        self._cum_sub = QLabel("")
-        self._cum_sub.setObjectName("Muted")
-        self._cum_sub.setWordWrap(True)
-        box.addWidget(self._cum_sub)
-
-        box.addStretch(1)
+        top.addWidget(self._who, 1)
 
         self._delta_tag = QLabel("—")
         self._delta_tag.setObjectName("TagGray")
-        box.addWidget(self._delta_tag)
+        top.addWidget(self._delta_tag)
 
         self._profile_btn = QPushButton("🎯  个人专属侧写")
         self._profile_btn.setObjectName("Ghost")
         self._profile_btn.setMinimumHeight(32)
         self._profile_btn.setToolTip("查看全部已导入学期的总览")
         self._profile_btn.clicked.connect(self.open_current_profile)
-        box.addWidget(self._profile_btn)
+        top.addWidget(self._profile_btn)
+        box.addLayout(top)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(14)
+        self._cumulative = QLabel("—")
+        self._cumulative.setObjectName("H1")
+        bottom.addWidget(self._cumulative)
+
+        self._cum_sub = QLabel("")
+        self._cum_sub.setObjectName("Muted")
+        self._cum_sub.setWordWrap(True)
+        bottom.addWidget(self._cum_sub, 1)
+        box.addLayout(bottom)
 
         return card
 
     def _build_timeline_card(self) -> QFrame:
-        card = make_card()
+        card = make_glass_card(object_name="Card", reveal=True, tone="verification")
         box = QVBoxLayout(card)
         box.setContentsMargins(20, 16, 20, 16)
         box.setSpacing(10)
@@ -659,7 +980,7 @@ class ArchivePage(QWidget):
         return card
 
     def _build_partition_card(self) -> QFrame:
-        card = make_card()
+        card = make_glass_card(object_name="Card", reveal=True, tone="amber")
         box = QVBoxLayout(card)
         box.setContentsMargins(20, 16, 20, 16)
         box.setSpacing(8)
@@ -686,18 +1007,32 @@ class ArchivePage(QWidget):
         return card
 
     # ---------------------------------------------------------------- 名单
+    def _display_name(self, student: Any) -> str:
+        """优先用学生主档里的最新姓名 —— 归档快照里的姓名是导入时的旧值。"""
+        sid = _bare_sid(getattr(student, "student_id", ""))
+        if sid:
+            name = self._name_by_sid.get(sid)
+            if name:
+                return name
+        return str(getattr(student, "student", "") or "")
+
     def _fill_list(self) -> None:
         blocked = self._list.blockSignals(True)
         self._list.clear()
         self._key_by_row = {}
+        self._party_stage_by_sid = self._load_party_stages()
         students = self._archive.students.values() if self._archive else ()
         search_text = self._search.text().strip()
         self._show_archived = search_text.startswith(ARCHIVED_SEARCH_TEXT)
         by_class: dict[str, list[Any]] = {}
+        psych_keys: list[str] = []
         for student in students:
             sid = _bare_sid(student.student_id)
             if (sid in self._archived_sids) == self._show_archived:
                 by_class.setdefault(self._class_by_sid.get(sid, ""), []).append(student)
+                if sid:
+                    psych_keys.append(student_key(sid, self._display_name(student)))
+        self._psych_states = self._load_psych_states_map(psych_keys)
 
         for klass in sorted(by_class, key=lambda value: (not value, value.casefold())):
             title = klass or "未填写班级"
@@ -707,23 +1042,32 @@ class ArchivePage(QWidget):
             heading.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
             heading.setToolTip(title)
             self._list.addItem(heading)
-            for student in sorted(by_class[klass], key=lambda s: student_order_key(s.student_id, s.student)):
+            for student in sorted(
+                by_class[klass],
+                key=lambda s: student_order_key(s.student_id, self._display_name(s)),
+            ):
                 row = self._list.count()
-                label = (f"{student.student}（{student.student_id}）"
-                         if student.student_id else student.student)
+                display = self._display_name(student)
+                label = (f"{display}（{student.student_id}）"
+                         if student.student_id else display)
                 item = QListWidgetItem(label)
                 item.setData(_ROLE_INDEX, row)
                 item.setData(_ROLE_CLASS_NAME, klass)
-                item.setData(_ROLE_NAME, student.student)
+                item.setData(_ROLE_NAME, display)
                 item.setData(_ROLE_ID, student.student_id)
                 item.setData(_ROLE_HAS_ID, bool(student.student_id))
                 item.setData(_ROLE_LEVEL, "danger" if student.failed_total else "")
-                item.setData(_ROLE_SEED, student.student_id or student.student)
+                item.setData(_ROLE_SEED, student.student_id or display)
+                bare_sid = _bare_sid(student.student_id)
+                item.setData(_ROLE_PARTY_STAGE, self._party_stage_by_sid.get(bare_sid, ""))
+                state = self._psych_states.get(student_key(bare_sid, display)) if bare_sid else None
                 item.setSizeHint(QSize(0, ITEM_HEIGHT))
                 item.setToolTip(f"{label}\n{title}")
+                self._apply_psych_to_item(item, label, title, state)
                 self._list.addItem(item)
                 self._key_by_row[row] = student.key
         self._list.blockSignals(blocked)
+        self._sync_party_ticker()
 
         count = self.student_count
         self._class_shortcuts.setEnabled(bool(self._class_names()))
@@ -834,14 +1178,15 @@ class ArchivePage(QWidget):
         self._empty.hide()
         self._body.show()
 
-        label = (f"{student.student}（{student.student_id}）"
-                 if student.student_id else student.student)
+        display = self._display_name(student)
+        label = (f"{display}（{student.student_id}）"
+                 if student.student_id else display)
         record = self._book.get(student.student_id) if self._book and student.student_id else None
         self._who.setText(f"{label} · {record.gender}" if record and record.gender else label)
         self._cumulative.setText(_fmt(student.cumulative_average))
         self._cum_sub.setText(
-            f"{len(student.terms)} 个学期　·　{len(student.records)} 条记录　·　"
-            f"挂科 {student.failed_total} 门　·　缺考 {student.absent_total} 门"
+            f"{len(student.terms)} 个学期　{len(student.records)} 条记录　"
+            f"挂科 {student.failed_total} 门　缺考 {student.absent_total} 门"
         )
 
         info = trend(student, ARCHIVE_SCOPE)
@@ -887,7 +1232,7 @@ class ArchivePage(QWidget):
         series = info.get("series") or []
         self._grade_trend.set_series((str(point.get("term") or "未标注学期"), point.get("average"))
                                      for point in series)
-        self._timeline_scroll.setFixedHeight(min(330, max(84, 48 * len(series) + 12)))
+        self._timeline_scroll.setFixedHeight(min(340, max(92, 56 * len(series) + 12)))
         self._timeline_scroll.verticalScrollBar().setValue(0)
         if not series:
             hint = QLabel("这个学生还没有可显示的学期记录。")
@@ -981,10 +1326,10 @@ class ArchivePage(QWidget):
         if average is not None and hi > lo:
             bar = QFrame()
             bar.setFixedHeight(6)
-            bar.setMinimumWidth(40)
-            bar.setMaximumWidth(220)
+            bar.setMinimumWidth(32)
+            bar.setMaximumWidth(140)
             ratio = (float(average) - lo) / (hi - lo) if hi > lo else 1.0
-            bar.setFixedWidth(int(40 + ratio * 180))
+            bar.setFixedWidth(int(32 + ratio * 108))
             color = _UP_COLOR if float(average) >= (lo + hi) / 2 else "#94A3B8"
             bar.setStyleSheet(f"background:{color}; border-radius:3px;")
             inner.addWidget(bar)
@@ -1010,7 +1355,9 @@ class ArchivePage(QWidget):
 
         side_btn = QPushButton("学期侧写")
         side_btn.setObjectName("Ghost")
-        side_btn.setMinimumHeight(28)
+        side_btn.setMinimumHeight(32)
+        side_btn.setMinimumWidth(98)
+        side_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         term_name = str(point["term"])
         side_btn.setToolTip(f"查看 {term_name} 的个人专属侧写")
         side_btn.clicked.connect(

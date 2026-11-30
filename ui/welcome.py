@@ -48,9 +48,9 @@ from PySide6.QtWidgets import (
 )
 
 from core.version import CURRENT_VERSION
-from ui.anim import window_fade
-from ui.frameless import SHADOW_MARGIN, SHADOW_BLUR, apply_frameless
-from ui.anim import apply_shadow
+from ui.anim import apply_shadow, window_fade
+from ui.frameless import SHADOW_BLUR, SHADOW_MARGIN, apply_frameless
+from ui.materials import AmbientSurfaceFrame, BreathingIndicator
 
 __all__ = [
     "FADE_MS",
@@ -147,9 +147,7 @@ class WelcomeWindow(QWidget):
         outer.setContentsMargins(
             SHADOW_MARGIN, SHADOW_MARGIN, SHADOW_MARGIN, SHADOW_MARGIN
         )
-        card = QFrame()
-        card.setObjectName("WelcomeCard")
-        card.setFrameShape(QFrame.Shape.NoFrame)
+        card = AmbientSurfaceFrame("welcome", object_name="WelcomeCard")
         apply_shadow(card, blur=SHADOW_BLUR + 9, dy=4, alpha=60)
         outer.addWidget(card)
 
@@ -182,6 +180,9 @@ class WelcomeWindow(QWidget):
         bottom = QHBoxLayout()
         bottom.setContentsMargins(0, 0, 0, 0)
         bottom.setSpacing(8)
+
+        self._indicator = BreathingIndicator("amber", size=11)
+        bottom.addWidget(self._indicator)
 
         hint = QLabel("正在进入朝夕工作台…")
         hint.setObjectName("WelcomeHint")

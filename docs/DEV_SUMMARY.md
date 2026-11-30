@@ -11,8 +11,8 @@
 > `SGMS_v1.7_Dev_Charter.md`、`SGMS_v1.8_Dev_Charter.md`、
 > `ACTIVATION_REMOVAL.md`。文末第 20 节有旧引用对照表。
 >
-> 对应版本：**v1.9.4**（`core/version.py` 的 `CURRENT_VERSION`）
-> 最后更新：2026-11-10
+> 对应版本：**v2.0.2**（`core/version.py` 的 `CURRENT_VERSION`）
+> 最后更新：2026-11-30
 
 ---
 
@@ -29,37 +29,35 @@
 | `docs/UPDATE_GUIDE.md` | **辅导员**（使用者） | 用户遇到"更新/数据在哪/出问题"时 | 数据目录在哪、更新三步、10 条 FAQ |
 | `docs/DISTRIBUTION.md` | **维护者** | **发版时** | 发版 SOP 六步、发行版描述格式、排错顺序 |
 
-### 0.2 `docs/` 只允许这三个文件
+### 0.2 `docs/` 只允许白名单文件
 
 被删掉的 5 份旧文档里，4 份是互相取代的规格（v1.3 Spec + v1.6 / v1.7 / v1.8
 三份 charter：v1.3 被 v1.6 取代、v1.6 被 v1.7 取代、v1.7 被 v1.8 取代），
 越堆越多、说法互相打架。
-**不许再新增开发文档** —— 新知识写进本文或 `AGENTS.md`。
+**不许再新增白名单之外的开发文档** —— 当前 `docs/` 白名单共 6 份，以 `main.DOCS_WHITELIST` 为准（`DEV_SUMMARY.md`、`UPDATE_GUIDE.md`、`DISTRIBUTION.md`、`RELEASE_SOP.md`、`SGMS_v1.9.2_Dev_Charter.md`、`朝夕工作台2.0-开发需求文档.md`）；新知识写进本文或 `AGENTS.md`。
 
 `main._docs_gate_report()` 在 `--selfcheck` 里盯着这件事：`docs/` 下出现
 白名单之外的文件就 FAIL；哪份文档提到已删除的旧文档名也 FAIL。
 
 ### 0.3 现在项目到哪一步了
 
-**v1.8 / v1.8.1 / v1.8.2 已发布**（v1.8.2 把 5 份开发文档合并成本文，提交 `e2d7edd`）。
+**v2.0.0（含 r2 修订）已公开发布**（2.0.0 r2 源码提交 `d27ba90`，在线更新清单同步提交 `0b4a14f`，详见 §三十二与[朝夕工作台 2.0 开发契约](朝夕工作台2.0-开发需求文档.md)）。
 
-**v1.9 的功能已在工作区完成**，三件事 + 一个 Bug 修复：
+v1.9 系列及 2.0.0 历次版本已完成以下主要能力：
 
 | 项 | 落地位置 |
 |---|---|
 | 解析器表格干扰 Bug（统计列 / 末尾汇总行 / 大标题） | `core/parser.py`（唯一一次解冻，见 §7.4、§13.6） |
 | 批量导入德育分 | `core/import_workers.py` + `ui/moral_import_dialog.py` + 奖学金页按钮（§二十一） |
-| AI 模型中心 | `core/ai/model_registry.py` + `ui/model_center_dialog.py` + 设置页入口（§八） |
+| AI 模型中心与辅助模型分组 | `core/ai/model_registry.py` + `ui/model_center_dialog.py` + `ui/pages/model_center_page.py` |
 | 更新器改走 `update/manifest.json` | `core/updater.py`（§6.3） |
+| 朝夕工作台 2.0.0 全套能力（工作台、三路导入、敏感库、导师自核、规章 RAG、照片匹配） | `core/sensitive_vault.py`、`core/student_import.py`、`core/knowledge.py`、`core/photo_matching.py`、`ui/pages/`（§三十二） |
+| 2.0.2 验收期迭代（对话回车、悬停零抖动、双边气泡、看板重排、党员发展占位、心理辅导） | `ui/widgets/chat_bubbles.py`、`ui/pages/party_page.py`、`core/psych_counseling.py`、`ui/psych_counseling_dialog.py`（§32.5） |
 
-★ **2026-10-10 起按 `v1.8.1` 发版**（对应提交 `e3b6e75`，标签 `1.8.1`）：
-程序版本号 `CURRENT_VERSION` 从 `"1.8"` 升到 `"1.8.1"` —— 这是**发版需要**
-（更新检查靠版本号比大小，清单版本必须大于用户手上的版本），
-不是数据结构变化；迁移链相应补了 `("1.8", "1.8.1")` 一跳空迁移。
-理由与判据见 §16.5，闸门在 `tests/test_version_migration.py`。
+★ **升版本必须补迁移跳**（闸门在 `tests/test_version_migration.py`）：
+程序版本号 `CURRENT_VERSION` 每次递增，都必须在 `core/migrator.py` 的 `_STEPS` 中补齐对应迁移跳，以免已安装用户启动或在线更新时缺少迁移路径。
 
-**v1.9 之后没有待办功能**，只有第 17 节的已知限制（都是"记录在案、暂不修"
-的类型）。下一个版本要做什么，先问 Owner。
+后续开发（如 v2.0.1 维护版与进校部署前校准/压测）先以[朝夕工作台 2.0 开发契约](朝夕工作台2.0-开发需求文档.md)对照核查并确认范围。
 
 ---
 
@@ -176,10 +174,10 @@ PySide6 6.9.2 · PyInstaller 6.22.2。
 | 位置 | 显示内容 | 来源 |
 |---|---|---|
 | 欢迎页 | "早上好，{用户名}" + 版本号小字 | `CURRENT_VERSION` |
-| 登录窗口标题 | "成绩单透镜 v{CURRENT_VERSION}" | `CURRENT_VERSION` |
-| 设置页"关于" | "成绩单透镜 v{CURRENT_VERSION}" | `CURRENT_VERSION` |
+| 登录窗口标题 | "朝夕工作台 v{CURRENT_VERSION}" | `CURRENT_VERSION` |
+| 设置页"关于" | "朝夕工作台 v{CURRENT_VERSION}" | `CURRENT_VERSION` |
 | 个人中心"关于" | 版本行 | `CURRENT_VERSION` |
-| 更新弹窗 | "发现新版本 v{X}" | Gitee API |
+| 更新弹窗 | "发现新版本 v{X}" | Gitee / GitHub 清单 |
 
 ### 5.2 修掉的旧 bug
 
@@ -530,6 +528,9 @@ Windows 分发版在开屏前检查内置依赖和数据目录。可选 AI 组�
 ### 10.3 切页
 
 - `QStackedWidget` + `QPropertyAnimation`；目标 **≤150ms**，现在 ~137ms
+  （2.0.2 晨雾材质与呼吸动效上线后另测一组：Windows 原生 150% DPI、窗口 1268×808、
+  开呼吸、无探针，全页循环中位 ~146–154ms，验收门槛 ≤165ms，见 §32.4。两组测试条件
+  不同，数字不能直接比较）
 - `FADE_OUT_MS = 0` / `FADE_IN_MS = 130`（淡出 180→0 是性能上最划算的一刀）
 - 切页锁 + **看门狗 1500ms** 强制作废（`LOCK_TIMEOUT_MS`），
   看门狗必须把页面**落到位**，不是只解锁
@@ -850,9 +851,9 @@ v1.9 第二阶段补完**模型中心增强**（负载指示 / 卸载 / 复制�
 | 1 | `parser` 把「专业选修」归到**限选** | 历史遗留，改动会动封板的 `parser`；行为门只保证"选修不归入限选"这条底线 |
 | 2 | **分数 > 100** 会被静默排除出加权分母，但仍在 `course_scores` 里；特等判定用 `score is not None`，所以 101 分的笔误会**达标** | 修它要改 `calculator.py`（铁律 1 封板）。UI 层已有一道拦截，但数据层没修 |
 | 3 | 欢迎页 1.5s 是**文档定义值**，不是性能结论 | 要动先问，不要凭手感调 |
-| 4 | AI 模型下下来了但**没有推理引擎** | v1.8 的范围只到"下载 + 认出来"，"评估"会诚实地说"未配置推理引擎" |
+| 4 | AI 本地模型推理与云端适配 | 本地 `llama-cpp-python` 推理后端已在 v1.9.5+ 接入，支持一键安装或跳过；云端大模型适配器仍保留骨架 |
 | 5 | 云端大模型是**骨架**，未实装 | 同上 |
-| 6 | 4.0 GPA 换算**只有接口**，没有实现 | v1.3 就定为 v2 范围 |
+| 6 | 4.0 GPA 换算已实装（v1.9.7+） | 设置页提供六套预设与最多十套自定义分档/线性方案，详见个人中心与侧写页联动 |
 | 7 | `/releases/latest` 在仓库没有发行版时返回 **404** | **不是故障**，是 Gitee 的正常行为；程序会照实说 |
 
 ---
@@ -2590,3 +2591,223 @@ v1.9.2 发出去之后，现场报回来四个症状。四个都不是"功能没
 
 
 学校规章导入和编辑校验标题、来源、学校及学年。生效、截止日期通过日历选择，截止可选「至今」。同内容文件再次导入需确认覆盖。资料管理搜索包括标题、学校、来源和正文。模型中心按独立模型组显示下载进度、安装状态和卸载操作。
+
+### 32.2 导师自核修订与模型中心分组（2.0.0 r2）
+
+- 导师自核（提交 `d27ba90`）：放大题图，选照片改为两行两列；「看照片选名字」「看名字选照片」每轮 20 题，实时显示题号与答对数；新增按班级错题练习、按轮统计及逐题明细（轮次加密保存在 `sensitive/practice/`，只引用学生敏感资料中的随机标记），中途退出保留已答题。
+- 模型中心：将已安装、推荐和高级对话模型分组展示，修复卡片错列与重叠，集中底部下载操作；语义检索与照片匹配模型归入「辅助模型」，AI 配置保留独立标签页。
+- 在线清单同步（提交 `0b4a14f`）：`update/manifest.json` 切换至公开校验通过的 2.0.0 r2 修订包；由于在线更新按版本号比较，同版本 2.0.0 用户需退出应用后通过安装向导覆盖或替换单文件 EXE。
+
+### 32.3 2.0.1 维护版
+
+- 版本升级与迁移链：`core/version.py` 升至 `2.0.1`，`core/migrator.py` 新增 `("2.0.0", "2.0.1", _lift_2_0_0_to_2_0_1)` 空迁移跳。
+- 导入后刷新数据流（FR-09）：新增 `ui/data_bus.py`（`DataBus`），`ui/pages/analysis_page.py` 拆出 `ImportCommit` / `CommitOutcome` / `commit_grade_import()` 放到后台线程落盘，主窗 `ui/main_window.py` 在提交完成后接收一次 `data_changed`，奖学金页立即刷新，非当前页（成长档案、导师自核、工作台）延迟到切入时刷新；保存期间禁止清库并在关闭窗口时询问确认。
+- 谈话记录与人工总结（FR-06 / FR-07）：新增 `core/student_notes.py`，`ui/pages/student_details.py` 谈话弹窗支持日历时间选择（不晚于当前 5 分钟）、方式下拉、地点、参与人、多选主题标签与后续跟进，时间线支持按方式/主题筛选；人工总结支持 2 秒防抖自动草稿、最近 5 个历史版本查看与二次确认恢复；复制完整电话后 60 秒自动清空剪贴板。
+- 隐私与安全设置（FR-10 / §9.6）：`core/sensitive_vault.py` 新增 `privacy_settings.json.enc` 持久化自动锁定时间（5/10/30 分钟，清数据时保留），`ui/pages/settings_page.py` 新增「隐私与安全」卡片支持状态实时显示、立即锁定与自动锁定配置；同步清理 `analysis_page.py`、`scholarship_page.py`、`review_dialog.py` 中的 Qt `setTextAlignment(int(...))` 过时警告。
+
+### 32.4 2.0.2 全工作台晨雾高级材质、呼吸动效与 AI 流式清晰化版
+
+- **版本升级与迁移链**：`core/version.py` 维持 `2.0.2`，`core/migrator.py` 新增 `("2.0.1", "2.0.2", _lift_2_0_1_to_2_0_2)` 空迁移跳，老库（1.0~2.0.1）升级前仍自动完整备份；`main.py` 的 `CHECK_MODULES` 注册 `ui.materials` 纳入源码与打包双自检。
+- **晨雾高级材质与低频呼吸动效体系（`ui/materials.py`）**：
+  - **设计约束**：模块 import 零副作用（不预建定时器、不在登录前读盘）；所有材质、光斑、光点、鼠标跟随微光与 AI 流式聚焦柔雾均走纯 `QPainter` 自绘、透明无交互覆盖层或 `ExtraSelection` 实现，绝不使用 `QGraphicsOpacityEffect`、绝不占用 `graphicsEffect` 槽位，与卡片真阴影及 `StackSwitcher` 的 `_PageCover` 切页幕布完全共存。
+  - **`BreathingClock`**：全局共享单一低频时钟（约 20fps / 6.4s 正弦周期），按需懒创建；在无可见订阅者、应用失焦/最小化、外观开关关闭或 `offscreen` 离屏测试环境下自动停转，零后台空耗。
+  - **`AmbientSurfaceFrame` 与便捷工厂**：内置深浅双态 7 种变体（`sidebar`、`masthead`、`login_brand`、`welcome`、`page_hero`、`glass_card`、`ai_banner`）及 `make_page_hero()` / `make_glass_card()`，已全面重构覆盖主窗侧栏/顶栏、登录品牌区、欢迎页、开屏画面以及全部工作台页面（工作台、成绩透析、奖学金测算、成长档案、跨学期侧写、单学期侧写、学生资料、导师自核、模型中心、设置、个人中心、侧写组件）；贴边容器实时同步 `tlMaximized="true"` 取消圆角。
+  - **`RevealHighlightFilter` 与 `BreathingIndicator`**：Fluent 风格卡片鼠标微光跟随与低频呼吸状态光点全面接入各工作台玻璃卡片、功能瓷砖、解锁状态、模型状态与 AI 抬头；工作台分布圆环（`ui/widgets/workbench_ring.py`）增加外圈与高亮扇区轻呼吸微光；开屏（`ui/splash.py`）升级为纯 `QPainter` 晨雾双核微光与双色流光进度条（零 emoji）。
+  - **`StreamingClarityController` 与 AI 界面改造**：通过 `ExtraSelection` 字符聚焦显影与视口零交互柔白晨雾层实现流式输出「从模糊到清晰」，接入 `ProfileDocument.stream_chunk()`、`GroundedChatDialog`、`ChatDialog`、`SemesterSideProfile` 与 `ProfilePage`；全部 AI 使用界面移除「查看制度」/「查看依据」按钮与直列制度原文逻辑，改为后台静默检索规章并要求模型将学校制度自然融入辅导分析与建议。
+- **外观开关持久化（`ui_state.ini`）**：设置页新增「外观与动效」卡片，支持独立开关「启用晨雾材质与微光高光」与「启用轻呼吸动效」，通过显式 `QSettings(..., IniFormat)` 持久化至 `<数据根>/ui_state.ini`（绝不写注册表），即时全局生效。
+- **测试判据**：`tests/test_v202_materials.py` 与 `tests/test_inference.py` 覆盖 import 零副作用、`ui_state.ini` 持久化、时钟离屏静止与隐藏/关开关自动停转、7 种材质变体离屏渲染与 `tlMaximized` 圆角同步、真实 `QTest.mouseMove()` 鼠标微光跟随、`StreamingClarityController` 模糊到清晰生命周期、全工作台页面高级材质与呼吸光点覆盖、AI 界面零「查看制度」按钮与结合规章自然作答提示词，以及零 `QGraphicsOpacityEffect` / 零版本号字面量 / 零 Markdown 文案红线。
+- **AI 流式输出的安全行为（任务 #7，`ui/grounded_chat_dialog.py` / `ui/materials.py`）**：
+  - 跨片段脱敏：`_GroundedStreamWorker` 改为逐段流式输出后，邮箱、手机号这类号码可能被模型拆到相邻两段里，逐段各自套 `_redact()` 会漏掉。现在用 `_StreamingRedactor` 做尾部缓冲：每段只放行到最后一个「不可能属于敏感串」的字符为止，末尾可能还没写完的字母、数字、`@`、`.`、`+`、括号、短横线和空格先扣在缓冲里，等下一段拼上再判；流结束时 `flush()` 把剩下的整体脱敏。判据：任意切分方式下，各段拼起来的结果都和整段一次 `_redact()` 完全相同。
+  - 锁库后清屏：只要这次对话用过敏感资料（勾选「结合当前学生的谈话与人工总结」），`_private_display` 就一直保持为真，后面再问不含敏感资料的问题也不会清掉这个标记。敏感资料库一旦锁定，`_erase_if_locked()` 会停止生成线程，清空回答区和输入框，状态栏显示「敏感资料已锁定。」。触发点有四个：750 ms 轮询定时器、收到新片段、生成失败、生成完成。后台线程每取一段也会检查一次库是否已锁，锁了就立刻停止。
+  - 重显清晰化：`StreamingClarityController` 监听编辑器和视口的 Hide / Show 事件。隐藏时停掉定时器，并清除还没聚焦完的模糊选区和晨雾层；重新显示时，已经到达的文字直接显示为完全清晰，不会停在半模糊状态，切回来或截图时也不会留下模糊残影。
+  - 回归：`tests/test_inference.py`（`test_grounded_stream_redacts_split_sensitive_tokens`、`test_grounded_private_display_flag_survives_non_private_followup_until_erased`）、`tests/test_v202_materials.py`（`test_streaming_clarity_hide_then_show_settles_to_clear`）。
+- **验收期界面缺陷修复（任务 #8，150% DPI 实拍复核）**：
+  - 成绩透析表最大化后「侧写」按钮出现两列：`analysis_page._fill_table` 重填前对 `ACTION_COLUMN` 的旧单元格控件依次 `removeCellWidget` → `hide` → `setParent(None)` → `deleteLater`，列下标继续从 `COLUMN_TITLES` 推导（§9 规则 ③）。判据：只设 `setRowCount(0)` 不足以清掉旧容器，旧容器在最大化重排时会被画出来。
+  - 设置页复选框选中后没有对勾：`styles.qss` 移除了把 `::indicator:checked` 覆写成无图纯色块的规则，`ui/main_window.py` 用 `_CheckIndicatorStyle(QProxyStyle)` 矢量绘制品牌蓝圆角框和白色对勾，`app.setStyle()` 挂载；脱离主窗的独立控件回退到原生对勾。
+  - 成长档案页「快捷班级」下拉箭头贴在右下角：该控件是 `QToolButton#ClassShortcuts`（不是 `QComboBox`），`::menu-indicator` 补 `subcontrol-position: right center`，与 `ModelPicker` 共用一条规则。
+  - `ProfileDocument.stream_chunk()` 的聚焦区间改用插入前后 `QTextCursor.position()` 的差值，不再用 Python `len()`。原因：Qt 文档位置按 UTF-16 码元计，emoji 等增补平面字符在 Python 里长度是 1、在 Qt 里是 2，用 `len()` 会让后续高亮区间整体错位。
+  - 回归：`tests/test_v202_page_polish.py`。
+- **像素审计与时钟实测（任务 #10，只写 `%TEMP%`）**：Windows 原生 150% DPI 下，成长档案、个人总览、学期侧写的常规和最大化共 6 张截图都选中合成学生并显示数据，不是空白；四类检查器各做了故障注入，都能报出来。计数钩子显示 8 次「工作台 ↔ 成长档案」切页中隐藏订阅者的 Paint 事件和呼吸回调都是 0，可见 Paint 一共 220 次（`BreathingIndicator` 114、`AmbientSurfaceFrame` 76、`_Ring` 30）。结论只有一条：`BreathingClock` 已经跳过隐藏订阅者。可见 Paint 次数只记录了切页期间有多少可见控件在重绘，不能单凭它判断切页慢在哪里；耗时怎么分解，以任务 #11 为准（关掉呼吸后仍有约 197–203 ms，主要耗时在转场本身）。量性能时不要挂全局事件过滤器，挂探针测出的 247.79 ms 不能和无探针基线比（§12 规矩 ①）。
+- **切页性能回落（任务 #11）**：
+  - 起因：接入材质与呼吸动效后，150% DPI、1268×808 下无探针切页中位升到 227.03 ms（全页循环）/ 211.62 ms（工作台 ↔ 成长档案），关掉呼吸也还有约 197–203 ms，说明暂停时钟只能省 15–24 ms，大头在转场本身。
+  - 暂停时钟接口（`ui/materials.py`）：模块级 `suspend_breathing_clock()` / `resume_breathing_clock()` / `is_breathing_clock_suspended()`，以及实例方法 `BreathingClock.suspend()` / `resume()`。两组都按引用计数配对，可以嵌套；模块级函数不会顺手创建 `QTimer`，import 零副作用保持不变。计数归零后由 `reconcile()` 按当前可见订阅者决定是否重启。
+  - `StackSwitcher`（`ui/anim.py`）在切页开始时调用暂停、落位后恢复；正常结束和看门狗强制落位两条路径都会恢复，不会让时钟停在暂停态。
+  - 幕布 `_PageCover` 改为 `QPainter` 绘制，仍然不给页面挂 `QGraphicsOpacityEffect`（AGENTS.md §4b）。转场进度从切页起点（`time.monotonic()`）开始计时，首帧绘制耗掉的时间计入 130 ms 动画内，不再顺延。
+  - 常量不变：`FADE_IN_MS = 130`、`LOCK_TIMEOUT_MS = 1500`（AGENTS.md §11）。
+  - 订阅者过滤：`_is_widget_effectively_visible()` 跳过隐藏页、滚出视口和最小化窗口里的订阅者，这三种情况重绘计数均为 0；`visible_subscriber_count` 可用于实测。同时清理了 `StreamingClarityController` 里误贴的 suspend/resume 死代码。
+  - 实测（无探针、开呼吸）：开发自测全页循环 145.84 ms、工作台 ↔ 成长档案 154.09 ms；审查独立复测分别为 153.73 ms 和 150.38 ms，均低于 165 ms 门槛。
+  - 回归：`tests/test_v202_materials.py`（切页暂停与恢复、看门狗恢复、`LOCK_TIMEOUT_MS` 常量、隐藏 / 滚出 / 最小化三类过滤）。
+
+### 32.5 2.0.2 验收期迭代（任务 A–G，同版本重新打包）
+
+- **版本口径**：本轮不升版本，`core/version.py` 仍为 `2.0.2`，`core/migrator.py` 不加新迁移跳。新增数据在旧库缺字段时按默认值读取（心理状态读作「未标记」，辅导记录读作空列表）。2.0.2 首版本地包作废，回归通过后以同一版本号重新打包，SHA-256 以重新打包后的结果为准。
+- **A · AI 对话回车误跳模型中心**：
+  - 根因：`ChatDialog` 是 `QDialog`，其中 `QPushButton` 默认 `autoDefault=True`。输入框被禁用（生成中、模型未就绪）或焦点不在输入框时，回车会触发对话框默认按钮；`ModelPicker` 的 `library_requested` 走 `_open_model_settings()`，于是关闭对话框并跳到模型中心。
+  - 修复：`ui/chat_dialog.py`、`ui/grounded_chat_dialog.py`、`ui/widgets/model_picker.py` 中与对话相关的按钮一律 `setAutoDefault(False)` / `setDefault(False)`；对话框和 `ui/pages/profile_page.py` 页内谈话区的输入控件重写 `keyPressEvent`：回车只发送，Shift+Enter 换行，生成中回车只在状态行提示，事件不再继续传给父级。
+  - 回归：`tests/test_chat_return_key.py`（7 项），用 `QTest.keyClick(Return)` 覆盖输入框有焦点、生成中、模型未就绪、焦点在模型选择器上四种情况，断言不跳模型中心、对话框不关闭。
+- **B · 悬停抖动**：
+  - 根因：`RevealHighlightFilter` 每次 `HoverMove` 都 `setGeometry` + `raise_()`，`_RevealOverlay` 每次整块重绘；卡片嵌套时多层遮罩叠加重绘；部分 QSS `:hover` / `:pressed` 改了盒模型尺寸，引起布局重排。
+  - 修复（`ui/materials.py`、`ui/styles.qss`）：几何同步只在 Resize、Show、子控件增加时做，`HoverEnter` / `HoverMove` / `MouseMove` 里只更新光斑位置；重绘只提交新旧光斑外接矩形的脏区，`REVEAL_FRAME_INTERVAL_MS = 16`（约 60fps）节流；嵌套卡片不再叠加遮罩；所有 `:hover` / `:pressed` / `:focus` 的 border、padding、margin 与常态一致。鼠标跟随微光保留。
+  - 判据：用 `QTest.mouseMove` 扫过工作台、成绩透析、成长档案和 AI 对话框，扫描期间可见控件 geometry 变化次数必须为 0。回归：`tests/test_v202_materials.py` 新增 4 项（几何同步与脏区节流、嵌套不叠层、QSS 盒模型不变、核心视图悬停扫描零位移）。
+- **C · 双边气泡对话**：
+  - 新文件 `ui/widgets/chat_bubbles.py`：`ChatBubbleView`（滚动区）、`ChatBubbleRow` / `ChatBubbleCard`（气泡）、`ChatAvatarWidget`（头像）、`_DayDividerRow`（按天分隔）。辅导员提问靠右、带主色调半透明磨砂底；AI 回答靠左、中性色底。头像用 `QPainter` 自绘，辅导员头像取账号名首字（`extract_avatar_initial()`），不用 emoji 或图片资源。
+  - 接入 `ui/chat_dialog.py`、`ui/grounded_chat_dialog.py` 和 `ui/pages/profile_page.py` 页内谈话区。流式输出时 AI 气泡逐字增长并自动滚到底部，`_BubbleClarityProxy` 让「从模糊到清晰」继续生效。
+  - 任务 #7 的安全行为全部保留：跨片段脱敏、锁库后清屏、重显清晰化、按天分组历史、右键导出谈话文本。旧用例只按新控件结构调整取值方式，未删断言。
+  - 回归：`tests/test_chat_bubbles.py`（6 项，含流式增长与滚动期间零几何抖动、安全与历史契约）。
+- **D · 工作台看板重排**：
+  - `ui/pages/workbench_page.py` 改为三段：顶部问候（`_GreetingLine`）与今日概况，中部指标卡片（`WorkbenchMetricCard`）与进度环（`ui/widgets/workbench_ring.py`），下部待办（`WorkbenchTodoRow`）与快捷入口（`WorkbenchQuickActionCard`）；栅格对齐，最大化时自适应。
+  - 配色全部从 `ui/tokens.py` 取，页面内不写死色值，主色、辅色、强调色、中性色不超过 4 组。
+  - 动效：进入页面时数字递增（`AnimatedMetricNumber`）、进度环扫描，指标卡片悬停微光，全部用 `QPainter` + `QVariantAnimation` 实现，不使用 `QGraphicsOpacityEffect`，页面隐藏时停止。
+  - 回归：`tests/test_workbench_dashboard.py`（5 项，含只用令牌色、隐藏停表、悬停扫描零位移）。
+- **E · 党员发展占位页**：`ui/main_window.py` 的 `NAV_ITEMS` 在「成长档案」之后新增 `("party", "☆  党员发展")`，`PARTY_PAGE_INDEX = _nav_index("party")`，其余下标常量同样从 `NAV_ITEMS` 推导。新文件 `ui/pages/party_page.py` 展示入党申请人、入党积极分子、发展对象、预备党员、正式党员五个阶段卡片（人数暂为 0）和空状态「后续接入学生名册与时间节点」。不落盘、无后端。回归：`tests/test_party_page.py`（3 项）。
+- **F · 心理辅导后端（`core/psych_counseling.py`）**：
+  - 心理状态 `PsychStatus`：`未标记`、`状态良好`、`需关注`、`重点关注`、`危机干预`，色调 `PSYCH_TONES` 依次为 `muted`、`success`、`warning`、`amber`、`danger`。
+  - 接口：`load_psych_state()` / `load_psych_states()` / `save_psych_state()`；`counseling_contacts()`；`build_counseling_form()` 返回 `CounselingForm`（姓名、性别、年龄、班级、联系电话、紧急联系人电话、主要问题、辅导老师、咨询时间、辅导内容）；`save_counseling_record()` / `load_counseling_records()` 按学生保存多份记录、可续写草稿；`export_counseling_docx()` 用 `python-docx` 按模板生成「心理辅导信息登记、回访表」。
+  - 键一律走 `sid:<学号>`（AGENTS.md §9）。改学号时随学生条目迁移。
+  - 紧急联系人电话：先取父亲电话，没有再取母亲电话，都没有就留空，不改用其他监护人。年龄由出生日期或身份证号计算，算不出留空；咨询时间默认当天，格式 `2025 年 3 月 27 日`；辅导老师默认当前账号名。
+  - 存储与隐私：心理状态（`psych_state`）与辅导记录（`counseling_records`）存在敏感资料库的学生条目里，与电话同级加密。资料库锁定时状态与电话都不读出，表单电话留空并返回提示 `LOCKED_CONTACT_HINT`（「解锁敏感资料后可自动填入电话」）。只有用户主动点击导出才写出 docx。这些字段不进入任何 AI 提示词或云端请求，`redact_student` 补了对应脱敏用例。
+  - `main.py` 的 `CHECK_MODULES` 已注册该模块。回归：`tests/test_psych_counseling.py`（7 项）。
+- **G · 心理辅导前端**：
+  - `ui/pages/student_details.py` 新增「心理辅导」按钮和心理状态下拉，保存后立即刷新。
+  - `ui/pages/archive_page.py` 学生名单每行显示心理状态色点与文字，悬停显示备注和更新时间；`未标记` 不显示色点。按学号区分同名学生。
+  - 新文件 `ui/psych_counseling_dialog.py`：按模板表格排版的可编辑文档页，自动填入 F 返回的字段，所有格子都能编辑。底部按钮依次为「保存」「导出 Word」「关闭」，导出默认文件名 `心理辅导记录-姓名-日期.docx`（文件名中的非法字符会被替换）。
+  - 锁态规则（审查退回后补齐）：① 对话框定时检查资料库状态，锁定即清屏，清屏计数 `_lock_epoch` 自增；`export_word()` 在选路径窗口返回后复查锁态与 `_lock_epoch`，导出期间发生过锁定就取消导出、不生成文件，并提示重新解锁。② 从锁定状态打开表单后就地解锁时，`_merge_unlocked_draft()` 保留锁定期间手工编辑的所有字段（年龄、辅导老师、咨询时间等），只补填空缺的联系电话（本人电话；紧急联系人父亲优先、母亲兜底）。
+  - 回归：`tests/test_psych_counseling_ui.py`（7 项，含选路径期间锁库不出文件、解锁合并手工编辑）。
+- **验收结论**：A–G 均经 `codex-desktop` 交叉审查通过；G 的最终复审独立离屏回归 163 项、Windows 原生 7 项全部通过。全量回归与重新打包见任务 I。
+
+### 32.6 2.0.2 验收期迭代（任务 A–G，同版本重新打包）
+
+> **批次对照**：本节按任务字母分节（A–G），`CHANGELOG_v2.0.2.md` 按提交批次分为「验收期第二批（A/C/E/G）」与「验收期第三批（B/D/F）」。两处描述的是同一套代码，只是分组口径不同——A/C/E/G 先落地，B/D/F 在后，最终一起同版本打包。
+
+- **本轮口径**：版本仍为 `2.0.2`，`core/version.py` 不动、不加迁移跳。新增字段与名单在旧库缺省时按空值或「未标记」读取，**不写回默认值**，也不做数据迁移。封板四文件（`core/calculator.py`、`core/parser.py`、`core/validator.py`、`tests/test_calc.py`）不动。
+- **修复范围**：human 提出的六类现象（AI 自称转述、复述用户问题、发送后无思考反馈、悬停颤动、学生资料缺姓名/性别/年龄、党员发展为占位页），加上修复与验收过程中新发现的两处：Markdown 清洗导致的敏感字段复拼（B 的二次脱敏）、党员页阶段列白底浅金字（D1，F 的 delegate 修复）。不顺手重构无关模块。
+
+#### 32.6.1 A · AI 身份、提示词边界与递归复述
+
+- **现象**：问「你是谁」时 AI 用第二人称回答「你是辅导员助理」；回答里会先复述一遍用户的问题，再往下续写上一轮内容，形成递归。
+- **根因**：`core/ai/settings.py::DEFAULT_AI_ROLE` 原文是「你是……辅导员助理」，`ui/pages/profile_shared.py::CHAT_SYSTEM_PROMPT_TEMPLATE` 与 `ui/chat_dialog.py::SYSTEM_PROMPT` 都没有第一人称约束，模型把「你是」当成待续写内容；提示词是纯文本续写格式（以「你：」收尾），停止词只有全角「辅导员：」，小模型会一路复述对话记录。
+- **修复**：
+  - 新文件 `core/ai/identity.py`（零 Qt、零 HTTP）：`ASSISTANT_NAME = "朝夕助手"`、`IDENTITY_PROMPT`、`STOP_WORDS`、`sanitize_reply(text, question)`。
+  - `IDENTITY_PROMPT` 用第一人称写死身份与边界：「我是朝夕助手……被问到『你是谁』时用第一人称回答『我是朝夕助手，是高校辅导员助理』，只回答最后一条辅导员消息，禁止复述对话记录或用户问题，也不要用第二人称转述身份设定」。
+  - `STOP_WORDS` 覆盖半角与全角：`\n辅导员：`、`\n辅导员:`、`\n辅导员`、`辅导员：/：`、`用户：/:`、`助手：/:`、`Human:`、`User:`、`Assistant:`。
+  - `sanitize_reply()`：先做纯文本整理（去代码围栏、标题、引用、列表符号，有序列表改为「1、」，链接只留文字，粗体斜体去符号，去反引号）；再把本轮问题（去掉角色标签前缀与句末标点）作为一条 utterance，若它在回答里**连续出现 ≥2 次**，保留第一次及其之前的文字并截断，其余丢弃。
+  - `DEFAULT_AI_ROLE` 改为以 `IDENTITY_PROMPT` 开头，再接原有「依据成绩、规章与谈话上下文给出简明可执行建议」的输出要求；`role_preamble()` 统一包成「角色设定：……」再拼任务。用户自定义角色提示词仍按原有优先级覆盖默认角色（`configured_ai_role()`）。
+  - `ui/pages/profile_shared.py` 的谈话模板改为内嵌 `IDENTITY_PROMPT`，`STOP_WORDS` 从 `core.ai.identity` 引入，不在 UI 层重复定义身份文本。
+  - `ui/chat_dialog.py::SYSTEM_PROMPT` 也常驻身份基线（`IDENTITY_PROMPT + 通用谈话任务说明`）。**即使使用者在模型中心自定义了角色，模型也不会忘记自己是谁**——自定义角色只覆盖 `role_preamble()` 里的角色段，不会把身份行删掉。
+  - **踩坑（清洗与脱敏的先后）**：`sanitize_reply()` 会抹掉 Markdown 记号，被 `**` 切开的号码/邮箱会被**重新拼成完整串**，而滑动脱敏只看清洗前的原文。所以**清洗结果绝不能直接上屏**，必须再脱敏一次；三个 AI 对话入口的落地方式见 §32.6.2。
+- **判据**：问「你是谁」以第一人称回答；回答中同一句用户问题只出现一次；输出不含 Markdown 记号；生成到「辅导员:」（半角）等停止词立即停。
+- **回归**：`tests/test_inference.py`、`tests/test_profile_ai.py` 覆盖第一人称身份注入、半角停止词、`sanitize_reply()` 截断复述与去 Markdown。
+
+#### 32.6.2 B · AI 对话思考态与隐私二次脱敏
+
+- **现象**：发送问题后，等待模型加载与首个 token 期间，AI 一侧没有任何反馈——头像不出现、没有「思考中」，界面上像没收到操作；另一处是回答先做 Markdown 清洗（`**` 去符号），被 `**` 切断的手机号、邮箱会在清洗后重新拼成完整值，滑动脱敏只处理原始分片，识别不到这种复拼。
+- **修复**：
+  - **思考态**：`ui/chat_dialog.py::submit()`、`ui/grounded_chat_dialog.py::_ask()`、`ui/pages/profile_page.py` 页内谈话区都在**开始生成前**立即插入 assistant 气泡与头像；占位是固定 86×22 的「思考中」标签（`begin_thinking()` / `fail_thinking()` / `cancel_thinking()`），圆点由 `QTimer` 轮换，标签尺寸固定，不引起布局跳动。第一块 chunk 到达即停止动画、清空占位、开始流式写入；失败或取消时移除占位或改为中文失败提示，不残留「思考中」。
+  - **隐藏停表**：`ui/widgets/chat_bubbles.py` 用 `showEvent` / `hideEvent` 控制思考动画启停，气泡不可见即停表。
+  - **二次脱敏**：三处都按累计原文先 `sanitize_reply()`，再经各自既有的 `_redact()` 入口（统一实现是 `ui/privacy.py::redact_sensitive` / `StreamingRedactor`，不另造实现）做第二次脱敏，之后才执行增量比较、`replace_stream_text()` 与最终气泡显示；历史记录与导出文本同样使用「清洗 + 二次脱敏」后的值。
+  - **Enter 行为**：生成中按回车只在状态行提示「上一条还在回答」，不发送、不关窗、不跳模型中心；Shift+Enter 换行。
+- **判据**：生成开始瞬间 assistant 头像与「思考中」可见且位置固定；首块内容到达后占位消失；跨块分片送入 `138**1234**5678`、`example**@fixture.test**` 时，逐帧断言完整号码/邮箱从未出现在气泡、历史或导出中。
+- **回归**：`tests/test_privacy_redaction.py`、`tests/test_grounded_stream_windows.py`、`tests/test_chat_bubbles.py`、`tests/test_chat_return_key.py`、`tests/test_inference.py`、`tests/test_profile_ai.py` 联跑 **114 passed / 0 failed**；`tests/test_grounded_stream_windows.py` 已补实际分片用例。
+
+#### 32.6.3 C · 学生主档扩展姓名/性别/年龄字段
+
+- **现象**：学生资料只有姓名、班级、性别、备注；心理辅导表里的年龄永远为空，性别/姓名也读不到主档。
+- **根因**：`StudentStore` 主档只落 `name/class_name/gender/note`，没有 `birth_date`/`id_number`/`age`；`core/psych_counseling._age_on()` 读的字段在库里根本不存在。
+- **修复**：
+  - `core/database.py` 新增可选字段白名单 `_STUDENT_OPTIONAL_FIELDS = ("birth_date", "id_number", "age", "party_stage", "party_note")`；`add()` / `update()` 接受 `birth_date`（`YYYY-MM-DD`）、`id_number`（去空格）、`age`（0–150 整数）。
+  - 校验都在写入前完成并抛中文错误：出生日期必须是有效日期且格式为 `YYYY-MM-DD` 或留空；年龄必须是 0 至 150 的整数或留空；身份证号只做去空白。
+  - **旧库兼容**：只有 `all_rows/get/search/rows` 等公开读取接口用 `_student_row_for_read()` 补空串，`_load()` 保持原始行；旧库做「加备注」这类修改时不会把默认字段写回盘（测试用落盘字节对比锁死）。
+  - `update()` 的 `updated_at` 只在确实有变化时写，幂等调用不假写盘、不假审计。
+  - `core/psych_counseling.py` 的年龄取值优先级固定为 **有效出生日期 → 身份证第 7–14 位 → 手填年龄**；未来日期、非法日期、非法年龄都会继续往下兜底，全都不成立才留空。姓名、性别由辅导对话框 `_resolve_student_row` 以主档为底座合并回填。
+  - 心理辅导模块改为复用 `core.database` 的 `_parse_student_birth_date()` / `_student_age_text()`；两者自此作为共享契约，不再改签名与语义。
+- **隐私**：新增的 `id_number`/`birth_date`/`age` **不在** AI 脱敏白名单 `REDACTED_FIELDS` 内，没有新增外泄路径；这些字段依旧只存在应用级加密的学生主档里。
+- **判据**：主档写入三种新字段能原样读回；旧库缺字段读为空串且不写回；有出生日期时年龄按周岁算，没有出生日期时有身份证按第 7–14 位算，都没有才用手填年龄；心理辅导表单的姓名、性别、年龄按主档回填。
+- **回归**：`pytest tests/test_database.py tests/test_psych_counseling.py tests/test_student_crud.py tests/test_profile_navigation.py` → **111 passed**；`python main.py --selfcheck` → **RESULT: ALL OK**（封板四文件 sha256 吻合、凭据反扫 0 命中）。
+
+#### 32.6.4 D · 学生资料编辑 UI
+
+- **现象**：学生资料页只能查看，姓名、性别、出生日期/年龄没有编辑入口；改不了资料，心理辅导表也就读不到最新信息。
+- **修复**：
+  - `ui/pages/student_details.py` 新增资料编辑表单 `StudentProfileEditor`（页内入口为「编辑基本资料」按钮 `_edit_profile`）：姓名（必填）、性别（选填）、出生日期（`YYYY-MM-DD`）、年龄（可手填）、备注。保存走 `StudentStore.update()`，校验失败给中文提示且不写盘。
+  - **性别选填**：旧档性别为空时允许只改姓名保存；表单里未变更的字段保持原值，已有非空性别**不会被静默清空**，只有用户主动选「未填」才清空。
+  - **年龄 0 ≠ 未填**：`-1` 是唯一「未填」哨兵，`0` 是合法值，保存与回填都原样保留；空串不当 0、0 不转空串。
+  - **改名联动**：`ui/pages/archive_page.py` 把新姓名写回成绩归档；`ui/main_window.py` 的 `student_details.profile_changed` 接线刷新成长档案、工作台与导师页并恢复原选中项（v12 群主临时授权，锁已释放）。
+  - 打开心理辅导入口时按主档回填姓名、性别、年龄。
+- **判据**：同一学号改名后，成长档案列表、工作台、心理辅导入口都显示新姓名；身份主键仍是学号（AGENTS §9）；出生日期不晚于今天；界面不写死版本号、不出现 Markdown 记号。
+- **回归**：`tests/test_student_profile_fields.py` + `tests/test_psych_counseling.py` + `tests/test_psych_counseling_ui.py` → **36 passed**；主窗刷新接线由群主交叉复审（codex 未在线值守，按群主协议代审）。
+
+#### 32.6.5 E · 党员发展数据层
+
+- **现象**：党员发展页是静态占位，五阶段卡片人数恒为 0，学生与阶段没有任何关联，关掉窗口即丢。
+- **修复**：新增 `core/party.py`（**零 Qt、零 HTTP**，只依赖 `crypto_store` / `database` / `user_store`）：
+  - 常量：`PARTY_STAGES = ("团员", "入党积极分子", "发展对象", "预备党员", "中共党员")`（顺序即红头顺序），`PARTY_UNMARKED` 独立表示「未标记」。
+  - 接口：`load_party_roster(store, username, stage=None)`、`set_party_stage(store, username, sid, stage, note="")`、`clear_party_stage(store, username, sid)`、`party_counts(store, username)`。
+  - 数据类 `PartyMember`：`student_id`（**裸学号**，不带 `sid:` 前缀）、`name`、`class_name`、`stage`、`note`、`updated_at`。键仍走 `sid:<学号>`（AGENTS §9），只在返回给 UI 时剥前缀。
+- **存储口径**：只写学生主档的 `party_stage` / `party_note`（应用级加密），**不另立第二份名单**，主档即唯一真源。旧库缺这两个字段时读取补空串、视作「未标记」，**不写回**（测试用落盘字节对比锁死）。
+- **校验与错误**：阶段只能取五档之一，非法值在**加锁前**校验并抛中文 `ValueError`（零写入）；学号不存在抛中文 `KeyError`。
+- **名单与计数**：`include_archived=False`，归档学生不进名单也不计数；排序固定为「阶段 → 班级 → 学号」。
+- **并发**：写路径走 `ROSTER_WRITE_LOCK`（`RLock`），与 `StudentStore.update()` 内部加锁不互相死锁。
+- **审计**：复用 `OP_STUDENT_EDIT` + 固定 detail「修改学生信息」，只记学生与阶段，**不写任何分数**。
+- **接线**：`main.py` 的 `CHECK_MODULES` 已注册 `core.party`。
+- **判据**：五档可增改查；设置后 `party_counts()` 与名单条数一致；非法阶段零写入；旧库读取为未标记且不回写；归档学生被排除。
+- **回归**：`tests/test_party.py` **7 passed**；`tests/test_party.py + test_database.py + test_student_crud.py + test_psych_counseling.py + test_profile_navigation.py + test_student_notes.py` → **122 passed / 48.65s**；`--selfcheck` 输出 `ok import core.party`、封板四文件 sha256 全部吻合、凭据反扫 0 命中（同一次运行中「工作台本地组件：No module named 'cv2'」为本机解释器缺 `requirements.txt` 依赖，与本科目无关，归 #29 统一处理）。
+- **边界**：本条只定数据真源与接口契约；名单页展示、五阶段统计卡与「名单内学生红底金字 + 金色呼吸」属 F（`ui/pages/party_page.py` 等），视觉判据不在本条。
+
+#### 32.6.6 F · 党员发展页与学生列表标识
+
+- **现象**：党员发展页仍是静态占位，五阶段卡片人数恒为 0；学生名单看不出谁在党员发展流程中、到了哪一阶段。
+- **修复**：
+  - `ui/pages/party_page.py` 改为真实名单：顶部五阶段统计卡（可点击切换名单），名单表格列为学号 / 姓名 / 班级 / 阶段 / 更新时间，选中学生可设置或清除阶段；数据只读 `core.party` API，不复制名单。
+  - 新文件 `ui/widgets/party_badge.py`：名单内学生用红底金字徽章标识，并叠加淡淡金色呼吸光。动效用 `QPainter` + 共享低频时钟，页面隐藏即停，**不使用 `QGraphicsOpacityEffect`**；`ui/pages/archive_page.py`、`ui/pages/student_overview.py` 接入；未标记学生零标识。
+  - 阶段顺序固定为 团员 → 入党积极分子 → 发展对象 → 预备党员 → 中共党员；只用文本符号，不新增 emoji。
+- **判据**：五阶段统计卡点击后名单正确过滤；`QTest.mouseMove` 扫过四边时可见控件 `geometry` 变化为 0；徽章红底金字像素检测通过；页面隐藏时呼吸时钟停转。
+- **回归**：`tests/test_party_page.py` + `tests/test_party.py` + `tests/test_archive_navigation.py` → **89 passed**，含按学号 `30003` 精确取行、`QTest.mouseMove` 四边扫描零位移、红底徽章像素断言。
+- **测试假设修正**：档案页会把学生主档并入名单（AGENTS §37），取行不能再用「第一个有阶段的行」（会先命中 30001 的团员），必须按学号定位；实现代码未因此改动。
+- **D1 缺陷与修法（视觉审计 #33 发现，#34 修复）**：阶段列最初渲染成**白底浅金字**。
+  - 根因：`ui/styles.qss:439` 的 `QTableWidget::item` 规则一旦匹配，就由 `QStyleSheetStyle` 接管单元格绘制，`QTableWidgetItem.setBackground()` 的 BackgroundRole 刷子被吞掉——**只断言 `item.background()` 的回归属于假绿**。
+  - 修法：新增 `_PartyStageCellDelegate(QStyledItemDelegate)` 自绘深红底（`COLOR_PARTY_BADGE_BG`）+ 浅金字（`COLOR_PARTY_BADGE_TEXT`），`setItemDelegateForColumn(_STAGE_COLUMN, ...)`；**QSS 未改动**，颜色全部取自 `ui.tokens`。
+  - 回归必须带**对照组**：卸掉 delegate 时红底像素归零（复现 D1），恢复后红底占比过半、金字存在、白底接近零；相关 pytest **42 passed**，独立像素复审在 150% DPI 真窗口复核（去 delegate 红=0、白≈6444；恢复后红≈6039（87.4%）、金≈269、白=0）。
+
+#### 32.6.7 G · 悬停抖动根治
+
+- **现象**：鼠标在窗口内移动时，窗口、按钮、看板连同文字一起发颤，字体边缘发虚。
+- **根因（与上一轮不同，本轮找到的是真源头）**：主窗整窗挂了 `QGraphicsDropShadowEffect`。离屏阴影效果会让窗口内容**全程离屏重光栅化**，鼠标一动就触发整窗重绘，文字因此在 ClearType 与灰阶抗锯齿之间来回切换，看起来就是「抖」和「虚」。上一轮只处理了 `RevealHighlightFilter` 的几何同步与 QSS 盒模型，没除根。
+- **修复**：
+  - `ui/frameless.py` 新增 `WindowShadowHost`：阴影改为 `QPainter` 自绘的多层缓存阴影，根容器**不再挂任何 `graphicsEffect`**；最大化时收起阴影边距（14 → 0）、还原时重新绘制，屏幕边缘不留缝。
+  - `ui/anim.py`：切页幕布改 `QPainter` 自绘，共享呼吸时钟惰性暂停/恢复，落位后不残留重绘。
+  - `ui/styles.qss`：`:hover` / `:pressed` 不改 `border` / `padding` / `margin`，盒模型尺寸与常态一致。
+  - 鼠标跟随微光保留，未用「减少动画」掩盖。
+- **判据（三条硬门）**：① `QTest.mouseMove` 扫过工作台、成绩分析、成长档案、AI 对话框，**可见控件 geometry 变化次数必须为 0**；② AGENTS §17「落定后等 1 秒，两帧逐像素一致」不得回归（幕布改动正压在这条上）；③ 隐藏页呼吸时钟确实停转，全仓无 `QGraphicsOpacityEffect` 残留。
+- **回归**：`tests/test_v202_materials.py` 提审时 **25 passed**（含四视图真实鼠标扫描 geometry 变化 0）；交叉审查另跑 **106 项离屏回归 + 3 项 Windows 原生专项** 全通过。150% DPI 下普通与最大化各真实移动鼠标 **84 点**，控件几何与字体属性变更均为 0，间隔 1 秒的静态标题两帧像素一致。截图：`%TEMP%/tl-codex-shadow-review-mnr1ry71/`。
+
+#### 32.6.8 本轮验收证据汇总
+
+| 范围 | 命令 / 方式 | 结果 |
+| --- | --- | --- |
+| 全量回归 | `pytest` 分 8 批串行（清 `PYTHONHOME` + `.deps\v200`，offscreen） | **1174 passed / 0 failed**。注：整包一次跑会在执行通道的 **60 秒上限**处超时（超时前 35% 仍全绿），**这是工具上限、不是测试失败**；分批判跑存在「顺序依赖被掩盖」的理论风险，任务 I 若要求一次跑完需换更长超时的通道 |
+| 源码自检 | `python main.py --selfcheck` | **RESULT: ALL OK**（封板四文件 sha256 吻合、凭据反扫 0 命中） |
+| B 思考态 + 隐私 + 关联 | 六文件联跑（见 32.6.2） | **114 passed / 0 failed** |
+| D 资料编辑 | 三文件联跑（见 32.6.4） | **36 passed** |
+| F 党员页 + 标识 | 三文件联跑（见 32.6.6） | **89 passed** |
+| G 截图审计 | `%TEMP%/tl-codex-shadow-review-mnr1ry71/` | 150% DPI 普通/最大化各 84 点鼠标扫描，控件几何与字体属性变更 0 |
+| 已知环境项 | `--selfcheck`「工作台本地组件：No module named 'cv2'」 | 本机解释器缺 `requirements.txt` 的 opencv，与 A–G 无关，由 I（#29）统一处理 |
+
+- **执行通道**：本机 `python` / `pytest` 在部分 CLI 中被宿主权限层拦截，以上结果由 MCP `workspace_verify` 独立进程实跑；配方为清空 `PYTHONHOME`、`PYTHONPATH=<repo>\.deps\v200`、`PYTHONUTF8=1`、`QT_QPA_PLATFORM=offscreen`，再调用 anaconda Python 3.13。
+- **归入 I（#29）的项**：`--bootcheck`、登录页与主窗真机截图审计、`dist/transcript-lens.exe` 与 `release/朝夕工作台-2.0.2.exe` 重新打包及 SHA-256 回填。H 不预填这些产物数据，避免哈希在重新打包后过期。
+
+#### 32.6.9 最终产物与哈希（#29 定稿 · 群主交叉审查通过）
+
+上表 32.6.8 的 1174 是验收期第三批当时的回归口径；#29 在**包含 D1 阶段列修复的最终快照**上重跑全量回归，结果为 **1220 passed / 0 failed**。两个数字口径不同，均保留。
+
+| 产物 | SHA-256 |
+| --- | --- |
+| `dist/transcript-lens.exe` | `0c54b67a0562170af4d2d3cd17b6f70adbe8f2c2fcc699f76c07a7a62be90b95` |
+| `release/朝夕工作台-2.0.2.exe` | `0c54b67a0562170af4d2d3cd17b6f70adbe8f2c2fcc699f76c07a7a62be90b95` |
+| `release/朝夕工作台-2.0.2-安装向导.exe` | `c7b97ff8d8fc608ae44d3c9f56a8be2f0448d2a46bfaa3752e346b6bf3b6f730` |
+
+- **三方一致**：`dist/transcript-lens.exe` 与 `release/朝夕工作台-2.0.2.exe` 为同一字节；上表与两个 `.sha256` 文件、`release/release_notes_v2.0.2.md` 的 SHA-256 表逐值吻合（群主独立实算核对）。
+- **版本与封板**：`core/version.CURRENT_VERSION = "2.0.2"`，`core/migrator.py` 未新增迁移跳；封板四文件 sha256 与 `main.FROZEN_FILE_SHA256` 逐字节吻合。
+- **冻结 exe 验证**：启动日志 `frozen=True · v2.0.2`；源码与 exe 的 `--selfcheck` / `--bootcheck` 均通过。
+- **D1 阶段列最终像素回归**：150% DPI 真窗口带对照组，红 2776/3528（78.7%）、金 354、白 2；卸掉 delegate 时红底归零（证明用例能真失败）。修法为 `_PartyStageCellDelegate` 自绘 + `setItemDelegateForColumn`，QSS 未动。
+- **安装与迁移实证**：全新安装、同版覆盖均 `Installation process succeeded`；1.9.9 旧档迁移生成 `backup_v1.9.9_20261130_223017`（含 `app.salt` / `session.enc` / `u_*` / `users.json`），迁移后现库 `__vault_version__="2.0.2"`，`u_*/grade_history.json.enc` 与 `students.json.enc` 留存。
+- **发布口径**：2.0.2 为**本地验收包**，**未对外发布**；对外发布动作等 human 确认。

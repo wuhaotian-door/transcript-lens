@@ -78,11 +78,13 @@ APP_ICON_PATH = PROJECT_ROOT / "ui" / "assets" / "brand" / "app_icon_2.0.ico"
 #: 自检要确认能 import 的模块（界面 + 核心 + 本地模板）
 CHECK_MODULES: tuple[str, ...] = (
     "ui.anim",
+    "ui.materials",
     "ui.splash",
     "ui.frameless",
     "ui.welcome",
     "ui.intentions",
     "ui.workers",
+    "ui.data_bus",
     "ui.flags",
     "ui.review_dialog",
     "ui.recover_dialog",
@@ -120,6 +122,9 @@ CHECK_MODULES: tuple[str, ...] = (
     "core.import_workers",
     "core.scholarship",
     "core.database",
+    "core.student_notes",
+    "core.psych_counseling",
+    "core.party",
     "core.gpa",
     "core.system_info",
     "core.ai",

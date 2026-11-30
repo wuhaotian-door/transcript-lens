@@ -53,7 +53,9 @@ from core.ai.inference import (  # noqa: E402
     friendly_error,
     list_local_models,
 )
+from core.ai.identity import ASSISTANT_NAME, IDENTITY_PROMPT, STOP_WORDS, sanitize_reply  # noqa: E402
 from core.ai.model_downloader import MODEL_SUFFIXES  # noqa: E402
+from core.ai.settings import DEFAULT_AI_ROLE  # noqa: E402
 
 INFERENCE_PATH = REPO_ROOT / "core" / "ai" / "inference.py"
 CHAT_PATH = REPO_ROOT / "ui" / "chat_dialog.py"
@@ -858,18 +860,207 @@ def test_grounded_generation_keeps_the_role_before_retrieved_context(qapp, tmp_p
     monkeypatch.setattr(grounded, "LocalModelEngine", lambda _path: Engine())
     dialog = grounded.GroundedChatDialog(None, SensitiveVault(store, "tester"), "", AcademicContext("已有学期成绩", ()))
     try:
-        dialog._answer("查看依据", False, False)
+        from PySide6.QtWidgets import QPushButton
+
+        btn_texts = [b.text() for b in dialog.findChildren(QPushButton)]
+        assert all("制度" not in text and "依据" not in text for text in btn_texts)
+        assert "模型中心" in dialog._answer("分析成绩", False, None)
         assert not prompts
-        assert dialog._answer("分析成绩", True, False, "mock.gguf").startswith("示例回答")
+        assert dialog._answer("分析成绩", False, "mock.gguf").startswith("示例回答")
         assert prompts[0].startswith(f"角色设定：\n{role}\n")
         assert "已有学期成绩" in prompts[0]
+        assert "不要照搬、摘抄或直接罗列制度原文条目" in prompts[0]
     finally:
         dialog.close()
 
 
+def test_grounded_stream_redacts_split_sensitive_tokens(qapp, tmp_path, monkeypatch):
+    """跨片段流式脱敏：手机号 3+4+4、邮箱在 @ 处拆开、学号/身份证跨块均与整段 _redact 严格一致。"""
+    from core.sensitive_vault import SensitiveVault
+    from ui import grounded_chat_dialog as grounded
+
+    # 1. _StreamingRedactor 与整段 _redact 的边界等价性验证
+    cases = [
+        ("请联系手机：", "138", "0013", "8000", "核对。"),
+        ("电话", "138", "0013", "8000"),
+        ("国际号 +86 ", "138-", "0013-", "8000", " 结束"),
+        ("邮箱：", "stu.demo", "@", "school", ".edu.cn", "，请查收"),
+        ("数字邮箱：", "138", "0013", "8000", "@", "qq.com"),
+        ("学号：", "2023", "0001", "09", "；身份证：", "110101", "20000101", "123", "X"),
+    ]
+    for pieces in cases:
+        full = "".join(pieces)
+        expected = grounded._redact(full)  # noqa: SLF001
+        redactor = grounded._StreamingRedactor()  # noqa: SLF001
+        streamed = "".join(redactor.feed(p) for p in pieces) + redactor.flush()
+        assert streamed == expected
+        assert "13800138000" not in streamed
+        assert "stu.demo@school.edu.cn" not in streamed
+        assert "2023000109" not in streamed
+        assert "11010120000101123X" not in streamed
+
+    # 逐字符（步长 1）切分复合文本，同样严格等价于一次性 _redact
+    compound = "联系13800138000或+86 139-1234-5678，邮箱a.b+1@uni.edu.cn，身份证11010120000101123X。"
+    char_redactor = grounded._StreamingRedactor()  # noqa: SLF001
+    char_out = "".join(char_redactor.feed(ch) for ch in compound) + char_redactor.flush()
+    assert char_out == grounded._redact(compound)  # noqa: SLF001
+
+    # 2. 端到端 GroundedChatDialog 流式生成路径验证
+    raw_pieces = (
+        "建议先联系手机号 ",
+        "138",
+        "0013",
+        "8000",
+        "，并抄送 ",
+        "student.li",
+        "@",
+        "campus.edu.cn",
+        "（学号",
+        "2023",
+        "010",
+        "88",
+        "）。",
+    )
+
+    class _SplitStreamEngine:
+        n_ctx = 4096
+        count_tokens = staticmethod(len)
+
+        def load(self):
+            pass
+
+        def stream(self, _prompt, **_kwargs):
+            yield from raw_pieces
+
+    store = _store(tmp_path, "stream_redact")
+    vault = SensitiveVault(store, "stream_redact")
+    model_path = tmp_path / "mock.gguf"
+    model_path.write_bytes(b"GGUF")
+    monkeypatch.setattr(grounded, "engine_available", lambda: (True, ""))
+    monkeypatch.setattr(
+        grounded,
+        "list_local_models",
+        lambda *_: [LocalModel(name="mock", label="测试模型", path=model_path)],
+    )
+    monkeypatch.setattr(grounded, "LocalModelEngine", lambda _path: _SplitStreamEngine())
+
+    dialog = grounded.GroundedChatDialog(None, vault, "")
+    try:
+        dialog.question.setText("请给出联系建议")
+        dialog._ask()  # noqa: SLF001
+        assert _pump_until(qapp, lambda: dialog._worker is None)  # noqa: SLF001
+        qapp.processEvents()
+
+        shown = dialog.result.toPlainText()
+        expected_answer = grounded._redact("".join(raw_pieces))  # noqa: SLF001
+        assert "13800138000" not in shown
+        assert "student.li@campus.edu.cn" not in shown
+        assert "202301088" not in shown
+        assert f"朝夕助手：{expected_answer}" in shown
+    finally:
+        dialog.close()
+
+
+def test_grounded_private_display_flag_survives_non_private_followup_until_erased(
+    qapp, tmp_path, monkeypatch
+):
+    """敏感谈话回合留在对话框内时，下次关闭引用开关不得覆盖清屏标记；仅清屏动作本身消费该标记。"""
+    from core.sensitive_vault import SensitiveVault
+    from ui import grounded_chat_dialog as grounded
+
+    replies = iter([("结合敏感谈话的建议。",), ("普通规章建议。",), ("锁库后的公开建议。",)])
+
+    class _SeqEngine:
+        n_ctx = 4096
+        count_tokens = staticmethod(len)
+
+        def load(self):
+            pass
+
+        def stream(self, _prompt, **_kwargs):
+            yield from next(replies)
+
+    store = _store(tmp_path, "priv_flag")
+    vault = SensitiveVault(store, "priv_flag")
+    vault.unlock("Str0ng-Pass-2024")
+
+    model_path = tmp_path / "mock.gguf"
+    model_path.write_bytes(b"GGUF")
+    monkeypatch.setattr(grounded, "engine_available", lambda: (True, ""))
+    monkeypatch.setattr(
+        grounded,
+        "list_local_models",
+        lambda *_: [LocalModel(name="mock", label="测试模型", path=model_path)],
+    )
+    monkeypatch.setattr(grounded, "LocalModelEngine", lambda _path: _SeqEngine())
+
+    dialog = grounded.GroundedChatDialog(None, vault, "20230001")
+    try:
+        # 第 1 轮：开启敏感谈话引用
+        dialog.talk.setChecked(True)
+        dialog.question.setText("结合谈话分析一下")
+        dialog._ask()  # noqa: SLF001
+        assert _pump_until(qapp, lambda: dialog._worker is None)  # noqa: SLF001
+        assert dialog._private_display is True  # noqa: SLF001
+        assert "结合敏感谈话的建议。" in dialog.result.toPlainText()
+
+        # 第 2 轮：关闭引用开关继续提问，第 1 轮仍在屏幕内，清屏标记不得被覆盖为 False
+        dialog.talk.setChecked(False)
+        dialog.question.setText("再问一个常规规章问题")
+        dialog._ask()  # noqa: SLF001
+        assert _pump_until(qapp, lambda: dialog._worker is None)  # noqa: SLF001
+        assert dialog._private_display is True  # noqa: SLF001
+        assert "结合敏感谈话的建议。" in dialog.result.toPlainText()
+        assert "普通规章建议。" in dialog.result.toPlainText()
+
+        # 敏感库锁定后触发清屏，清屏动作本身消费该标记
+        vault.lock()
+        dialog._erase_if_locked()  # noqa: SLF001
+        assert dialog.result.toPlainText() == ""
+        assert dialog.status.text() == "敏感资料已锁定。"
+        assert dialog._private_display is False  # noqa: SLF001
+
+        # 清屏后继续发起非敏感公开提问，定时检查不会误清屏
+        dialog.question.setText("锁库后问一个公开问题")
+        dialog._ask()  # noqa: SLF001
+        assert _pump_until(qapp, lambda: dialog._worker is None)  # noqa: SLF001
+        dialog._erase_if_locked()  # noqa: SLF001
+        assert "锁库后的公开建议。" in dialog.result.toPlainText()
+    finally:
+        dialog.close()
+
+
+def test_ai_identity_is_first_person_and_stops_both_colon_styles():
+    assert ASSISTANT_NAME == "朝夕助手"
+    assert IDENTITY_PROMPT.startswith("我是朝夕助手")
+    assert "你是谁" in IDENTITY_PROMPT and "第一人称" in IDENTITY_PROMPT
+    assert "只回答最后一条辅导员消息" in IDENTITY_PROMPT
+    assert DEFAULT_AI_ROLE.startswith(IDENTITY_PROMPT)
+    assert "不编造事实" in DEFAULT_AI_ROLE
+    required = {"\n辅导员", "辅导员：", "辅导员:", "用户：", "用户:", "助手：", "助手:", "Human:", "Assistant:"}
+    assert required.issubset(STOP_WORDS)
+
+
+def test_sanitize_reply_trims_only_consecutive_repeated_questions():
+    question = "结合导入学期分析同学？"
+    repeated = "**辅导员：结合导入学期分析同学？**\n用户: 结合导入学期分析同学。\n其余重复"
+    assert sanitize_reply(repeated, question) == "辅导员：结合导入学期分析同学？"
+    separate = "结合导入学期分析同学？\n先核对数据。\n结合导入学期分析同学？"
+    assert sanitize_reply(separate, question) == separate
+    assert sanitize_reply("Check scores. Check scores! More", "Check scores?") == "Check scores."
+    assert sanitize_reply("This is normal.", "is") == "This is normal."
+
+
+def test_sanitize_reply_removes_common_markdown_and_keeps_content():
+    text = "## 建议\n> **先复习**\n- 再做题\n1. 看[说明](https://example.test)\n`student_id`\n3 * 2"
+    assert sanitize_reply(text, "") == "建议\n先复习\n再做题\n1、看说明\nstudent_id\n3 * 2"
+
+
 def test_default_chat_task_defers_role_to_configuration():
+    assert DEFAULT_AI_ROLE.startswith("我是朝夕助手")
+    assert "只回答最后一条辅导员消息" in DEFAULT_AI_ROLE
+    assert SYSTEM_PROMPT.startswith(IDENTITY_PROMPT)
     assert "谈话提纲、评语润色或侧写分析" in SYSTEM_PROMPT
-    assert "你是" not in SYSTEM_PROMPT
     assert chat.CHAT_HISTORY_FILE.endswith(".enc")
 
 

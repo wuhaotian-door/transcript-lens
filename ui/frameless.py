@@ -33,7 +33,8 @@ from __future__ import annotations
 import sys
 from typing import Sequence
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -44,14 +45,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ui.anim import apply_shadow
-
 __all__ = [
     "CORNER_RADIUS",
     "RESIZE_MARGIN",
     "SHADOW_BLUR",
     "SHADOW_MARGIN",
     "TITLE_BAR_HEIGHT",
+    "WindowShadowHost",
     "WindowTitleBar",
     "apply_frameless",
     "build_root_frame",
@@ -323,25 +323,163 @@ def apply_frameless(window: QWidget) -> None:
     window.setObjectName("FramelessWindow")
 
 
+class WindowShadowHost(QWidget):
+    """承载圆角根容器的宿主，**自己画窗口阴影**。
+
+    ★★ 为什么不能再用 ``QGraphicsDropShadowEffect`` 挂整窗 ★★
+
+    效果会把承载控件（连同**所有子控件**）重定向渲染进一张离屏 pixmap：
+    任何一个子控件重绘 —— 鼠标微光跟随、呼吸光斑、按钮悬停 —— 都会让整窗
+    内容重新光栅化；且离屏路径**没有 ClearType**（AGENTS §17 实测：摘掉效果
+    前后 17.4% 像素不同、最大通道差 240）。表现就是"鼠标一动，窗口和字一起
+    发颤"，而所有几何断言全绿（控件位置一个都没变）。
+
+    这里把阴影画在**没有内容子控件**的宿主上：内容区的重绘不会触碰宿主，
+    宿主只在自身尺寸 / 圆角容器几何变化时重画一次（缓存 pixmap）。
+    视觉上仍是焦点模糊 15、垂直偏移 2、``#0F172A`` 的柔和外阴影。
+    """
+
+    #: 阴影由多层半透明圆角矩形叠出来（越靠内越不透明），再半分辨率上采样
+    _LAYERS = 10
+    _SUPERSAMPLE = 0.5
+
+    def __init__(self, container: QWidget) -> None:
+        super().__init__(container)
+        self.setObjectName("WindowShadowHost")
+        # 无背景、可透视：只画阴影，不填整块底色
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self._frame: QFrame | None = None
+        self._cache_key: tuple | None = None
+        self._cache: QPixmap | None = None
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(
+            SHADOW_MARGIN, SHADOW_MARGIN, SHADOW_MARGIN, SHADOW_MARGIN
+        )
+        self._layout.setSpacing(0)
+
+    # ------------------------------------------------------------ 关联容器
+    def set_frame(self, frame: QFrame) -> None:
+        self._frame = frame
+        self.refresh_shadow()
+
+    def refresh_shadow(self) -> None:
+        """内容和几何变化后重算阴影（只在尺寸 / 边距变化时调用）。
+
+        ★ 故意**不**在圆角容器上装事件过滤器：窗口销毁时容器会先于宿主
+          收尾，那时再 ``update()`` 一个正在析构的控件属于使用后释放。
+          几何变化本来就只有两个来源 —— 宿主自身 resize（会自动重绘）与
+          最大化 / 还原时的边距收放（由 :class:`_Chrome` 主动调用本方法）。
+        """
+        self._cache_key = None
+        self._cache = None
+        self.update()
+
+    # ------------------------------------------------------------ 绘制
+    def _frame_rect(self) -> QRect:
+        if self._frame is None or not _is_alive_widget(self._frame):
+            return QRect()
+        return QRect(self._frame.mapTo(self, QPoint(0, 0)), self._frame.size())
+
+    def paintEvent(self, _event) -> None:  # noqa: N802 - Qt 命名
+        frame_rect = self._frame_rect()
+        if frame_rect.isEmpty():
+            return
+        margins = self._layout.contentsMargins()
+        if margins.left() <= 0 and margins.top() <= 0:
+            # 最大化：边距收成 0，没有地方画阴影
+            return
+        pixmap = self._shadow_pixmap(frame_rect)
+        if pixmap is None or pixmap.isNull():
+            return
+        painter = QPainter(self)
+        painter.drawPixmap(0, 0, pixmap)
+        painter.end()
+
+    def _shadow_pixmap(self, frame_rect: QRect) -> QPixmap | None:
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        key = (self.width(), self.height(), round(dpr, 3), frame_rect.getRect())
+        if key == self._cache_key and self._cache is not None:
+            return self._cache
+
+        width = max(1, int(round(self.width() * dpr)))
+        height = max(1, int(round(self.height() * dpr)))
+        small_w = max(1, int(round(width * self._SUPERSAMPLE)))
+        small_h = max(1, int(round(height * self._SUPERSAMPLE)))
+        image = QImage(small_w, small_h, QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+
+        scale = dpr * self._SUPERSAMPLE
+        rect = QRectF(
+            frame_rect.x() * scale,
+            frame_rect.y() * scale + 2.0 * scale,  # 原效果 dy=2
+            frame_rect.width() * scale,
+            frame_rect.height() * scale,
+        )
+        radius = CORNER_RADIUS * scale
+        blur = SHADOW_BLUR * scale
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        for i in range(self._LAYERS, 0, -1):
+            t = i / float(self._LAYERS)  # 1.0 = 最外层
+            grow = blur * t
+            tint = QColor("#0F172A")
+            # 单层极淡（约 1~3/255），叠出 26/255 的柔和外阴影
+            tint.setAlpha(max(1, int(round(3.0 * (1.0 - 0.62 * t)))))
+            painter.setBrush(tint)
+            painter.drawRoundedRect(
+                rect.adjusted(-grow, -grow, grow, grow),
+                radius + grow,
+                radius + grow,
+            )
+        painter.end()
+
+        scaled = image.scaled(
+            width,
+            height,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        pixmap = QPixmap.fromImage(scaled)
+        pixmap.setDevicePixelRatio(dpr)
+        self._cache_key = key
+        self._cache = pixmap
+        return pixmap
+
+
+def _is_alive_widget(widget: QWidget) -> bool:
+    """控件是否还活着（``deleteLater`` 之后调 PySide 方法会抛 RuntimeError）。"""
+    try:
+        widget.objectName()
+        return True
+    except RuntimeError:
+        return False
+
+
 def build_root_frame(container: QWidget, *, name: str = "WindowRoot") -> QFrame:
     """在 ``container`` 上铺一层留了阴影边距的布局，返回那个圆角容器。
 
     之后所有内容都往返回的 frame 里塞。``container`` 对 ``QMainWindow``
     来说应该是 ``centralWidget()``（QMainWindow 自己的布局由 Qt 管着，
     不该硬塞）。
+
+    ★ 阴影由 :class:`WindowShadowHost` 自绘，**不再给整窗挂
+      ``QGraphicsDropShadowEffect``** —— 原因见该类的文档字符串。
     """
     from PySide6.QtWidgets import QVBoxLayout
 
-    layout = QVBoxLayout(container)
-    layout.setContentsMargins(SHADOW_MARGIN, SHADOW_MARGIN, SHADOW_MARGIN, SHADOW_MARGIN)
-    layout.setSpacing(0)
+    host = WindowShadowHost(container)
+    outer = QVBoxLayout(container)
+    outer.setContentsMargins(0, 0, 0, 0)
+    outer.setSpacing(0)
+    outer.addWidget(host)
 
-    frame = QFrame(container)
+    frame = QFrame(host)
     frame.setObjectName(name)
     frame.setFrameShape(QFrame.Shape.NoFrame)
-    # 窗口阴影。模糊度 15、垂直偏移 2 —— 太大像发光，太硬像描边。
-    apply_shadow(frame, blur=SHADOW_BLUR, dy=2)
-    layout.addWidget(frame)
+    host._layout.addWidget(frame)  # noqa: SLF001 - 宿主与容器的内部装配
+    host.set_frame(frame)
     return frame
 
 
@@ -497,10 +635,9 @@ class _Chrome(QObject):
             margin = 0 if maximized else SHADOW_MARGIN
             if layout.contentsMargins().left() != margin:
                 layout.setContentsMargins(margin, margin, margin, margin)
-        effect = self._root.graphicsEffect()
-        if effect is not None:
-            # 最大化时阴影必然被裁掉，关掉它省一次全窗口模糊
-            effect.setEnabled(not maximized)
+        # 边距收放后圆角容器几何变了，通知自绘阴影重新铺一次
+        if isinstance(container, WindowShadowHost):
+            container.refresh_shadow()
 
         flag = "true" if maximized else "false"
         for widget in (self._root, *self._corners):

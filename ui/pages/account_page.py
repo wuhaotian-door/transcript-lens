@@ -56,7 +56,7 @@ from core.recovery import RecoveryError, enable_recovery, recovery_info
 from core.session_token import clear_token
 from core.user_store import ROSTER_WRITE_LOCK
 from core.version import CURRENT_VERSION
-from ui.anim import make_card
+from ui.materials import BreathingIndicator, make_glass_card, make_page_hero
 from ui.recovery_code_dialog import show_recovery_code
 from ui.workbench_widgets import TaskDialog, button, label, review_table
 from ui.workers import run_async
@@ -115,6 +115,8 @@ class AccountPage(QWidget):
     def set_user(self, username: str) -> None:
         self._username = username or ""
         self._user_label.setText(self._username or "未登录")
+        if hasattr(self, "_account_dot"):
+            self._account_dot.set_tone("success" if self._username else "muted")
         self._refresh_recovery()
         self._archive_count.setText("")
         self._manage_archive_button.setEnabled(bool(self._username))
@@ -130,14 +132,32 @@ class AccountPage(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         body = QWidget()
         box = QVBoxLayout(body)
-        box.setContentsMargins(22, 20, 22, 20)
-        box.setSpacing(14)
+        box.setContentsMargins(24, 20, 24, 20)
+        box.setSpacing(15)
 
+        hero = make_page_hero()
+        hero_row = QHBoxLayout(hero)
+        hero_row.setContentsMargins(20, 16, 20, 16)
+        hero_row.setSpacing(12)
+        hero_col = QVBoxLayout()
+        hero_col.setSpacing(3)
+        hero_title_row = QHBoxLayout()
+        hero_title_row.setSpacing(8)
+        self._account_dot = BreathingIndicator("muted", size=11)
+        hero_title_row.addWidget(self._account_dot)
         title = QLabel("个人中心")
-        title.setObjectName("H1")
-        box.addWidget(title)
+        title.setObjectName("PageHeroTitle")
+        hero_title_row.addWidget(title)
+        hero_title_row.addStretch(1)
+        hero_col.addLayout(hero_title_row)
+        hero_sub = QLabel("管理当前辅导员账号身份、登录安全、找回码与学生归档记录")
+        hero_sub.setObjectName("PageHeroSub")
+        hero_sub.setWordWrap(True)
+        hero_col.addWidget(hero_sub)
+        hero_row.addLayout(hero_col, 1)
+        box.addWidget(hero)
 
-        account = make_card(shadow=False)
+        account = make_glass_card(object_name="GlassCard", reveal=True, tone="primary")
         account_row = QHBoxLayout(account)
         account_row.setContentsMargins(22, 18, 22, 18)
         identity = QVBoxLayout()
@@ -158,7 +178,7 @@ class AccountPage(QWidget):
         account_row.addWidget(switch)
         box.addWidget(account)
 
-        security = make_card(shadow=False)
+        security = make_glass_card(object_name="GlassCard", reveal=True, tone="verification")
         security_box = QVBoxLayout(security)
         security_box.setContentsMargins(22, 16, 22, 16)
         security_box.setSpacing(12)
@@ -185,7 +205,7 @@ class AccountPage(QWidget):
         ))
         box.addWidget(security)
 
-        archive = make_card(shadow=False)
+        archive = make_glass_card(object_name="GlassCard", reveal=True, tone="amber")
         archive_row = QHBoxLayout(archive)
         archive_row.setContentsMargins(22, 16, 22, 16)
         archive_text = QVBoxLayout()
@@ -198,7 +218,7 @@ class AccountPage(QWidget):
         archive_row.addWidget(self._manage_archive_button)
         box.addWidget(archive)
 
-        about = make_card(shadow=False)
+        about = make_glass_card(object_name="GlassCard", reveal=False)
         about_row = QHBoxLayout(about)
         about_row.setContentsMargins(22, 14, 22, 14)
         about_row.addWidget(self._section("关于"))

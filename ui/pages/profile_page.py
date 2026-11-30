@@ -52,12 +52,14 @@ from PySide6.QtWidgets import (
     QStyle,
     QStyledItemDelegate,
     QTabWidget,
+    QTextEdit,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+from core.ai.identity import sanitize_reply
 from core.ai.inference import InferenceUnavailable, friendly_error
 from core.ai.settings import role_preamble
 from core.archival import SEMESTER_ORDER, merge_records, partition, semester_rank, trend
@@ -67,7 +69,8 @@ from core.database import GradeHistoryDB, ProfileStore
 from core.student_deletion import purge_student
 from core.scholarship import list_classes, list_moral_scopes, load_moral, save_moral
 from core.user_store import ROSTER_WRITE_LOCK
-from ui.anim import make_card
+from ui.materials import BreathingIndicator, make_glass_card
+from ui.privacy import redact_sensitive as _redact
 from ui.intentions import (
     INTENTION_OPTIONS,
     KEY_PREFIX_NAME,
@@ -153,6 +156,7 @@ from ui.pages.profile_shared import (
     term_of_archive,
 )
 from ui.pages.semester_side_profile import SemesterSideProfilePage
+from ui.widgets.chat_bubbles import ChatBubbleView
 from ui.widgets.profile_reading import ProfileDocument, profile_scroll
 from ui.widgets.model_picker import CORE_MISSING_HINT, ModelPicker
 
@@ -160,6 +164,17 @@ logger = logging.getLogger(__name__)
 
 #: 还在跑的线程，防止被 GC 掉（Qt 里 QThread 被回收会直接崩）。
 _LIVE_WORKERS: set[Any] = set()
+
+
+def _clean_chat_reply(text: str, question: str) -> str:
+    """累计原文 → 复述/Markdown 清洗 → **再次脱敏**（#24 v12）。
+
+    ``sanitize_reply()`` 抹掉 ``**`` 会把 ``138**1234**5678``、
+    ``example**@fixture.test**`` 重新拼成完整字段，而滑动脱敏看的是清洗之前的
+    原文。气泡、历史与导出都必须用这份二次脱敏后的值。
+    """
+    return _redact(sanitize_reply(text, question))
+
 
 __all__ = [
     "ACTION_TEXT",
@@ -258,10 +273,10 @@ class StudentItemDelegate(QStyledItemDelegate):
         painter.drawText(QRect(ax, ay, _AVATAR, _AVATAR),
                          Qt.AlignmentFlag.AlignCenter, _initial(name))
 
-        # --- 右侧预留：预警点 / 缺学号角标 ---
+        # --- 右侧预留：预警点 / 缺学号角标 / 子类附加徽章 ---
         level = index.data(_ROLE_LEVEL) or ""
         has_id = bool(index.data(_ROLE_HAS_ID))
-        right_reserve = 22
+        right_reserve = 22 + self._extra_right_reserve(index, option)
 
         # --- 文字区 ---
         tx = ax + _AVATAR + 11
@@ -308,11 +323,22 @@ class StudentItemDelegate(QStyledItemDelegate):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawEllipse(cx - d // 2, cy - d // 2, d, d)
 
+        # --- 子类附加标识（默认什么都不画）---
+        self._paint_extra(painter, option, index)
+
         # --- 分隔线（最后一条不画）---
         painter.setPen(QColor("#F1F5F9"))
         painter.drawLine(rect.left() + 14, rect.bottom(),
                          rect.right() - 14, rect.bottom())
         painter.restore()
+
+    def _extra_right_reserve(self, index, option) -> int:
+        """子类附加标识需要预留的右侧像素（默认 0）。"""
+        return 0
+
+    def _paint_extra(self, painter: QPainter, option, index) -> None:
+        """子类画附加标识（默认什么都不画）。"""
+        return None
 
 
 def _fmt(value: float | None, digits: int = 2) -> str:
@@ -565,6 +591,49 @@ class _PageChatWorker(QThread):
             self.done.emit()
 
 
+class _ProfileChatInput(QTextEdit):
+    """页内谈话输入框：Enter 发送并拦截冒泡，Shift+Enter 换行。"""
+
+    returnPressed = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAcceptRichText(False)
+        self.setMinimumHeight(56)
+        self.setMaximumHeight(96)
+
+    def text(self) -> str:
+        return self.toPlainText()
+
+    def setText(self, text: str) -> None:
+        self.setPlainText(str(text or ""))
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                super().keyPressEvent(event)
+            else:
+                event.accept()
+                self.returnPressed.emit()
+            return
+        super().keyPressEvent(event)
+
+
+class _ProfileChatPane(QWidget):
+    """页内谈话容器：吸收冒泡到谈话区的回车键，防止继续传播给父级。"""
+
+    def __init__(self, on_return: Callable[[], None], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._on_return = on_return
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            event.accept()
+            self._on_return()
+            return
+        super().keyPressEvent(event)
+
+
 class ProfilePage(QWidget):
     """成绩档案页：左边学生名单，右边两级视图（详情页 / 学期侧写页）。
 
@@ -618,6 +687,9 @@ class ProfilePage(QWidget):
         self._chat_answer = ""
         self._chat_open = False
         self._chat_error = ""
+        # 跨分片复述清洗：本轮问题、累计原文、已经显示出去的清洗结果
+        self._chat_question = ""
+        self._chat_shown = ""
         self._chat_engine_reason = ""
         self._chat_model: Any = None
         self._chat_system_prompt = ""
@@ -645,6 +717,8 @@ class ProfilePage(QWidget):
     def set_user(self, username: str) -> None:
         """换人：清掉上一个人的库句柄与聊天状态，名单按新账户重建。"""
         self._username = (username or "").strip()
+        if hasattr(self, "_chat_view"):
+            self._chat_view.set_user_name(self._username)
         try:
             self._intentions = load_intentions(self._store, self._username) or {}
         except Exception:  # noqa: BLE001 - 意愿是便利数据，坏掉不该拦住整页
@@ -891,7 +965,7 @@ class ProfilePage(QWidget):
         return self._stack
 
     def _build_list_pane(self) -> QFrame:
-        card = make_card()
+        card = make_glass_card(object_name="GlassCard", reveal=False)
         card.setFixedWidth(LIST_WIDTH)
         box = QVBoxLayout(card)
         box.setContentsMargins(0, 0, 0, 12)
@@ -1264,7 +1338,7 @@ class ProfilePage(QWidget):
         return pane
 
     def _build_info_card(self) -> QFrame:
-        card = make_card()
+        card = make_glass_card(object_name="GlassCard", reveal=True, tone="primary")
         row = QHBoxLayout(card)
         row.setContentsMargins(20, 14, 20, 14)
         row.setSpacing(14)
@@ -1294,7 +1368,7 @@ class ProfilePage(QWidget):
         return card
 
     def _build_timeline_card(self) -> QFrame:
-        card = make_card()
+        card = make_glass_card(object_name="GlassCard", reveal=True, tone="primary")
         box = QVBoxLayout(card)
         box.setContentsMargins(20, 12, 20, 12)
         box.setSpacing(8)
@@ -1885,7 +1959,7 @@ class ProfilePage(QWidget):
         return pane
 
     def _build_moral_card(self) -> QFrame:
-        card = make_card()
+        card = make_glass_card(object_name="GlassCard", reveal=True, tone="amber")
         box = QHBoxLayout(card)
         box.setContentsMargins(16, 10, 16, 10)
         box.setSpacing(10)
@@ -1909,20 +1983,27 @@ class ProfilePage(QWidget):
         return card
 
     def _build_chat_pane(self) -> QWidget:
-        pane = QWidget()
+        pane = _ProfileChatPane(self._on_chat_pane_return)
         box = QVBoxLayout(pane)
         box.setContentsMargins(0, 10, 0, 0)
         box.setSpacing(10)
         box.addWidget(self._build_student_card())
 
-        self._chat_view = ProfileDocument(conversation=True)
-        self._chat_view.setMinimumHeight(180)
+        self._chat_view = ChatBubbleView(
+            user_name=self._username,
+            default_assistant_name="朝夕助手",
+        )
+        self._chat_view.setMinimumHeight(160)
         self._chat_view.setReadOnly(True)
-        self._chat_view.setPlaceholderText("谈话记录")
+        self._chat_view.setPlaceholderText("选择学生后即可开始 AI 辅导谈话")
         box.addWidget(self._chat_view, 1)
 
-        self._chat_input = QLineEdit()
-        self._chat_input.setPlaceholderText("输入消息（Enter 发送）")
+        self._chat_input = _ProfileChatInput(pane)
+        self._chat_input.setObjectName("chatInputEdit")
+        self._chat_input.setMinimumHeight(48)
+        self._chat_input.setMaximumHeight(74)
+        self._chat_input.setFixedHeight(62)
+        self._chat_input.setPlaceholderText("输入消息（Enter 发送，Shift+Enter 换行）")
         self._chat_input.returnPressed.connect(self._on_chat_send_clicked)
         box.addWidget(self._chat_input)
         self._chat_status = QLabel("选择学生后可开始谈话。")
@@ -1940,16 +2021,25 @@ class ProfilePage(QWidget):
         self._backend_setup_btn = QPushButton("下载推理核心")
         self._backend_setup_btn.setObjectName("Primary")
         self._backend_setup_btn.setMinimumHeight(34)
+        self._backend_setup_btn.setAutoDefault(False)
+        self._backend_setup_btn.setDefault(False)
         self._backend_setup_btn.clicked.connect(self._open_backend_setup)
         row.addWidget(self._backend_setup_btn)
         self._chat_send = QPushButton("发送")
         self._chat_send.setObjectName("Primary")
         self._chat_send.setMinimumHeight(34)
+        self._chat_send.setAutoDefault(False)
+        self._chat_send.setDefault(False)
         self._chat_send.clicked.connect(self._on_chat_send_clicked)
         row.addWidget(self._chat_send)
         box.addLayout(row)
         self._set_chat_enabled(False)
-        return profile_scroll(pane)
+        return pane
+
+    def _on_chat_pane_return(self) -> None:
+        if self._chat_worker is not None:
+            self._chat_status.setText("上一条还在回答，等它写完再来。")
+            self._chat_status.show()
 
     def _open_chat_model_settings(self) -> None:
         navigate = getattr(self.window(), "_go_model_center", None)
@@ -1966,7 +2056,7 @@ class ProfilePage(QWidget):
 
     def _build_student_card(self) -> QFrame:
         """当前学生的基本信息卡片（姓名 / 学号 / 班级）。"""
-        card = make_card()
+        card = make_glass_card(object_name="GlassCard", reveal=True, tone="primary")
         box = QHBoxLayout(card)
         box.setContentsMargins(16, 12, 16, 12)
         box.setSpacing(14)
@@ -1987,11 +2077,12 @@ class ProfilePage(QWidget):
         self._chat_meta.setMinimumWidth(240)
         info.addWidget(self._chat_meta)
         box.addLayout(info, 1)
+        box.addWidget(BreathingIndicator("primary", size=11))
 
         return card
 
     def _build_portrait(self) -> QFrame:
-        card = make_card(shadow=False, name="ProfilePortrait")
+        card = make_glass_card(object_name="ProfilePortrait", reveal=True, tone="primary")
         box = QVBoxLayout(card)
         box.setContentsMargins(20, 18, 20, 18)
         box.setSpacing(10)
@@ -2049,12 +2140,14 @@ class ProfilePage(QWidget):
         return card
 
     def _build_side_text(self) -> QFrame:
-        card = make_card()
+        card = make_glass_card(object_name="GlassCard", reveal=True, tone="amber")
         box = QVBoxLayout(card)
         box.setContentsMargins(20, 16, 20, 16)
         box.setSpacing(10)
 
         head = QHBoxLayout()
+        head.setSpacing(8)
+        head.addWidget(BreathingIndicator("amber", size=11))
         title = QLabel("AI 侧写")
         title.setObjectName("H2")
         head.addWidget(title)
@@ -2126,7 +2219,7 @@ class ProfilePage(QWidget):
         return holder
 
     def _build_intention(self) -> QFrame:
-        card = make_card()
+        card = make_glass_card(object_name="GlassCard", reveal=True, tone="verification")
         box = QVBoxLayout(card)
         box.setContentsMargins(20, 16, 20, 16)
         box.setSpacing(8)
@@ -2169,7 +2262,7 @@ class ProfilePage(QWidget):
         return card
 
     def _build_outline(self) -> QFrame:
-        card = make_card()
+        card = make_glass_card(object_name="GlassCard", reveal=True, tone="primary")
         box = QVBoxLayout(card)
         box.setContentsMargins(20, 16, 20, 16)
         box.setSpacing(10)
@@ -2294,10 +2387,10 @@ class ProfilePage(QWidget):
                     format_credit(row["credit"]),
                     "",                     # 「操作」列由委托画按钮
                 ])
-                item.setTextAlignment(1, int(Qt.AlignmentFlag.AlignRight
-                                             | Qt.AlignmentFlag.AlignVCenter))
-                item.setTextAlignment(2, int(Qt.AlignmentFlag.AlignRight
-                                             | Qt.AlignmentFlag.AlignVCenter))
+                item.setTextAlignment(1, Qt.AlignmentFlag.AlignRight
+                                             | Qt.AlignmentFlag.AlignVCenter)
+                item.setTextAlignment(2, Qt.AlignmentFlag.AlignRight
+                                             | Qt.AlignmentFlag.AlignVCenter)
                 self._grade_payloads[id(item)] = {
                     "term": str(semester or ""),
                     "row": row,
@@ -2757,6 +2850,9 @@ class ProfilePage(QWidget):
     def _on_side_chunk(self, piece: str) -> None:
         if not piece or not self._side_busy:
             return
+        if hasattr(self._side_text, "stream_chunk"):
+            self._side_text.stream_chunk(piece, start_entry=False)
+            return
         self._side_text.moveCursor(_CURSOR_END)
         self._side_text.insertPlainText(piece)
         self._side_text.moveCursor(_CURSOR_END)
@@ -2773,6 +2869,8 @@ class ProfilePage(QWidget):
         self._side_worker = None
         if worker is not None:
             worker.deleteLater()
+        if hasattr(self._side_text, "finish_stream"):
+            self._side_text.finish_stream()
         error = self._side_error
         self._side_error = ""
         self._set_side_busy(False, "")
@@ -2848,6 +2946,9 @@ class ProfilePage(QWidget):
     def _render_chat(self, key: str, student_id: str, name: str) -> None:
         """换人 = 换一份谈话记录 + 换一份学生数据。"""
         self._stop_chat_worker()
+        # 上一轮的问题/已显示文本绝不能带进下一个学生的气泡清洗
+        self._chat_question = ""
+        self._chat_shown = ""
         self._chat_student_id = str(student_id or "").strip()
         if self._chat_key != key:
             self._chat_key = key
@@ -3021,33 +3122,34 @@ class ProfilePage(QWidget):
         })
 
     def _render_chat_history(self) -> None:
-        """把记录画进只读框（**纯文本，不带任何 Markdown 记号**）。"""
+        """把记录画进双边磨砂玻璃气泡区（**纯文本，不带任何 Markdown 记号**）。"""
         self._chat_view.clear()
         for turn in self._chat_history:
-            speaker = "辅导员" if turn.get("role") == CHAT_ROLE_USER else "你"
+            role = CHAT_ROLE_ASSISTANT if turn.get("role") == CHAT_ROLE_ASSISTANT else CHAT_ROLE_USER
+            speaker = "辅导员" if role == CHAT_ROLE_USER else "你"
             clock = turn.get("time") or ""
-            stamp = f"（{clock}）" if clock else ""
-            tone = 'assistant' if turn.get('role') == CHAT_ROLE_ASSISTANT else 'user'
-            self._chat_view.append_entry(f"{speaker}{stamp}：{turn.get('text', '')}", tone)
-        self._chat_view.moveCursor(self._chat_view.textCursor().MoveOperation.End)
+            self._chat_view.append_message(
+                role,
+                turn.get("text", ""),
+                speaker=speaker,
+                time_text=clock,
+                plain_time=clock,
+            )
+        self._chat_view.scroll_to_bottom()
 
     def _append_chat_line(self, text: str) -> None:
         tone = "assistant" if text.startswith("你：") else "user"
         self._chat_view.append_entry(text, tone)
 
     def _append_chat_chunk(self, piece: str) -> None:
-        """流式：第一块写"你："并换行，后面的**原地续写**（每块都换行会竖成一列）。"""
+        """流式：第一块写"你："并换行，后面的**原地续写**并驱动模糊到清晰显影。"""
         if not piece:
             return
         if not self._chat_open:
             self._chat_open = True
-            self._append_chat_line(f"你：{piece}")
+            self._chat_view.stream_chunk(piece, start_entry=True, prefix="你：", tone="assistant")
             return
-        cursor = self._chat_view.textCursor()
-        cursor.movePosition(cursor.MoveOperation.End)
-        cursor.insertText(piece)
-        self._chat_view.setTextCursor(cursor)
-        self._chat_view.ensureCursorVisible()
+        self._chat_view.stream_chunk(piece, start_entry=False)
 
     def _refresh_chat_availability(self) -> None:
         if not self._chat_key:
@@ -3135,6 +3237,10 @@ class ProfilePage(QWidget):
         return self._chat_engine
 
     def _on_chat_send_clicked(self) -> None:
+        if self._chat_worker is not None:
+            self._chat_status.setText("上一条还在回答，等它写完再来。")
+            self._chat_status.show()
+            return
         text = self._chat_input.text().strip()
         if not text:
             return
@@ -3148,6 +3254,7 @@ class ProfilePage(QWidget):
             return False
         if self._chat_worker is not None and self._chat_worker.isRunning():
             self._chat_status.setText("上一条还在回答，等它写完再来。")
+            self._chat_status.show()
             return False
         if not self._chat_input.isEnabled():
             return False
@@ -3163,6 +3270,9 @@ class ProfilePage(QWidget):
 
         self._remember_chat(CHAT_ROLE_USER, text)
         self._append_chat_line(f"辅导员：{text}")
+        # ★ 开始生成前立即摆出 AI 气泡 + 头像与「思考中」占位。
+        #   说话人沿用原有「你：」前缀，历史序列化格式（toPlainText）保持不变。
+        self._chat_view.begin_thinking(speaker="你")
         prompt = role_preamble(self._store, self._username) + build_chat_prompt(
             self._chat_system_prompt or "", self._chat_history
         )
@@ -3170,11 +3280,14 @@ class ProfilePage(QWidget):
         self._chat_answer = ""
         self._chat_open = False
         self._chat_error = ""
+        self._chat_question = text
+        self._chat_shown = ""
         self._chat_status.setText("正在生成，请稍候…")
         self._chat_status.show()
         self._set_chat_enabled(False)
 
-        worker = _PageChatWorker(engine, prompt, stop=CHAT_STOP_WORDS)
+        # ui 层补「\n你：」：提示词以「你：」收尾，模型很容易接着再写一遍
+        worker = _PageChatWorker(engine, prompt, stop=CHAT_STOP_WORDS + ("\n你：", "\n你:"))
         worker.chunk.connect(self._on_chat_chunk)
         worker.failed.connect(self._on_chat_failed)
         worker.done.connect(self._on_chat_finished)
@@ -3195,11 +3308,41 @@ class ProfilePage(QWidget):
         if self._chat_worker is None:
             return
         self._chat_answer += piece
-        self._append_chat_chunk(piece)
+        # ★ 复述清洗在**累计原文**上做（#379 ②）：模型把用户问题拆进多个
+        #   分片重复时，只清洗单块是抓不到的。清洗结果被截短就整段重建。
+        clean = _clean_chat_reply(self._chat_answer, self._chat_question)
+        if not clean:
+            return
+        if not self._chat_open:
+            self._chat_open = True
+            self._chat_view.stream_chunk(clean, start_entry=True, prefix="你：", tone="assistant")
+            self._chat_shown = clean
+            return
+        if clean.startswith(self._chat_shown):
+            delta = clean[len(self._chat_shown):]
+            if delta:
+                self._append_chat_chunk(delta)
+                self._chat_shown = clean
+            return
+        self._chat_view.replace_stream_text(clean)
+        self._chat_shown = clean
+
+    def _finalize_chat_answer(self, clean: str) -> None:
+        """收尾时把气泡同步到清洗后的终值（排队 chunk 可能还没派发）。"""
+        if not clean or clean == self._chat_shown:
+            return
+        if not self._chat_open:
+            self._chat_open = True
+            self._chat_view.stream_chunk(clean, start_entry=True, prefix="你：", tone="assistant")
+        else:
+            self._chat_view.replace_stream_text(clean)
+        self._chat_shown = clean
 
     def _on_chat_failed(self, message: str) -> None:
         # ★ 中文人话由 ``_ChatWorker`` 翻好（它已经过了 ``friendly_error``）
         self._chat_error = message or "这次生成没有成功，可以再试一次。"
+        # 还在「思考中」就整行移除；中文原因由状态行负责（不留空气泡）
+        self._chat_view.cancel_thinking()
 
     def _on_chat_finished(self) -> None:
         """生成结束：记下回答、写盘、恢复输入区。"""
@@ -3212,14 +3355,18 @@ class ProfilePage(QWidget):
         self._chat_worker = None
         if current is not None:
             # 线程自己攒的那一份最完整（排队的 chunk 信号可能还没派发到主线程）
-            answer = str(getattr(current, "answer", "") or "").strip()
-            if not answer:
-                answer = self._chat_answer.strip()
+            raw = str(getattr(current, "answer", "") or "").strip()
+            if not raw:
+                raw = self._chat_answer.strip()
+            # 入历史前同样清洗 —— 否则气泡干净了，提示词和导出里还带着复述
+            answer = _clean_chat_reply(raw, self._chat_question).strip()
             if answer:
+                self._finalize_chat_answer(answer)
                 self._remember_chat(CHAT_ROLE_ASSISTANT, answer)
             current.deleteLater()
 
         self._chat_answer = ""
+        self._chat_view.finish_stream()
         self._save_chat_history()
         # ★ 先刷新可用性（把输入区按引擎/模型现状摆正），**再**贴失败原因 ——
         #   反过来的话"可以开始谈话"会把刚写上去的中文原因当场抹掉（症状：
@@ -3240,6 +3387,9 @@ class ProfilePage(QWidget):
         """
         worker = self._chat_worker
         self._chat_worker = None
+        # 停掉生成时不允许留下一个永远「思考中」的气泡
+        if hasattr(self, "_chat_view"):
+            self._chat_view.cancel_thinking()
         if worker is None:
             return
         cancel = getattr(worker, "cancel", None)

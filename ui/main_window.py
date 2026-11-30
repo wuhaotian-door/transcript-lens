@@ -43,16 +43,20 @@ from __future__ import annotations
 import logging
 import traceback
 
-from PySide6.QtCore import QTimer, Qt, Signal
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import QPointF, QRectF, QTimer, Qt, Signal
+from PySide6.QtGui import QColor, QKeySequence, QPainter, QPainterPath, QPen, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
+    QProxyStyle,
     QPushButton,
     QStackedWidget,
+    QStyle,
     QVBoxLayout,
     QWidget,
 )
@@ -69,24 +73,42 @@ from ui.frameless import (
     toggle_maximize,
 )
 from ui.intentions import load_intentions
+from ui.materials import (
+    AmbientSurfaceFrame,
+    BreathingIndicator,
+    make_page_hero,
+    sync_appearance_from_disk,
+)
 from ui.pages.model_center_page import ModelCenterPage
 from ui.pages import (
     AccountPage,
     AnalysisPage,
     ArchivePage,
+    PartyPage,
     ProfilePage,
     ScholarshipPage,
     SettingsPage,
 )
 
 from core.sensitive_vault import SensitiveVault
+from ui.data_bus import DataBus
 from ui.pages.mentor_page import MentorPage
 from ui.pages.workbench_page import WorkbenchPage
 from ui.pages.student_details import StudentDetails, edit_interview
 from ui.student_import_dialog import StudentImportDialog
 from ui.workbench_widgets import button, label
 
-__all__ = ["APP_NAME", "MainWindow", "NAV_ITEMS", "PROFILE_NAV_KEY", "TOPBAR_HEIGHT"]
+__all__ = [
+    "APP_NAME",
+    "ARCHIVE_PAGE_INDEX",
+    "DEFAULT_PAGE",
+    "GRADES_PAGE_INDEX",
+    "MainWindow",
+    "NAV_ITEMS",
+    "PARTY_PAGE_INDEX",
+    "PROFILE_NAV_KEY",
+    "TOPBAR_HEIGHT",
+]
 
 #: 本模块的日志器。补档失败**只记 warning**，绝不影响导入结果、绝不弹窗。
 logger = logging.getLogger(__name__)
@@ -112,25 +134,111 @@ NAV_ITEMS: tuple[tuple[str, str], ...] = (
     ("workbench", "▦  工作台"),
     ("analysis", "📊  成绩透析"),
     ("archive", "📈  成长档案"),
+    ("party", "☆  党员发展"),
     ("mentor", "📷  导师自核"),
     ("models", "🧩  模型中心"),
     ("settings", "⚙️  设置"),
     ("account", "👤  个人中心"),
 )
 
+
+def _nav_index(target_key: str) -> int:
+    """从 ``NAV_ITEMS`` 推导指定导航键的下标，避免硬编码页码。"""
+    return next(
+        position
+        for position, (key, _title) in enumerate(NAV_ITEMS)
+        if key == target_key
+    )
+
+
+WORKBENCH_PAGE_INDEX = _nav_index("workbench")
+GRADES_PAGE_INDEX = _nav_index("analysis")
 #: 成长档案页在 ``NAV_ITEMS`` 里的下标
-ARCHIVE_PAGE_INDEX = next(
-    position
-    for position, (key, _title) in enumerate(NAV_ITEMS)
-    if key == "archive"
-)
+ARCHIVE_PAGE_INDEX = _nav_index("archive")
+#: 党员发展页在 ``NAV_ITEMS`` 里的下标
+PARTY_PAGE_INDEX = _nav_index("party")
+MENTOR_PAGE_INDEX = _nav_index("mentor")
+MODELS_PAGE_INDEX = _nav_index("models")
+SETTINGS_PAGE_INDEX = _nav_index("settings")
+ACCOUNT_PAGE_INDEX = _nav_index("account")
 
 #: 兼容旧代码引用
 PROFILE_NAV_KEY = "archive"
 PROFILE_PAGE_INDEX = ARCHIVE_PAGE_INDEX
 
-DEFAULT_PAGE = 0
-GRADES_PAGE_INDEX = next(i for i, (key, _) in enumerate(NAV_ITEMS) if key == "analysis")
+DEFAULT_PAGE = WORKBENCH_PAGE_INDEX
+
+
+class _CheckIndicatorStyle(QProxyStyle):
+    """矢量自绘复选框指示器，确保高 DPI 与打包版 exe 中选中对勾始终清晰锐利。"""
+
+    def drawPrimitive(self, element, option, painter, widget=None) -> None:  # noqa: N802 - Qt API
+        if element == QStyle.PrimitiveElement.PE_IndicatorCheckBox and option is not None:
+            rect = QRectF(option.rect).adjusted(0.5, 0.5, -0.5, -0.5)
+            side = min(rect.width(), rect.height(), 16.0)
+            cx = rect.center().x()
+            cy = rect.center().y()
+            box = QRectF(cx - side / 2.0, cy - side / 2.0, side, side)
+            state = option.state
+            enabled = bool(state & QStyle.StateFlag.State_Enabled)
+            checked = bool(state & QStyle.StateFlag.State_On)
+            partial = bool(state & QStyle.StateFlag.State_NoChange)
+            hovered = bool(state & QStyle.StateFlag.State_MouseOver)
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            if checked or partial:
+                fill = QColor("#3B82F6" if enabled else "#BFD3F5")
+                border = QColor("#2F76E8" if (hovered and enabled) else ("#3B82F6" if enabled else "#BFD3F5"))
+            else:
+                fill = QColor("#FFFFFF" if enabled else "#F1F5F9")
+                border = QColor("#3B82F6" if (hovered and enabled) else ("#CBD5E1" if enabled else "#E2E8F0"))
+            painter.setBrush(fill)
+            painter.setPen(QPen(border, 1.2))
+            painter.drawRoundedRect(box, 4.0, 4.0)
+            if checked:
+                path = QPainterPath()
+                path.moveTo(QPointF(box.left() + side * 0.23, box.top() + side * 0.52))
+                path.lineTo(QPointF(box.left() + side * 0.43, box.top() + side * 0.72))
+                path.lineTo(QPointF(box.left() + side * 0.78, box.top() + side * 0.30))
+                pen = QPen(
+                    QColor("#FFFFFF"),
+                    2.0,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                    Qt.PenJoinStyle.RoundJoin,
+                )
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPath(path)
+            elif partial:
+                pen = QPen(
+                    QColor("#FFFFFF"),
+                    2.0,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                )
+                painter.setPen(pen)
+                painter.drawLine(
+                    QPointF(box.left() + side * 0.26, box.center().y()),
+                    QPointF(box.right() - side * 0.26, box.center().y()),
+                )
+            painter.restore()
+            return
+        super().drawPrimitive(element, option, painter, widget)
+
+
+def _ensure_checkbox_indicator_style() -> None:
+    """在主窗初始化时为应用挂载一次复选框对勾绘制风格，并保留已有全局 QSS。"""
+    app = QApplication.instance()
+    if not isinstance(app, QApplication):
+        return
+    if app.property("_tlCheckStyleInstalled"):
+        return
+    sheet = app.styleSheet()
+    app.setStyle(_CheckIndicatorStyle())
+    app.setProperty("_tlCheckStyleInstalled", True)
+    if sheet:
+        app.setStyleSheet(sheet)
 
 
 class MainWindow(QMainWindow):
@@ -145,11 +253,15 @@ class MainWindow(QMainWindow):
 
     def __init__(self, store: CryptoStore | None = None, root: str | None = None) -> None:
         super().__init__()
+        _ensure_checkbox_indicator_style()
         self._store = store if store is not None else CryptoStore(root)
         self._data_root = root
         self._username = ""
         self.vault = None
         self._details_return_index = ARCHIVE_PAGE_INDEX
+        self.data_bus = DataBus(self)
+        self._dirty: dict[QWidget, Any] = {}
+        self._pending_class: tuple[str, str] | None = None
 
         self.setWindowTitle(f"{APP_NAME} · v{CURRENT_VERSION}")
         # ★ 无边框 + 透明底必须在 show() 之前设好
@@ -158,8 +270,11 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1100 + 2 * SHADOW_MARGIN, 700 + 2 * SHADOW_MARGIN)
         self.resize(1240 + 2 * SHADOW_MARGIN, 780 + 2 * SHADOW_MARGIN)
         self.setWindowOpacity(0.0)
+        sync_appearance_from_disk(self._data_root)
 
         self._build()
+        self.analysis_page.set_data_bus(self.data_bus)
+        self.settings_page.data_bus = self.data_bus
         self._wire()
 
     # ---------------------------------------------------------------- 搭界面
@@ -190,6 +305,7 @@ class MainWindow(QMainWindow):
         self.workbench_page = WorkbenchPage(self._store)
         self.analysis_page = AnalysisPage(self._store)
         self.archive_page = ArchivePage(self._store)
+        self.party_page = PartyPage(self._store)
         self.scholarship_page = ScholarshipPage(self._store)
         self.model_center_page = ModelCenterPage(self._store)
         self.settings_page = SettingsPage(self._store, self._data_root)
@@ -202,6 +318,7 @@ class MainWindow(QMainWindow):
             self.workbench_page,
             self._build_grade_workspace(),
             self.archive_page,
+            self.party_page,
             self.mentor_page,
             self.model_center_page,
             self.settings_page,
@@ -227,12 +344,33 @@ class MainWindow(QMainWindow):
         page = QWidget()
         body = QVBoxLayout(page)
         body.setContentsMargins(0, 0, 0, 0)
-        row = QHBoxLayout()
-        row.setContentsMargins(22, 14, 22, 0)
-        row.addWidget(label("成绩透析", "H2"))
-        row.addStretch(1)
+        body.setSpacing(0)
+
+        hero_wrap = QWidget()
+        hero_outer = QVBoxLayout(hero_wrap)
+        hero_outer.setContentsMargins(22, 16, 22, 4)
+        hero = make_page_hero()
+        row = QHBoxLayout(hero)
+        row.setContentsMargins(20, 14, 20, 14)
+        row.setSpacing(12)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(3)
+        title_line = QHBoxLayout()
+        title_line.setSpacing(8)
+        title_line.addWidget(BreathingIndicator("primary", size=11))
+        title_line.addWidget(label("成绩透析", "PageHeroTitle"))
+        title_line.addStretch(1)
+        title_col.addLayout(title_line)
+        subtitle = label("多口径学分加权分析与学年奖学金综合测算", "PageHeroSub")
+        subtitle.setWordWrap(True)
+        title_col.addWidget(subtitle)
+        row.addLayout(title_col, 1)
+
         tabs = QButtonGroup(page)
         views = QStackedWidget(page)
+        self.analysis_page.set_embedded(True)
+        self.scholarship_page.set_embedded(True)
         for index, (title, content) in enumerate((
             ("智育分析", self.analysis_page),
             ("奖学金测算", self.scholarship_page),
@@ -247,13 +385,13 @@ class MainWindow(QMainWindow):
             key = QShortcut(QKeySequence(f"Ctrl+{index + 1}"), page)
             key.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             key.activated.connect(tab.click)
-        body.addLayout(row)
+        hero_outer.addWidget(hero)
+        body.addWidget(hero_wrap)
         body.addWidget(views, 1)
         return page
 
     def _build_sidebar(self) -> QFrame:
-        side = QFrame()
-        side.setObjectName("Sidebar")
+        side = AmbientSurfaceFrame("sidebar", object_name="Sidebar")
         side.setFixedWidth(SIDEBAR_WIDTH)
 
         box = QVBoxLayout(side)
@@ -297,12 +435,28 @@ class MainWindow(QMainWindow):
 
         box.addStretch(1)
 
+        divider = QFrame()
+        divider.setObjectName("SidebarDivider")
+        divider.setFixedHeight(1)
+        box.addWidget(divider)
+
+        footer = QWidget()
+        footer_row = QHBoxLayout(footer)
+        footer_row.setContentsMargins(16, 12, 14, 14)
+        footer_row.setSpacing(7)
+        self._sidebar_dot = BreathingIndicator("amber", size=10)
+        footer_row.addWidget(self._sidebar_dot)
+        footer_text = QLabel("本地加密守护")
+        footer_text.setObjectName("SidebarFooter")
+        footer_row.addWidget(footer_text, 1)
+        box.addWidget(footer)
+
         return side
 
     def _build_topbar(self) -> WindowTitleBar:
         """顶栏 = 自定义标题栏。
 
-        左边是用户名，右边是当前页名；
+        左边是当前工作区名称，右边是状态光点与当前用户名；
         中间 ``addStretch(1)`` 顶开。
         三个窗口按钮由 :class:`ui.frameless.WindowTitleBar` 自己加。
 
@@ -313,10 +467,18 @@ class MainWindow(QMainWindow):
         """
         strip = QWidget()
         box = QHBoxLayout(strip)
-        box.setContentsMargins(0, 0, 0, 0)
+        box.setContentsMargins(6, 0, 0, 0)
         box.setSpacing(10)
 
+        self._top_page_label = QLabel(NAV_ITEMS[DEFAULT_PAGE][1].split()[-1])
+        self._top_page_label.setObjectName("TopPageTitle")
+        box.addWidget(self._top_page_label)
+
         box.addStretch(1)
+
+        self._status_indicator = BreathingIndicator("muted", size=12)
+        self._status_indicator.setToolTip("本地加密工作区状态")
+        box.addWidget(self._status_indicator)
 
         self._user_label = QLabel("（未登录）")
         self._user_label.setObjectName("TopMeta")
@@ -360,14 +522,21 @@ class MainWindow(QMainWindow):
         self.mentor_page.model_center.connect(self._go_model_center)
         self.student_details.back.connect(self._return_from_details)
         self.student_details.model_center.connect(self._go_model_center)
+        # ★ #386：资料页改完姓名/性别/年龄后，成长档案等名单必须重读主档，
+        #   否则返回上一页仍显示旧名（这条信号原先没有接收方）。
+        self.student_details.profile_changed.connect(self._on_student_profile_changed)
         self.settings_page.student_data_cleared.connect(self._on_all_student_data_cleared)
         # 设置页导出用的数据来自智育分析页（不复制数据，只给个取值函数）
         self.settings_page.set_export_provider(self.analysis_page.export_records)
-        # ★ 导入完一个班 → 成长档案 / 奖学金两页立刻能选到它，不用切页重进
+        # ★ 导入完一个班 → 记录待刷新的班级上下文，由 data_changed 统一刷新
         self.analysis_page.class_saved.connect(self._on_class_saved)
+        self.data_bus.data_changed.connect(self._on_data_changed)
         self.archive_page.student_deleted.connect(self._on_student_deleted, Qt.ConnectionType.QueuedConnection)
         self.archive_page.class_deleted.connect(self._on_class_deleted, Qt.ConnectionType.QueuedConnection)
         self.archive_page.model_settings_requested.connect(self._go_model_center)
+        # ★ v2.0.2 F：党员发展阶段写回主档后，成长档案名单的红底金字标识与
+        #   个人侧写抬头要跟着重读（一处真源 + 信号刷新，AGENTS §18）。
+        self.party_page.roster_changed.connect(self.archive_page.reload)
         # ★ v1.9.1：设置页删完成绩库 → 别的页面读的是**同一个库**，
         #   不刷新就会继续显示已经删掉的学生（AGENTS §18：一处真源 + 信号刷新）。
         #   ★ 这条信号原先**没有接收方**（第一波只把发射端做出来了）。
@@ -386,9 +555,11 @@ class MainWindow(QMainWindow):
         self.settings_page.vault = self.vault
         self.archive_page.vault = self.vault
         self.workbench_page.set_user(self._username)
+        self._status_indicator.set_tone("success" if self._username else "muted")
         self._user_label.setText(self._username or "（未登录）")
         self.analysis_page.set_user(self._username)
         self.archive_page.set_user(self._username)
+        self.party_page.set_user(self._username)
         self.scholarship_page.set_user(self._username)
         self.model_center_page.set_user(self._username)
         self.settings_page.set_user(self._username)
@@ -404,22 +575,44 @@ class MainWindow(QMainWindow):
             logger.exception("刷新档案 GPA 失败")
 
     def _on_class_saved(self, class_name: str) -> None:
-        """刚导入了一个班 —— 让奖学金页和成长档案页立刻能看到新数据。
+        """记录本次刚保存的班级与学年，待统一刷新事件消费。"""
+        self._pending_class = (class_name, self.analysis_page.term[:2])
 
-        ★ 这里**只是刷新**，不替用户选中、也不自动跳页。
-          用户刚导完成绩，多半还想继续看智育分析。
-        ★ 刷新失败**只打日志、不弹窗**：数据已经存进去了，
-          某一页没刷新出来是显示问题，不该打断用户看成绩。
-        """
+    def _on_data_changed(self, _kinds: object, _revision: int) -> None:
+        pending = self._pending_class
+        self._pending_class = None
         try:
-            self.scholarship_page.reload_classes(select=class_name, year=self.analysis_page.term[:2])
+            if pending is not None:
+                self.scholarship_page.reload_classes(select=pending[0], year=pending[1])
+            else:
+                self.scholarship_page.reload_classes(select=self.scholarship_page.current_class)
         except Exception:  # noqa: BLE001
-            traceback.print_exc()
-        self.mentor_page.reload()
-        try:
-            self.archive_page.reload()
-        except Exception:  # noqa: BLE001
-            traceback.print_exc()
+            logger.exception("刷新奖学金页失败")
+
+        current = self._stack.currentWidget()
+        for page, callback in (
+            (self.archive_page, self.archive_page.reload),
+            (self.mentor_page, self.mentor_page.reload),
+            (self.workbench_page, self.workbench_page.refresh),
+        ):
+            if current is page:
+                try:
+                    callback()
+                except Exception:  # noqa: BLE001
+                    logger.exception("刷新当前页失败")
+            else:
+                self._dirty[page] = callback
+
+    def _flush_dirty(self, index: int) -> None:
+        widget = self._stack.widget(index)
+        if widget is None:
+            return
+        callback = self._dirty.pop(widget, None)
+        if callable(callback):
+            try:
+                callback()
+            except Exception:  # noqa: BLE001
+                logger.exception("切换页刷新失败")
 
     def _go_model_center(self) -> None:
         self.goto(self._stack.indexOf(self.model_center_page))
@@ -484,9 +677,24 @@ class MainWindow(QMainWindow):
         """切到第 ``index`` 页（带动画）。"""
         if self._stack.currentWidget() is self.student_details and index != self._stack.currentIndex():
             self.student_details.forget()
+        self._flush_dirty(index)
         if not self._switcher.switch(index):
             # 被 _busy 锁吃掉或本来就在这页 —— 把选中态拨回去，别让界面说谎
             self._sync_nav(self._stack.currentIndex())
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if self.data_bus.busy:
+            answer = QMessageBox.question(
+                self,
+                "正在保存",
+                "正在保存成绩，确定退出？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+        super().closeEvent(event)
 
     def show_and_fade_in(self, username: str) -> None:
         """显示窗口 + 淡入。登录窗淡出之后由主程序调这个。
@@ -585,6 +793,35 @@ class MainWindow(QMainWindow):
         self.scholarship_page.reload_classes(select=self.scholarship_page.current_class)
         self.analysis_page._archive = None
 
+    def _on_student_profile_changed(self, sid: str) -> None:
+        """资料页保存了姓名/性别/年龄 → 各页名单重读主档。
+
+        ★ 退出资料页只是切页、不会重读主档（``_return_from_details``）；
+          成长档案列表 / 个人侧写抬头若不同步，就会一直显示改名前的姓名
+          （#386 返工项）。
+        ★ 刷新失败只打日志、不弹窗 —— 资料已经写进加密主档，不该回头吓用户
+          （AGENTS §18：一处真源 + 信号刷新）。
+        """
+        for target, method in (
+            (self.archive_page, "reload"),
+            (self.mentor_page, "reload"),
+            (self.workbench_page, "refresh"),
+        ):
+            callback = getattr(target, method, None)
+            if not callable(callback):
+                continue
+            try:
+                callback()
+            except Exception:  # noqa: BLE001 - 刷新失败只打日志（AGENTS §18）
+                logger.exception("资料修改后刷新 %s 失败", type(target).__name__)
+        sid = str(sid or "").strip()
+        select = getattr(self.archive_page, "_select_student_by_id", None)
+        if sid and callable(select):
+            try:
+                select(sid)
+            except Exception:  # noqa: BLE001
+                logger.exception("资料修改后恢复成长档案选中失败")
+
     def _on_all_student_data_cleared(self):
         if self.vault:
             self.vault.lock()
@@ -613,11 +850,19 @@ class MainWindow(QMainWindow):
             self.profile_page.set_roster(rows)
 
     def _sync_nav(self, index: int) -> None:
-        """把侧栏选中态对齐到当前页。"""
-        if self._stack.widget(index) is self.student_details:
+        """把侧栏选中态对齐到当前页，并同步顶栏页面标题。"""
+        self._flush_dirty(index)
+        is_details = self._stack.widget(index) is self.student_details
+        if is_details:
             index = ARCHIVE_PAGE_INDEX
         for position, button in enumerate(self._nav_buttons):
             button.setChecked(position == index)
+        if hasattr(self, "_top_page_label"):
+            if is_details:
+                self._top_page_label.setText("成长档案 · 学生资料")
+            elif 0 <= index < len(NAV_ITEMS):
+                raw_title = NAV_ITEMS[index][1].split()[-1]
+                self._top_page_label.setText(raw_title)
 
     # ---------------------------------------------------------------- 自检用
     @property

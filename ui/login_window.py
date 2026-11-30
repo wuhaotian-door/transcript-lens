@@ -98,6 +98,7 @@ from ui.frameless import (
 )
 from ui.recovery_code_dialog import show_recovery_code
 from ui.first_run import mark_first_run
+from ui.materials import AmbientSurfaceFrame, BreathingIndicator
 from ui.workers import run_async
 
 __all__ = ["APP_VERSION", "MIN_PASSWORD_LENGTH", "SLOGAN", "LoginWindow"]
@@ -195,8 +196,7 @@ class LoginWindow(QWidget):
         card_box.addWidget(body, 1)
 
     def _build_brand(self) -> QFrame:
-        brand = QFrame()
-        brand.setObjectName("LoginBrand")
+        brand = AmbientSurfaceFrame("login_brand", object_name="LoginBrand")
         brand.setFixedWidth(_BRAND_WIDTH)
 
         box = QVBoxLayout(brand)
@@ -218,6 +218,16 @@ class LoginWindow(QWidget):
         box.addWidget(slogan)
 
         box.addStretch(1)
+
+        foot = QHBoxLayout()
+        foot.setContentsMargins(0, 0, 0, 0)
+        foot.setSpacing(8)
+        self._brand_indicator = BreathingIndicator("amber", size=11)
+        foot.addWidget(self._brand_indicator)
+        foot_note = QLabel("本地加密存储 · 数据不离机")
+        foot_note.setObjectName("BrandAmbientNote")
+        foot.addWidget(foot_note, 1)
+        box.addLayout(foot)
         return brand
 
     # --- 登录页 ---

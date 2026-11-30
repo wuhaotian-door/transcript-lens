@@ -125,7 +125,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build_exe.ps1 -Both
 core/        解析、校验、加权、加密存储、逻辑表 API、更新器、本地推理
 ui/          PySide6 界面（无边框窗口、页面、对话框、样式）
 ai/          本地模板与云端适配骨架（默认不启用）
-tests/       单元测试与假数据（887+ 用例）
+tests/       单元测试与假数据（1086+ 用例）
 tools/       分片发布等辅助脚本
 update/      版本清单与模型清单（Gitee raw 读取）
 docs/        开发总纲、更新手册、分发与发布 SOP

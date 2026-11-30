@@ -70,3 +70,6 @@ subagents/
 # 本地临时探针目录（selfcheck / pytest 用）
 .tl_tmp/
 /_icon_work/
+.venv/
+.deps/
+/testdata.zip

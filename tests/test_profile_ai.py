@@ -388,10 +388,8 @@ def test_ai_tab_has_a_card_a_read_only_view_and_an_input_row(page: ProfilePage) 
     ai = page._tabs.widget(2)
 
     assert ai is not None
-    views = ai.findChildren(QTextEdit)
-    assert views and all(view.isReadOnly() for view in views)
-    inputs = ai.findChildren(QLineEdit)
-    assert inputs and inputs[0].isEnabled() is False      # 没选学生 → 还不能发
+    assert page._chat_view.isReadOnly() is True
+    assert page._chat_input.isEnabled() is False          # 没选学生 → 还不能发
     buttons = [button.text() for button in ai.findChildren(QPushButton)]
     assert "发送" in buttons
     assert "下载推理核心" in buttons
@@ -461,7 +459,8 @@ def test_system_prompt_keeps_the_template_wording_verbatim() -> None:
     assert prompt == CHAT_SYSTEM_PROMPT_TEMPLATE.replace(
         "{学生JSON}", '{"学号": "2023001"}'
     )
-    assert prompt.startswith("当前任务是协助辅导员与一名学生进行谈话。")
+    assert prompt.startswith("当前任务是协助辅导员与一名学生进行谈话。我是朝夕助手")
+    assert "只回答最后一条辅导员消息，禁止复述对话记录或用户问题" in prompt
     assert prompt.endswith("请根据这些数据提供谈话建议、侧写分析或评语润色。")
     assert "**" not in prompt and "`" not in prompt        # §24：界面文案零 Markdown
 

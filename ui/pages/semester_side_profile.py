@@ -44,7 +44,7 @@ import re
 from typing import Any
 
 from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QColor, QTextCursor
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QGridLayout,
@@ -72,8 +72,8 @@ from core.ai.settings import role_preamble
 from core.crypto_store import CryptoStore
 from core.database import ProfileStore
 from core.gpa import DEFAULT_SCHEME, resolve_scheme, scheme_label
-from ui.anim import make_card
 from ui.intentions import student_key
+from ui.materials import BreathingIndicator, make_glass_card, make_page_hero
 from ui.pages import profile_shared
 from ui.widgets.profile_reading import ProfileDocument, profile_scroll
 from ui.widgets.model_picker import CORE_MISSING_HINT, ModelPicker
@@ -223,23 +223,29 @@ class SemesterSideProfile(QWidget):
         root.setContentsMargins(20, 16, 20, 16)
         root.setSpacing(12)
 
-        self._back_button = QToolButton(self)
+        hero = make_page_hero()
+        hero_box = QVBoxLayout(hero)
+        hero_box.setContentsMargins(18, 14, 18, 14)
+        hero_box.setSpacing(6)
+
+        self._back_button = QToolButton(hero)
         self._back_button.setObjectName("BackLink")
         self._back_button.setText("← 返回档案")
         self._back_button.setAutoRaise(True)
         self._back_button.setCursor(Qt.PointingHandCursor)
         self._back_button.clicked.connect(self.backRequested.emit)
-        root.addWidget(self._back_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        hero_box.addWidget(self._back_button, alignment=Qt.AlignmentFlag.AlignLeft)
 
-        self._title_label = QLabel(self)
-        self._title_label.setObjectName("H1")
+        self._title_label = QLabel(hero)
+        self._title_label.setObjectName("PageHeroTitle")
         self._title_label.setWordWrap(True)
-        root.addWidget(self._title_label)
+        hero_box.addWidget(self._title_label)
 
-        self._student_label = QLabel(self)
-        self._student_label.setObjectName("ProfileMeta")
+        self._student_label = QLabel(hero)
+        self._student_label.setObjectName("PageHeroSub")
         self._student_label.setWordWrap(True)
-        root.addWidget(self._student_label)
+        hero_box.addWidget(self._student_label)
+        root.addWidget(hero)
 
         content = QWidget()
         self._body_layout = QVBoxLayout(content)
@@ -283,7 +289,7 @@ class SemesterSideProfile(QWidget):
                 self._metrics.setColumnStretch(column, int(column < columns))
 
     def _build_courses_panel(self) -> QWidget:
-        panel = make_card(shadow=False, name="ProfilePanel")
+        panel = make_glass_card(object_name="ProfilePanel", reveal=True, tone="primary")
         box = QVBoxLayout(panel)
         box.setContentsMargins(14, 14, 14, 14)
         box.setSpacing(10)
@@ -327,7 +333,7 @@ class SemesterSideProfile(QWidget):
         return panel
 
     def _build_portrait_panel(self) -> QWidget:
-        portrait = make_card(shadow=False, name="ProfilePortrait")
+        portrait = make_glass_card(object_name="ProfilePortrait", reveal=True, tone="primary")
         box = QVBoxLayout(portrait)
         box.setContentsMargins(16, 14, 16, 14)
         box.setSpacing(10)
@@ -361,13 +367,19 @@ class SemesterSideProfile(QWidget):
         return label
 
     def _build_side_panel(self) -> QWidget:
-        side = make_card(shadow=False, name="ProfilePanel")
+        side = make_glass_card(object_name="ProfilePanel", reveal=True, tone="amber")
         side_box = QVBoxLayout(side)
-        side_box.setContentsMargins(14, 14, 14, 14)
+        side_box.setContentsMargins(16, 14, 16, 14)
         side_box.setSpacing(10)
+        head_row = QHBoxLayout()
+        head_row.setSpacing(8)
+        self._ai_live_dot = BreathingIndicator("primary", size=11, parent=side)
+        head_row.addWidget(self._ai_live_dot)
         title = QLabel("AI 侧写", side)
         title.setObjectName("H2")
-        side_box.addWidget(title)
+        head_row.addWidget(title)
+        head_row.addStretch(1)
+        side_box.addLayout(head_row)
         self._ai_status = QLabel("尚未生成", side)
         self._ai_status.setObjectName("ProfileMeta")
         self._ai_status.setWordWrap(True)
@@ -585,6 +597,7 @@ class SemesterSideProfile(QWidget):
             return
         self._text_context = context
         self._ai_error = ""
+        self._ai_text.reset_stream_clarity()
         self._ai_text.clear()
         self._ai_status.setText("尚未生成")
         self._load_saved_side_text()
@@ -712,6 +725,7 @@ class SemesterSideProfile(QWidget):
 
         store = self._store if isinstance(self._store, CryptoStore) else getattr(self._store, "store", None)
         prompt = role_preamble(store, self._username) + self._side_prompt(rows)
+        self._ai_text.reset_stream_clarity()
         self._ai_text.clear()
         self._ai_error = ""
         self._ai_status.setText("正在生成本学期侧写……")
@@ -741,10 +755,7 @@ class SemesterSideProfile(QWidget):
     def _on_chunk(self, worker: _SemesterSideWorker, text: str) -> None:
         if worker is not self._side_worker:
             return
-        cursor = self._ai_text.textCursor()
-        cursor.movePosition(QTextCursor.End)
-        self._ai_text.setTextCursor(cursor)
-        self._ai_text.insertPlainText(text)
+        self._ai_text.stream_chunk(text, start_entry=False)
 
     def _on_failed(self, worker: _SemesterSideWorker, message: str) -> None:
         if worker is not self._side_worker:
@@ -755,6 +766,7 @@ class SemesterSideProfile(QWidget):
         if worker is not self._side_worker:
             return
         self._side_worker = None
+        self._ai_text.finish_stream()
         self._set_busy(False)
         if self._ai_error:
             message = self._ai_error
@@ -772,6 +784,8 @@ class SemesterSideProfile(QWidget):
         self._generate_button.setEnabled(not busy)
         self._save_button.setEnabled(not busy)
         self._model_picker.setEnabled(not busy)
+        if hasattr(self, "_ai_live_dot"):
+            self._ai_live_dot.set_tone("amber" if busy else "primary")
 
     # --------------------------------------------------------------- 保存
     def _save_side_text(self) -> None:

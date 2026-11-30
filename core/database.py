@@ -60,6 +60,7 @@ pytest 可以直接 import、直接用，不需要 ``QT_QPA_PLATFORM=offscreen``
 
 from __future__ import annotations
 
+from datetime import date
 import logging
 import re
 from typing import Any, Callable
@@ -1538,6 +1539,46 @@ def _student_rows(store: CryptoStore, username: str) -> int:
         return 0
 
 
+_STUDENT_OPTIONAL_FIELDS = ("birth_date", "id_number", "age", "party_stage", "party_note")
+
+
+def _student_row_for_read(row: dict[str, Any]) -> dict[str, Any]:
+    """兼容旧主档，只在读取副本补齐可选字段。"""
+    return {**dict.fromkeys(_STUDENT_OPTIONAL_FIELDS, ""), **row}
+
+
+def _parse_student_birth_date(value: Any) -> date | None:
+    text = _clean_text(value)
+    if not text:
+        return None
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
+        try:
+            return date.fromisoformat(text)
+        except ValueError:
+            pass
+    raise ValueError("出生日期须为有效日期，格式为 YYYY-MM-DD，或留空。")
+
+
+def _student_age_text(value: Any) -> str:
+    text = _clean_text(value)
+    if not text:
+        return ""
+    if not re.fullmatch(r"[0-9]{1,3}", text) or int(text) > 150:
+        raise ValueError("年龄须为 0 至 150 的整数，或留空。")
+    return str(int(text))
+
+
+def _student_optional_value(field: str, value: Any) -> str:
+    if field == "birth_date":
+        birth = _parse_student_birth_date(value)
+        return birth.isoformat() if birth is not None else ""
+    if field == "age":
+        return _student_age_text(value)
+    if field == "id_number":
+        return "".join(_clean_text(value).split())
+    return _clean_text(value)
+
+
 class StudentStore:
     """``students`` 表：**学生主档**（v1.9.2）。
     落盘位置：``<user_dir>/students.json.enc``（应用级加密）。
@@ -1581,7 +1622,7 @@ class StudentStore:
     # -- 读 -----------------------------------------------------------------
     def all_rows(self) -> list[dict[str, Any]]:
         """整张表（**含归档**），按学号排序。"""
-        rows = [dict(row) for row in self._load().values()]
+        rows = [_student_row_for_read(row) for row in self._load().values()]
         rows.sort(key=lambda row: (str(row.get("student_id") or ""), str(row.get("name") or "")))
         return rows
 
@@ -1607,7 +1648,7 @@ class StudentStore:
         """按学号取一行（**找得到就返回副本**，改它不影响库里的内容）。"""
         key = _student_id_of(student_id)
         row = self._load().get(key)
-        return None if row is None else dict(row)
+        return None if row is None else _student_row_for_read(row)
 
     def has(self, student_id: str) -> bool:
         """这个学号在不在主档里。"""
@@ -1672,7 +1713,8 @@ class StudentStore:
 
     def add(self, student_id: str = "", name: str = "", class_name: str = "",
             note: str = "", *, gender: str = "", source: str = "manual",
-            archived: bool = False) -> dict[str, Any]:
+            archived: bool = False, birth_date: str = "", id_number: str = "",
+            age: int | str = "") -> dict[str, Any]:
         """新建一个学生（**学号与姓名都必填**），学号重复抛 :class:`DuplicateStudentError`。
 
         Args:
@@ -1682,6 +1724,9 @@ class StudentStore:
             note: 备注（可空）
             source: 来源，见 :data:`STUDENT_SOURCES`（默认 ``manual``）
             archived: 建档时就归档（默认不归档）
+            birth_date: 出生日期（YYYY-MM-DD，可空）
+            id_number: 证件号码（可空，去除空格）
+            age: 手填年龄（0 至 150，可空）
 
         Returns:
             新建成的那一行（副本）。
@@ -1714,16 +1759,20 @@ class StudentStore:
             "created_at": stamp,
             "updated_at": stamp,
         }
+        for field, value in (("birth_date", birth_date), ("id_number", id_number), ("age", age)):
+            cleaned = _student_optional_value(field, value)
+            if cleaned:
+                row[field] = cleaned
         rows[key] = row
         self._write(rows)
         self._audit(OP_STUDENT_ADD, key, f"新建学生 {clean_name}")
-        return dict(row)
+        return _student_row_for_read(row)
 
     def update(self, sid: str, *, _record: bool = True,
                **changes: Any) -> dict[str, Any]:
         """改一个学生的字段：**只改传进来的那几个**（``None`` 一律视为"没传"）。
 
-        可改：姓名、班级、性别、备注、归档、来源。
+        可改：姓名、班级、性别、出生日期、证件号码、年龄、发展阶段及阶段备注、备注、归档、来源。
 
         Args:
             student_id: 学号
@@ -1754,16 +1803,25 @@ class StudentStore:
             if field in ("name", "source") and not text:
                 continue                        # 姓名 / 来源不许被空值抹掉
             updated[field] = text
+        for field in _STUDENT_OPTIONAL_FIELDS:
+            value = changes.get(field)
+            if value is None:
+                continue
+            cleaned = _student_optional_value(field, value)
+            if cleaned:
+                updated[field] = cleaned
+            else:
+                updated.pop(field, None)
         if changes.get("archived") is not None:
             updated["archived"] = bool(changes["archived"])
-        updated["updated_at"] = _now()
         if updated == row:
-            return dict(row)
+            return _student_row_for_read(row)
+        updated["updated_at"] = _now()
         rows[key] = updated
         self._write(rows)
         if _record:
             self._audit(OP_STUDENT_EDIT, key, "修改学生信息")
-        return dict(updated)
+        return _student_row_for_read(updated)
 
     def upsert_import(self, student_id: str = "", name: str = "", class_name: str = "",
                       *, source: str = "import") -> dict[str, Any]:
@@ -1824,7 +1882,7 @@ class StudentStore:
             if updated != row:
                 rows[key] = updated
                 changed = True
-            saved.append(dict(updated))
+            saved.append(_student_row_for_read(updated))
         if changed:
             self._write(rows)
         if audit:
@@ -1874,7 +1932,7 @@ class StudentStore:
             rows.pop(old, None)
         rows[new] = updated
         self._write(rows)
-        return dict(updated)
+        return _student_row_for_read(updated)
 
     def remove(self, student_id: str) -> bool:
         """从主档里删掉一行（**只删这一行**）。
@@ -1910,6 +1968,7 @@ class StudentStore:
                             type(exc).__name__, exc)
 
     def _load(self, *, strict: bool = False) -> dict[str, dict[str, Any]]:
+        # 导入事务和改学号直接序列化这里的行，默认值留在公开读取接口。
         from core.workbench_journal import recover_import
 
         recover_import(self._store, self._username)

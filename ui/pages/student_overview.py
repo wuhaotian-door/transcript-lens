@@ -13,10 +13,12 @@ from core.database import StudentStore
 from core.gpa import DEFAULT_SCHEME, credit_of, resolve_scheme, scheme_label
 from ui.academic_context import AcademicContext
 from ui.anim import make_card
+from ui.materials import BreathingIndicator, make_glass_card, make_page_hero
 from ui.pages.profile_shared import (
     course_rows_from_archive, format_credit, format_score, group_grades_by_term, history_rows_for,
     rows_gpa, rows_weighted_mean, score_is_failed,
 )
+from ui.widgets.party_badge import PartyStageBadge
 from ui.widgets.profile_reading import ProfileDocument, profile_scroll
 from ui.workbench_widgets import TaskDialog, button, review_table, unlock
 
@@ -52,7 +54,13 @@ class StudentOverviewPage(QWidget):
         layout = QVBoxLayout(body)
         layout.setContentsMargins(0, 0, 8, 4)
         layout.setSpacing(14)
+        hero = make_page_hero()
+        hero_box = QVBoxLayout(hero)
+        hero_box.setContentsMargins(20, 14, 20, 16)
+        hero_box.setSpacing(8)
+
         header = QHBoxLayout()
+        header.setSpacing(10)
         back = QPushButton("‹ 返回档案")
         back.setObjectName("Ghost")
         back.setMinimumHeight(34)
@@ -64,24 +72,33 @@ class StudentOverviewPage(QWidget):
         interviews.setMinimumHeight(34)
         interviews.clicked.connect(self.interview_requested.emit)
         header.addWidget(interviews)
+        header.addWidget(BreathingIndicator("amber", size=11))
         self._talk = QPushButton("全学期 AI 分析")
         self._talk.setObjectName("Primary")
         self._talk.setMinimumHeight(34)
         self._talk.clicked.connect(self._open_chat)
         header.addWidget(self._talk)
-        layout.addLayout(header)
+        hero_box.addLayout(header)
 
         title = QLabel("个人专属侧写")
-        title.setObjectName("H1")
-        layout.addWidget(title)
+        title.setObjectName("PageHeroTitle")
+        hero_box.addWidget(title)
+        identity_row = QHBoxLayout()
+        identity_row.setSpacing(8)
         self._identity = QLabel("")
-        self._identity.setObjectName("ProfileMeta")
+        self._identity.setObjectName("PageHeroSub")
         self._identity.setWordWrap(True)
-        layout.addWidget(self._identity)
+        identity_row.addWidget(self._identity, 1)
+        # 党员发展阶段标识（红底金字 + 金色呼吸光；未标记时隐藏）
+        self._party_badge = PartyStageBadge()
+        self._party_badge.setVisible(False)
+        identity_row.addWidget(self._party_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        hero_box.addLayout(identity_row)
+        layout.addWidget(hero)
 
-        summary = make_card(shadow=False, name="ProfilePortrait")
+        summary = make_glass_card(object_name="ProfilePortrait", reveal=True, tone="primary")
         metrics = QHBoxLayout(summary)
-        metrics.setContentsMargins(16, 14, 16, 14)
+        metrics.setContentsMargins(18, 14, 18, 14)
         self._metrics = []
         for caption in ("已导入", "累计加权均分", "累计 GPA", "最近变化"):
             column = QVBoxLayout()
@@ -97,9 +114,9 @@ class StudentOverviewPage(QWidget):
         self._metrics[1].setToolTip("按必修和限选课程的学分加权。")
         layout.addWidget(summary)
 
-        review = make_card(shadow=False, name="ProfilePanel")
+        review = make_glass_card(object_name="ProfilePanel", reveal=True, tone="verification")
         review_box = QVBoxLayout(review)
-        review_box.setContentsMargins(16, 14, 16, 14)
+        review_box.setContentsMargins(18, 14, 18, 14)
         review_header = QHBoxLayout()
         review_title = QLabel("全面总评")
         review_title.setObjectName("H2")
@@ -117,7 +134,7 @@ class StudentOverviewPage(QWidget):
         review_box.addWidget(self._review_text)
         layout.addWidget(review)
 
-        panel = make_card(shadow=False, name="ProfilePanel")
+        panel = make_glass_card(object_name="ProfilePanel", reveal=True, tone="primary")
         box = QVBoxLayout(panel)
         box.setContentsMargins(16, 14, 16, 14)
         box.setSpacing(10)
@@ -160,9 +177,23 @@ class StudentOverviewPage(QWidget):
         self._store, self._username = store, username
         self._sid = student.student_id
         record = StudentStore(store=store, username=username).get(self._sid) if store and username else None
-        identity = [student.student, student.student_id, class_name, (record or {}).get("gender", "")]
+        record = record or {}
+        birth = str(record.get("birth_date") or "").strip()
+        age = str(record.get("age") or "").strip()
+        aging = f"出生 {birth}" if birth else (f"年龄 {age}" if age else "")
+        # 姓名/性别以学生主档为准（资料页编辑后下一次打开即可见新值）
+        identity = [
+            str(record.get("name") or student.student or ""),
+            student.student_id,
+            class_name,
+            str(record.get("gender") or ""),
+            aging,
+        ]
         self._manual_review = ""
         self._identity.setText("  ·  ".join(part for part in identity if part))
+        stage = str(record.get("party_stage") or "")
+        self._party_badge.set_stage(stage)
+        self._party_badge.setVisible(bool(stage))
         rows = course_rows_from_archive(student)
         if rows:
             effective = replace(student, records=student.calculation_records)

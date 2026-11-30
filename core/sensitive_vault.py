@@ -20,6 +20,8 @@ from core.crypto_store import (
 from core.user_store import ROSTER_WRITE_LOCK, load_user_json, save_user_json
 
 LOCK_SECONDS = 600
+LOCK_CHOICES = (5, 10, 30)
+PRIVACY_FILE = "privacy_settings.json.enc"
 AUDIT_FILE = "audit/sensitive_access.json.enc"
 CONTACT_FIELDS = ("student_phone", "father_phone", "mother_phone", "guardian_phone")
 CONTACT_LABELS = ("学生本人", "父亲", "母亲", "其他监护人")
@@ -60,10 +62,31 @@ class SensitiveVault:
         self._last_access = 0.0
         self._failures = 0
         self._retry_at = 0.0
+        self.lock_seconds = LOCK_SECONDS
+        if self.username:
+            try:
+                cfg = load_user_json(self.store, self.username, PRIVACY_FILE, {}, strict=True)
+                minutes = int(cfg.get("lock_minutes", LOCK_SECONDS // 60)) if isinstance(cfg, dict) else 0
+                if minutes in LOCK_CHOICES:
+                    self.lock_seconds = minutes * 60
+            except (CryptoError, OSError, ValueError, TypeError):
+                self.lock_seconds = LOCK_SECONDS
+
+    @property
+    def lock_minutes(self) -> int:
+        return self.lock_seconds // 60
+
+    def set_lock_minutes(self, minutes: int) -> None:
+        if minutes not in LOCK_CHOICES:
+            raise ValueError(f"不支持的自动锁定时间：{minutes} 分钟")
+        if not self.username:
+            raise CryptoError("未登录账户，无法保存隐私设置。")
+        save_user_json(self.store, self.username, PRIVACY_FILE, {"lock_minutes": int(minutes)})
+        self.lock_seconds = int(minutes) * 60
 
     @property
     def unlocked(self) -> bool:
-        if self._key is not None and time.monotonic() - self._last_access >= LOCK_SECONDS:
+        if self._key is not None and time.monotonic() - self._last_access >= self.lock_seconds:
             self.lock()
         return self._key is not None
 

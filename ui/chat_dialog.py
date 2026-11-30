@@ -44,15 +44,23 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QSizePolicy,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
-from ui.widgets.profile_reading import ProfileDocument, profile_scroll
+from ui.materials import AmbientSurfaceFrame, BreathingIndicator, make_glass_card
+from ui.privacy import redact_sensitive as _redact
+from ui.widgets.chat_bubbles import ChatBubbleView
 from ui.academic_context import AcademicContext
 from ui.widgets.model_picker import CORE_MISSING_HINT, ModelPicker
 
+from core.ai.identity import (
+    IDENTITY_PROMPT,
+    STOP_WORDS as IDENTITY_STOP_WORDS,
+    sanitize_reply,
+)
 from core.ai.settings import role_preamble
 from core.ai.inference import (
     DEFAULT_MAX_TOKENS,
@@ -72,8 +80,14 @@ __all__ = [
     "open_chat",
 ]
 
-#: 通用谈话任务说明。角色由模型中心的账号设置统一提供。
-SYSTEM_PROMPT = "请根据对话上下文提供谈话提纲、评语润色或侧写分析等专业建议。"
+#: 通用谈话任务说明。★ 身份兜底：``IDENTITY_PROMPT`` 用**第一人称**说明
+#: 「我是朝夕助手……」，即使用户在模型中心自定义了角色，模型也不会忘记
+#: 自己是谁（human #322：AI 曾自称"你是助手"）。默认角色仍由
+#: ``role_preamble()`` 在 worker 里再前置一次 —— 重复是可接受的冗余。
+SYSTEM_PROMPT = (
+    IDENTITY_PROMPT
+    + "请根据对话上下文提供谈话提纲、评语润色或侧写分析等专业建议。"
+)
 
 #: 谈话记录的文件名。放在用户自己的加密目录 ``u_<uid>/`` 下，
 #: 后缀必须是 ``.enc`` —— ``save_encrypted`` 会当场拒绝写成 .json
@@ -92,14 +106,27 @@ MAX_CONTEXT_TURNS = 12
 #: 提示词的字符上限（双保险：一轮很长时按字符再裁一次）。
 MAX_PROMPT_CHARS = 4000
 
-#: 生成时的停止串：模型一旦开始"扮演辅导员"就停。
-STOP_WORDS = ("\n辅导员：", "辅导员：")
+#: 生成时的停止串：模型一旦开始复述对话记录 / 扮演对方就停。
+#: 真源是 core.ai.identity，覆盖全角/半角冒号与辅导员、用户、助手、Human、Assistant；
+#: ui 层再补「\n你：」—— 提示词正是以「你：」收尾，模型很容易接着再写一遍。
+STOP_WORDS = IDENTITY_STOP_WORDS + ("\n你：", "\n你:")
 
 #: 谈话记录里的两种角色。存盘用英文键（结构稳定），显示才翻成中文。
 ROLE_USER = "user"
 ROLE_ASSISTANT = "assistant"
 
 _SPEAKER = {ROLE_USER: "辅导员", ROLE_ASSISTANT: "你"}
+
+
+def _clean_reply(text: str, question: str) -> str:
+    """累计原文 → 复述/Markdown 清洗 → **再次脱敏**（#24 v12）。
+
+    ``sanitize_reply()`` 抹掉 ``**`` 会把 ``138**1234**5678``、
+    ``example**@fixture.test**`` 重新拼成完整字段；滑动脱敏看的是清洗**之前**
+    的原文，识别不到这种跨标记组合。流式、收尾、入历史三处统一走这份值，
+    保证界面上没有、历史与导出里也没有。
+    """
+    return _redact(sanitize_reply(text, question))
 
 #: 线程还在跑、但对话框已经关掉时，**必须**留个引用给它 ——
 #: 一个还在运行的 ``QThread`` 被 Python 回收会让进程直接消失
@@ -286,7 +313,7 @@ class _ChatWorker(QThread):
 class ChatInputEdit(QTextEdit):
     """支持多行打字、Enter 快捷发送与 Shift+Enter 换行的聊天输入框。
 
-    兼容 QLineEdit 的调用契约（text / setText / clear / returnPressed）。
+    兼容 QLineEdit 的调用契约（text / setText / clear / setMaxLength / returnPressed）。
     """
 
     returnPressed = Signal()
@@ -296,22 +323,46 @@ class ChatInputEdit(QTextEdit):
         self.setAcceptRichText(False)
         self.setMinimumHeight(64)
         self.setMaximumHeight(110)
+        self._max_length = 0
+        self.textChanged.connect(self._enforce_max_length)
+
+    def setMaxLength(self, length: int) -> None:  # noqa: N802 - 兼容 QLineEdit 契约
+        self._max_length = max(0, int(length))
+        self._enforce_max_length()
+
+    def _enforce_max_length(self) -> None:
+        if self._max_length <= 0:
+            return
+        plain = self.toPlainText()
+        if len(plain) <= self._max_length:
+            return
+        cursor = self.textCursor()
+        pos = min(cursor.position(), self._max_length)
+        self.blockSignals(True)
+        self.setPlainText(plain[: self._max_length])
+        cursor = self.textCursor()
+        cursor.setPosition(pos)
+        self.setTextCursor(cursor)
+        self.blockSignals(False)
 
     def text(self) -> str:
         return self.toPlainText()
 
     def setText(self, text: str) -> None:
-        self.setPlainText(text)
+        value = str(text or "")
+        if self._max_length > 0:
+            value = value[: self._max_length]
+        self.setPlainText(value)
 
     def keyPressEvent(self, event) -> None:
-        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
-            if event.modifiers() & Qt.ShiftModifier:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
                 super().keyPressEvent(event)
             else:
-                self.returnPressed.emit()
                 event.accept()
-        else:
-            super().keyPressEvent(event)
+                self.returnPressed.emit()
+            return
+        super().keyPressEvent(event)
 
 
 class ChatDialog(QDialog):
@@ -346,8 +397,10 @@ class ChatDialog(QDialog):
         super().__init__(parent)
         self._academic_context = academic_context
         self.setWindowTitle("全学期 AI 分析" if academic_context else "AI 谈话助手")
+        self.setWindowFlag(Qt.WindowType.WindowMinimizeButtonHint, True)
+        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
         self.resize(980, 640)
-        self.setMinimumSize(540, 420)
+        self.setMinimumSize(640, 480)
 
         self._store = store if store is not None else getattr(parent, "_store", None)
         self._username = username or str(getattr(parent, "_username", "") or "")
@@ -369,6 +422,10 @@ class ChatDialog(QDialog):
         self._last_error = ""
         # 这一轮回答是否已经在记录框里"落笔"了（流式显示时只在第一块写一次说话人）
         self._answer_open = False
+        # 跨分片复述清洗：累计原文、当前问题、已经显示出去的清洗结果
+        self._question_text = ""
+        self._raw_answer = ""
+        self._shown_answer = ""
 
         self._build()
         if models is None:
@@ -381,43 +438,72 @@ class ChatDialog(QDialog):
 
     # ---------------------------------------------------------------- 搭界面
     def _build(self) -> None:
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(18, 14, 14, 14)
-        content = QWidget()
-        root = QVBoxLayout(content)
-        root.setContentsMargins(0, 0, 8, 4)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
         root.setSpacing(12)
-        outer.addWidget(profile_scroll(content))
 
+        banner = AmbientSurfaceFrame("ai_banner", object_name="AiBanner")
+        banner_row = QHBoxLayout(banner)
+        banner_row.setContentsMargins(20, 15, 20, 15)
+        banner_row.setSpacing(12)
+        banner_col = QVBoxLayout()
+        banner_col.setSpacing(4)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
+        self._live_dot = BreathingIndicator("primary", size=12)
+        title_row.addWidget(self._live_dot)
         head = QLabel(self.windowTitle())
-        head.setObjectName("H1")
-        root.addWidget(head)
+        head.setObjectName("AiBannerTitle")
+        title_row.addWidget(head)
+        title_row.addStretch(1)
+        banner_col.addLayout(title_row)
+
         if self._academic_context is not None:
             context = self._academic_context
-            description = QLabel(
-                f"已接入 {len(context.courses)} 个学期的 {context.course_count} 条课程记录。"
-                "可指定学期或课程提问。"
+            sub_text = (
+                f"已接入 {len(context.courses)} 个学期的 {context.course_count} 条课程记录，"
+                "支持指定学期或课程进行流式分析。"
             )
-            description.setObjectName("Muted")
-            description.setWordWrap(True)
-            root.addWidget(description)
+        else:
+            sub_text = "本地离线流式对话，支持多轮学业辅导与谈心提纲梳理。"
+        description = QLabel(sub_text)
+        description.setObjectName("AiBannerSub")
+        description.setWordWrap(True)
+        banner_col.addWidget(description)
+        banner_row.addLayout(banner_col, 1)
 
-        self.history_view = ProfileDocument(conversation=True)
+        self._live_pill = QLabel("本地流式就绪")
+        self._live_pill.setObjectName("AiLivePill")
+        banner_row.addWidget(self._live_pill, 0, Qt.AlignmentFlag.AlignTop)
+        root.addWidget(banner)
+
+        history_card = make_glass_card(object_name="GlassCard", reveal=False)
+        history_box = QVBoxLayout(history_card)
+        history_box.setContentsMargins(10, 10, 10, 10)
+        self.history_view = ChatBubbleView(
+            user_name=self._username,
+            default_assistant_name="朝夕助手",
+        )
         self.history_view.setReadOnly(True)
-        self.history_view.setMinimumHeight(220)
-        self.history_view.setPlaceholderText("谈话记录")
+        self.history_view.setMinimumHeight(240)
+        self.history_view.setPlaceholderText("在这里输入学业辅导或谈心问题，AI 将以双边对话气泡流式回复。")
         self.history_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.history_view.customContextMenuRequested.connect(self._history_menu)
-        root.addWidget(self.history_view, 1)
+        history_box.addWidget(self.history_view, 1)
+        root.addWidget(history_card, 1)
 
-        input_container = QFrame()
-        input_container.setObjectName("Card")
+        input_container = make_glass_card(object_name="Card", reveal=True, tone="primary")
+        input_container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         input_box = QVBoxLayout(input_container)
-        input_box.setContentsMargins(12, 10, 12, 10)
+        input_box.setContentsMargins(14, 12, 14, 12)
         input_box.setSpacing(8)
 
         self.input_edit = ChatInputEdit(input_container)
         self.input_edit.setObjectName("chatInputEdit")
+        self.input_edit.setMinimumHeight(56)
+        self.input_edit.setMaximumHeight(84)
+        self.input_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.input_edit.setFixedHeight(74)
         self.input_edit.setPlaceholderText("输入消息（Enter 发送，Shift+Enter 换行）")
         self.input_edit.returnPressed.connect(self._on_send_clicked)
         self.input_edit.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -426,11 +512,11 @@ class ChatDialog(QDialog):
 
         self.status_label = QLabel("")
         self.status_label.setObjectName("Muted")
-        self.status_label.setWordWrap(True)
-        input_box.addWidget(self.status_label)
+        self.status_label.setWordWrap(False)
+        self.status_label.setMinimumHeight(20)
 
         action_row = QHBoxLayout()
-        action_row.setSpacing(8)
+        action_row.setSpacing(10)
         self.model_combo = QComboBox(self)
         self.model_combo.hide()
         self.model_combo.currentIndexChanged.connect(self._on_model_changed)
@@ -439,11 +525,13 @@ class ChatDialog(QDialog):
         self._model_picker.model_selected.connect(self._pick_model)
         self._model_picker.library_requested.connect(self._open_model_settings)
         action_row.addWidget(self._model_picker)
-        action_row.addStretch()
+        action_row.addWidget(self.status_label, 1)
 
         self.backend_setup_btn = QPushButton("下载推理核心")
         self.backend_setup_btn.setObjectName("Primary")
         self.backend_setup_btn.setMinimumHeight(34)
+        self.backend_setup_btn.setAutoDefault(False)
+        self.backend_setup_btn.setDefault(False)
         self.backend_setup_btn.clicked.connect(self._open_backend_setup)
         action_row.addWidget(self.backend_setup_btn)
 
@@ -451,11 +539,17 @@ class ChatDialog(QDialog):
         self.send_button.setObjectName("Primary")
         self.send_button.setMinimumHeight(34)
         self.send_button.setMinimumWidth(88)
+        self.send_button.setAutoDefault(False)
+        self.send_button.setDefault(False)
         self.send_button.clicked.connect(self._on_send_clicked)
         action_row.addWidget(self.send_button)
 
         input_box.addLayout(action_row)
         root.addWidget(input_container)
+
+        for btn in self.findChildren(QPushButton):
+            btn.setAutoDefault(False)
+            btn.setDefault(False)
 
     def _history_menu(self, position) -> None:
         menu = self.history_view.createStandardContextMenu()
@@ -632,7 +726,7 @@ class ChatDialog(QDialog):
 
         self.status_label.setText(message)
         self.status_label.setToolTip(reason if not engine_ready else "")
-        self.status_label.setVisible(bool(message))
+        self.status_label.setVisible(True)
         self._model_picker.set_models(self._choices, self.model())
         self._model_picker.setVisible(engine_ready)
         self._model_picker.setEnabled(not busy)
@@ -694,17 +788,22 @@ class ChatDialog(QDialog):
             del bucket[: len(bucket) - MAX_TURNS_PER_DAY]
 
     def _render_history(self) -> None:
-        """把记录画进左边那个只读框（纯文本，不带任何 Markdown 记号）。"""
+        """把记录画进双边气泡对话区（按天分组，纯文本，不带任何 Markdown 记号）。"""
         self.history_view.clear()
         for day in sorted(self._days):
-            self.history_view.append_entry(f"—— {day} ——")
+            self.history_view.append_day_divider(day)
             for turn in self._days[day]:
-                speaker = _SPEAKER.get(turn.get("role", ""), "辅导员")
+                role = ROLE_ASSISTANT if turn.get("role") == ROLE_ASSISTANT else ROLE_USER
+                speaker = _SPEAKER.get(role, "辅导员")
                 clock = turn.get("time") or ""
-                stamp = f"（{clock}）" if clock else ""
-                tone = "assistant" if turn.get("role") == ROLE_ASSISTANT else "user"
-                self.history_view.append_entry(f"{speaker}{stamp}：{turn.get('text', '')}", tone)
-        self.history_view.moveCursor(self.history_view.textCursor().MoveOperation.End)
+                self.history_view.append_message(
+                    role,
+                    turn.get("text", ""),
+                    speaker=speaker,
+                    time_text=clock,
+                    plain_time=clock,
+                )
+        self.history_view.scroll_to_bottom()
 
     def _print_line(self, text: str) -> None:
         """开始新的谈话段落，后续流式输出继续写入该段。"""
@@ -712,26 +811,66 @@ class ChatDialog(QDialog):
         self.history_view.append_entry(text, tone)
 
     def _append_text(self, text: str) -> None:
-        """在记录框末尾**续写**一段（不换行）—— 流式逐字显示的用。"""
-        cursor = self.history_view.textCursor()
-        cursor.movePosition(cursor.MoveOperation.End)
-        cursor.insertText(text)
-        self.history_view.setTextCursor(cursor)
-        self.history_view.ensureCursorVisible()
+        """在记录框末尾**续写**一段（不换行）—— 流式逐字渐显聚焦用。"""
+        self.history_view.stream_chunk(text, start_entry=False)
 
     def _stream_answer(self, piece: str) -> None:
-        """把刚吐出来的一块接到"你："那一行后面。
+        """把刚吐出来的一块接到"你："那一行后面，驱动从模糊到清晰显影。
 
         ★ 第一块才写说话人、才换行；后面的块一律**原地续写** —— 每块都换行的话，
           界面上会变成一列竖着的单字，而且"你好呀"这种连续词再也拼不起来。
+
+        ★ 复述清洗必须在**累计原文**上做（#379 ②）：只看单块的话，模型把
+          用户问题拆到两个 chunk 里重复时，界面上照样会多出一遍。清洗结果
+          若是已显示文本的前缀延伸就只续写增量；被截短（识别出复述）就整段重建。
         """
         if not piece:
             return
+        self._raw_answer += piece
+        clean = _clean_reply(self._raw_answer, self._question_text)
+        if not clean:
+            return
         if not self._answer_open:
             self._answer_open = True
-            self._print_line(f"{_SPEAKER[ROLE_ASSISTANT]}：{piece}")
+            self.history_view.stream_chunk(
+                clean,
+                start_entry=True,
+                prefix=f"{_SPEAKER[ROLE_ASSISTANT]}：",
+                tone="assistant",
+            )
+            self._shown_answer = clean
             return
-        self._append_text(piece)
+        if clean.startswith(self._shown_answer):
+            delta = clean[len(self._shown_answer):]
+            if delta:
+                self._append_text(delta)
+                self._shown_answer = clean
+            return
+        self.history_view.replace_stream_text(clean)
+        self._shown_answer = clean
+
+    def _finalize_answer(self, worker: _ChatWorker | None) -> None:
+        """收尾前把气泡同步到**清洗后的终值**（排队 chunk 可能还没派发）。
+
+        以线程侧攒的 ``worker.answer`` 为准；再用累计原文兜底。
+        """
+        raw = str(getattr(worker, "answer", "") or "") if worker is not None else ""
+        if not raw:
+            raw = self._raw_answer
+        clean = _clean_reply(raw, self._question_text).strip()
+        if not clean or clean == self._shown_answer:
+            return
+        if not self._answer_open:
+            self._answer_open = True
+            self.history_view.stream_chunk(
+                clean,
+                start_entry=True,
+                prefix=f"{_SPEAKER[ROLE_ASSISTANT]}：",
+                tone="assistant",
+            )
+        else:
+            self.history_view.replace_stream_text(clean)
+        self._shown_answer = clean
 
     def _record_partial(self, worker: _ChatWorker | None) -> None:
         """把某个 worker 已经吐出来的回答记进历史（半途停下的那部分也算）。
@@ -739,10 +878,15 @@ class ChatDialog(QDialog):
         ★ 记的是**线程侧**攒的那份（``worker.answer``）：窗口关闭时排队的
           ``chunk`` 信号可能还没派发到主线程，只有线程自己那份是完整的。
           ``_ChatWorker.run()`` 结束前不会被回收，所以这里读到的是终值。
+        ★ 入历史前同样过 ``sanitize_reply`` —— 否则界面上干净了，下一轮
+          提示词和导出的谈话文本里还带着复述。
         """
         if worker is None:
             return
-        answer = (worker.answer or "").strip()
+        raw = (worker.answer or "").strip()
+        if not raw:
+            return
+        answer = _clean_reply(raw, self._question_text).strip()
         if not answer:
             return
         self._remember(ROLE_ASSISTANT, answer)
@@ -770,7 +914,24 @@ class ChatDialog(QDialog):
         return "\n".join(lines)
 
     # ---------------------------------------------------------------- 发送
+    def _is_generating(self) -> bool:
+        return bool(self._streaming or (self._worker is not None and self._worker.isRunning()))
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt 的命名
+        """拦截冒泡到对话框层的回车，防止误触发默认按钮或跳转到模型中心。"""
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            event.accept()
+            if self._is_generating():
+                self.status_label.setText("上一条还在回答，等它写完再来。")
+                self.status_label.show()
+            return
+        super().keyPressEvent(event)
+
     def _on_send_clicked(self) -> None:
+        if self._is_generating():
+            self.status_label.setText("上一条还在回答，等它写完再来。")
+            self.status_label.show()
+            return
         text = self.input_edit.text().strip()
         if not text:
             return
@@ -789,8 +950,9 @@ class ChatDialog(QDialog):
         text = (text or "").strip()
         if not text:
             return False
-        if self._worker is not None and self._worker.isRunning():
+        if self._is_generating():
             self.status_label.setText("上一条还在回答，等它写完再来。")
+            self.status_label.show()
             return False
         if not self.input_edit.isEnabled():
             # 引擎不可用：状态行上已经有中文说明了，这里不再弹窗
@@ -803,12 +965,20 @@ class ChatDialog(QDialog):
             self.status_label.show()
             return False
 
+        self._question_text = text
+        self._raw_answer = ""
+        self._shown_answer = ""
         self._remember(ROLE_USER, text)
         self._print_line(f"辅导员：{text}")
+        # ★ 开始生成前就把 AI 气泡 + 头像摆出来，并挂「思考中」占位 ——
+        #   模型加载 / 首 token 可能要等几秒，不能这段时间界面毫无反应。
+        self.history_view.begin_thinking(speaker=_SPEAKER[ROLE_ASSISTANT])
         prompt = self._build_prompt()
 
         self._streaming = True
         self._answer_open = False
+        self._live_dot.set_tone("amber")
+        self._live_pill.setText("正在流式生成…")
         self.send_button.setEnabled(False)
         self.input_edit.setEnabled(False)
         self.status_label.setText("正在生成，请稍候…")
@@ -840,6 +1010,8 @@ class ChatDialog(QDialog):
     def _on_failed(self, message: str) -> None:
         self._streaming = False
         self._last_error = message or "这次生成没有成功，可以再试一次。"
+        # 还在「思考中」就整行移除（中文原因由状态行显示）；已有半截正文则保留。
+        self.history_view.cancel_thinking()
         self.status_label.setText(self._last_error)
         self.status_label.show()
         self.status_label.setObjectName("Warn")
@@ -861,6 +1033,10 @@ class ChatDialog(QDialog):
             worker.deleteLater()
 
         self._streaming = False
+        self._finalize_answer(worker)
+        self.history_view.finish_stream()
+        self._live_dot.set_tone("success")
+        self._live_pill.setText("本地流式就绪")
         # ★ 助手那一轮也要进历史（含半途失败时已经拿到的那部分）——
         #   否则记录里只剩辅导员自己说的话，换个窗口打开就像在自问自答。
         self._record_partial(worker)
@@ -936,6 +1112,8 @@ class ChatDialog(QDialog):
         worker = self._worker
         self._worker = None
         self._streaming = False
+        # 停掉生成时不允许留下一个永远「思考中」的气泡
+        self.history_view.cancel_thinking()
         if worker is None:
             return
         worker.cancel()

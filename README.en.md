@@ -1,12 +1,10 @@
 <div align="center">
 
-# transcript-lens · 成绩单透镜
+# 朝夕工作台 · transcript-lens
 
-**A local desktop tool for university counselors — grades, moral-education scores, scholarships, and student profiles.**
+**A local counselor workbench for Windows — student records, grade analysis, scholarships, counselor self-check, interview timelines, local policy RAG, and on-device face matching.**
 
-Import the spreadsheet your registrar exports, compute weighted averages under three
-scopes, rank scholarships, build semester archives, and let a local GGUF model draft
-student profiles and conversation notes. Everything runs offline on this machine.
+Built for university counselors: manage student rosters and encrypted sensitive records locally, compute weighted averages under three scopes, rank scholarships, review regulations with citations, and keep every piece of data on this machine.
 
 </div>
 

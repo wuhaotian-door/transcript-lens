@@ -1,11 +1,12 @@
 """按账户保存生成式 AI 的角色提示词。"""
 
+from core.ai.identity import IDENTITY_PROMPT
 from core.user_store import load_user_json
 
 AI_SETTINGS_FILE = "ai_settings.json.enc"
 MAX_ROLE_LENGTH = 600
 DEFAULT_AI_ROLE = (
-    "你是朝夕工作台的高校辅导员助理。依据已提供的成绩、学校规章及谈话上下文，"
+    f"{IDENTITY_PROMPT}依据已提供的成绩、学校规章及谈话上下文，"
     "用中文给出专业、简明、可执行的建议。资料缺失时说明缺口，不编造事实。"
 )
 

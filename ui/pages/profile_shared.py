@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.ai.identity import IDENTITY_PROMPT, STOP_WORDS
 from core.archival import SEMESTER_ORDER, archive_key, merge_records, partition, semester_rank, trend
 from core.calculator import (
     CalculationScope,
@@ -121,7 +122,7 @@ NO_MORAL_TEXT = "未录入"
 #: AI 辅导页的任务说明模板。``{学生JSON}`` 由
 #: :func:`build_student_json` 的结果逐字替换进去 —— **一个字都不许改**。
 CHAT_SYSTEM_PROMPT_TEMPLATE = (
-    "当前任务是协助辅导员与一名学生进行谈话。"
+    f"当前任务是协助辅导员与一名学生进行谈话。{IDENTITY_PROMPT}"
     "以下是该学生的数据：{学生JSON}。"
     "请根据这些数据提供谈话建议、侧写分析或评语润色。"
 )
@@ -151,7 +152,7 @@ CHAT_CONTEXT_TURNS = 12
 CHAT_MAX_PROMPT_CHARS = 4000
 
 #: 生成时的停止串：模型一旦开始"扮演辅导员"就停。
-CHAT_STOP_WORDS = ("\n辅导员：", "辅导员：")
+CHAT_STOP_WORDS = STOP_WORDS
 
 #: 文件名里不允许出现的字符（学号里的 ``:`` / 空格 / 引号都换掉）。
 

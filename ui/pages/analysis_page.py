@@ -75,6 +75,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ui.materials import BreathingIndicator, make_glass_card
 from core.archival import (
     SEMESTER_ORDER,
     TOTAL_TERMS,
@@ -102,6 +103,7 @@ from core.validator import describe_alerts
 from ui.flags import LEVEL_DANGER, LEVEL_WARNING, build_flags_by_index
 from ui.intentions import student_key
 from ui.review_dialog import confirm_courses
+from ui.workers import run_async
 
 __all__ = [
     "ACTION_COLUMN",
@@ -112,17 +114,20 @@ __all__ = [
     "CONFLICT_OVERWRITE_ALL",
     "CONFLICT_SKIP",
     "CONFLICT_SKIP_ALL",
+    "CommitOutcome",
     "FILTER_LABELS",
     "FILTER_ORDER",
     "FIRST_SCOPE_COLUMN",
     "FLAG_COLUMN",
     "ID_COLUMN",
+    "ImportCommit",
     "NAME_COLUMN",
     "SCOPE_COLUMNS",
     "SCOPE_HEADER",
     "SEMESTER_TERMS",
     "AnalysisPage",
     "ask_conflict_choice",
+    "commit_grade_import",
     "conflict_message",
     "conflict_result_text",
     "conflicts_of",
@@ -558,6 +563,82 @@ def new_batch_id(now: Any = None, existing: Any = ()) -> str:
 
 
 @dataclass(frozen=True)
+class ImportCommit:
+    """后台提交成绩导入所需的纯数据载荷。"""
+
+    class_name: str
+    students: list[tuple[str, str]]
+    class_record: ClassRecord | None
+    archive_payload: dict[str, Any] | None
+    history_records: list[dict[str, Any]]
+    semester: str
+    decisions: dict[str, str]
+
+
+@dataclass(frozen=True)
+class CommitOutcome:
+    """后台提交完成后的结果摘要。"""
+
+    class_saved: bool
+    notes: list[str]
+    history_text: str
+
+
+def commit_grade_import(store: CryptoStore, username: str, plan: ImportCommit) -> CommitOutcome:
+    """按既有顺序落盘：归档 → 学生主档 → 班级快照 → 成绩历史。"""
+    notes: list[str] = []
+    if not username:
+        notes.append("班级成绩没能存进加密库（还没登录，班级数据没地方存）—— 奖学金测算那一页会看不到这个班。")
+        return CommitOutcome(class_saved=False, notes=notes, history_text="")
+
+    if plan.archive_payload is not None:
+        try:
+            save_user_json(store, username, ARCHIVE_FILE, plan.archive_payload)
+        except (CryptoError, ValueError, OSError) as exc:
+            notes.append(f"班级成绩没能存进加密库（归档没能存进加密库（{type(exc).__name__}））—— 奖学金测算那一页会看不到这个班。")
+
+    if plan.students:
+        try:
+            StudentStore(store=store, username=username).upsert_import_many(plan.students, plan.class_name)
+        except (CryptoError, OSError, ValueError) as exc:
+            applog.write("import.roster", type(exc).__name__, root=store.root)
+            notes.append("⚠ 成绩已计算，学生主档未能保存。")
+
+    class_saved = False
+    if plan.class_record is not None:
+        try:
+            save_class(store, username, plan.class_record)
+            class_saved = True
+        except (CryptoError, ValueError, OSError) as exc:
+            notes.append(f"⚠ 班级成绩没能存进加密库（{type(exc).__name__}: {exc}）—— 奖学金测算那一页会看不到这个班。")
+
+    history_text = ""
+    if plan.history_records:
+        try:
+            history = GradeHistoryDB(username=username, store=store)
+            batch = new_batch_id(
+                existing=[row.get("import_batch_id") for row in history.rows()]
+            )
+            counts = history.apply(
+                plan.history_records,
+                semester=plan.semester,
+                batch_id=batch,
+                policy=USE_OVERWRITE,
+                on_conflict=lambda conflicted: {
+                    question.student_id: plan.decisions.get(question.student_id, USE_SKIP)
+                    for question in conflicted
+                },
+            )
+            history_text = conflict_result_text(counts)
+        except (CryptoError, ValueError, OSError) as exc:
+            notes.append(f"⚠ 成绩历史没能存进加密库（{exc}）—— 个人档案页的成绩明细会看不到这一批。")
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"⚠ 成绩历史没能存进加密库（{exc.__class__.__name__}）—— 个人档案页的成绩明细会看不到这一批。")
+
+    return CommitOutcome(class_saved=class_saved, notes=notes, history_text=history_text)
+
+
+@dataclass(frozen=True)
 class TableRow:
     """表格一行的身份。**行序就是身份**，姓名只是显示用的。
 
@@ -621,35 +702,60 @@ class AnalysisPage(QWidget):
         #: ★ **只在本次导入内有效**：下一次导入重新问（覆盖是删数据的动作，
         #:   不能因为"上次选过"就默认继承）。
         self._grade_decisions: dict[str, str] = {}
+        self._data_bus: Any = None
+        self._saving = False
+        self._pending_commit: dict[str, Any] | None = None
         self._build()
+
+    def set_data_bus(self, bus: Any) -> None:
+        self._data_bus = bus
+
+    def set_embedded(self, embedded: bool) -> None:
+        self._title_label.setVisible(not embedded)
+        if embedded:
+            self._root_layout.setContentsMargins(22, 10, 22, 18)
+        else:
+            self._root_layout.setContentsMargins(22, 20, 22, 20)
+
+    @property
+    def saving(self) -> bool:
+        return self._saving
 
     # ---------------------------------------------------------------- 搭界面
     def _build(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 20, 22, 20)
         root.setSpacing(12)
+        self._root_layout = root
 
-        title = QLabel("📊  智育分析")
-        title.setObjectName("H1")
-        root.addWidget(title)
+        self._title_label = QLabel("📊  智育分析")
+        self._title_label.setObjectName("H1")
+        root.addWidget(self._title_label)
+
+        toolbar_card = make_glass_card(object_name="GlassCard", reveal=True, tone="primary")
+        toolbar_box = QVBoxLayout(toolbar_card)
+        toolbar_box.setContentsMargins(18, 14, 18, 12)
+        toolbar_box.setSpacing(10)
 
         head = QHBoxLayout()
+        head.setSpacing(8)
         self._import_btn = QPushButton("📂  导入成绩表")
         self._import_btn.setObjectName("Primary")
-        self._import_btn.setMinimumHeight(42)
-        self._import_btn.setMinimumWidth(170)
+        self._import_btn.setMinimumHeight(40)
+        self._import_btn.setMinimumWidth(148)
         self._import_btn.clicked.connect(self._do_import)
         head.addWidget(self._import_btn)
 
         # --- 班级号（charter 4.1：导入必须人工输入班级号）---
-        head.addSpacing(6)
+        head.addSpacing(4)
         class_caption = QLabel("班级号")
         class_caption.setObjectName("H3")
         head.addWidget(class_caption)
         self._class_edit = QLineEdit()
         self._class_edit.setPlaceholderText("如 CS2023-1")
-        self._class_edit.setMinimumHeight(38)
-        self._class_edit.setMinimumWidth(150)
+        self._class_edit.setMinimumHeight(36)
+        self._class_edit.setMinimumWidth(120)
+        self._class_edit.setMaximumWidth(160)
         self._class_edit.setMaxLength(32)
         self._class_edit.setToolTip(
             "字母、数字、短横线。奖学金测算按班级号分班存成绩。\n"
@@ -658,14 +764,14 @@ class AnalysisPage(QWidget):
         head.addWidget(self._class_edit)
 
         # --- 学期（纵向档案的标签；成长档案页的时间轴 / 趋势 Δ 全靠它）---
-        head.addSpacing(10)
+        head.addSpacing(8)
         term_caption = QLabel("成绩范围")
         term_caption.setObjectName("H3")
         head.addWidget(term_caption)
         self._term_box = QComboBox()
         for year in ACADEMIC_YEARS:
             self._term_box.addItems((year, year + "上", year + "下"))
-        self._term_box.setMinimumHeight(38)
+        self._term_box.setMinimumHeight(36)
         self._term_box.setMinimumWidth(92)
         self._term_box.setToolTip(
             "整学年表选大一至大四，单学期成绩可标注上或下。\n"
@@ -699,12 +805,22 @@ class AnalysisPage(QWidget):
             self._filter_group.addButton(button)
             self._filter_buttons[scope] = button
             head.addWidget(button)
-        root.addLayout(head)
+        toolbar_box.addLayout(head)
 
+        status_row = QHBoxLayout()
+        status_row.setSpacing(8)
+        status_row.addWidget(BreathingIndicator("primary", size=10))
         self._status = QLabel("还没有导入数据。")
         self._status.setObjectName("Muted")
         self._status.setWordWrap(True)
-        root.addWidget(self._status)
+        status_row.addWidget(self._status, 1)
+        toolbar_box.addLayout(status_row)
+        root.addWidget(toolbar_card)
+
+        table_card = make_glass_card(object_name="GlassCard", reveal=False)
+        table_box = QVBoxLayout(table_card)
+        table_box.setContentsMargins(14, 14, 14, 12)
+        table_box.setSpacing(10)
 
         self._table = QTableWidget(0, len(COLUMN_TITLES))
         self._table.setHorizontalHeaderLabels(list(COLUMN_TITLES))
@@ -712,11 +828,11 @@ class AnalysisPage(QWidget):
             h_item = self._table.horizontalHeaderItem(col)
             if h_item is not None:
                 if col in (NAME_COLUMN, ID_COLUMN):
-                    h_item.setTextAlignment(int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
+                    h_item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
                 elif FIRST_SCOPE_COLUMN <= col < FIRST_SCOPE_COLUMN + len(SCOPE_COLUMNS):
-                    h_item.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+                    h_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 else:
-                    h_item.setTextAlignment(int(Qt.AlignmentFlag.AlignCenter))
+                    h_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         self._table.setAlternatingRowColors(True)          # Spec：斑马纹
         self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -737,7 +853,7 @@ class AnalysisPage(QWidget):
         #   按钮算进来，列会被压成表头「操作」两个字的宽度，按钮只剩半个字。
         header.setSectionResizeMode(ACTION_COLUMN, QHeaderView.ResizeMode.Fixed)
         self._table.setColumnWidth(ACTION_COLUMN, _ACTION_COLUMN_WIDTH)
-        root.addWidget(self._table, 1)
+        table_box.addWidget(self._table, 1)
 
         self._detail = QLabel(
             "双击任意一行（或点该行的「侧写」）即可跳到「🎯 侧写辅导」。\n"
@@ -745,7 +861,8 @@ class AnalysisPage(QWidget):
         )
         self._detail.setObjectName("Muted")
         self._detail.setWordWrap(True)
-        root.addWidget(self._detail)
+        table_box.addWidget(self._detail)
+        root.addWidget(table_card, 1)
 
         self._apply_scope()
 
@@ -903,6 +1020,8 @@ class AnalysisPage(QWidget):
         )
 
     def _do_import(self) -> None:
+        if self._saving:
+            return
         path, _filter = QFileDialog.getOpenFileName(
             self,
             "选择成绩表（.xlsx / .xls / .csv）",
@@ -1057,21 +1176,74 @@ class AnalysisPage(QWidget):
         self._update_status()
         if archive_error:
             self._status.setText(self._status.text() + "\n⚠ 成绩已计算，旧档案无法读取，本次未覆盖档案。")
-        else:
-            self._save_archive()
-        # ★ 把这一班存进加密库（奖学金测算按班级取成绩）。
-        #   存不上**不拦界面** —— 成绩已经算完并显示了，存班级只是顺带的事；
-        #   真失败会在状态行里明说，不静默。
-        self._save_student_roster(class_name)
-        class_saved = self._save_class(class_name, self._source, source_scope.school_year)
-        # ★ v1.9 二期 D3：这一批写进成绩历史表（覆盖 / 跳过按刚才问的结果）。
-        #   **放在最后**：上面那些显示用的状态都落定了，写库失败只影响这一张表，
-        #   状态行里明说一句就行（和"班级存不上"同一个待遇，不打断用户看成绩）。
-        self._save_grade_history(parsed, results)
-        if class_saved:
-            self.class_saved.emit(class_name)
-        # 把名单推给侧写辅导页（它靠这个建左侧列表）
+
+        archive_payload = None
+        if not archive_error and self._archive is not None:
+            try:
+                archive_payload = self._archive.as_dict()
+            except Exception:  # noqa: BLE001
+                archive_payload = None
+
+        students = [(row.student_id, row.student) for row in self._rows if row.student_id and row.student]
+        class_record = self._build_class_record(class_name, self._source, source_scope.school_year) if self._username else None
+        plan = ImportCommit(
+            class_name=class_name,
+            students=students,
+            class_record=class_record,
+            archive_payload=archive_payload,
+            history_records=grade_history_records(parsed, results) if self._username else [],
+            semester=self.term,
+            decisions=dict(getattr(self, "_grade_decisions", None) or {}),
+        )
+        self._pending_commit = {
+            "class_name": class_name,
+            "base_status": self._status.text(),
+            "base_warn": self._status.objectName() == "Warn",
+        }
+        self._saving = True
+        self._import_btn.setEnabled(False)
+        self._term_box.setEnabled(False)
+        self._status.setText(self._status.text() + "\n正在保存到加密库…")
+        if self._data_bus is not None:
+            self._data_bus.set_busy(True)
+        run_async(
+            self,
+            lambda: commit_grade_import(self._store, self._username, plan),
+            on_done=self._finish_commit,
+            on_error=self._fail_commit,
+        )
+
+    def _finish_commit(self, outcome: CommitOutcome) -> None:
+        pending = self._pending_commit or {"class_name": "", "base_status": "", "base_warn": False}
+        self._pending_commit = None
+        self._saving = False
+        self._import_btn.setEnabled(True)
+        self._term_box.setEnabled(True)
+        if self._data_bus is not None:
+            self._data_bus.set_busy(False)
+
+        parts = [pending["base_status"]] if pending["base_status"] else []
+        parts.extend(outcome.notes)
+        if outcome.history_text:
+            parts.append(f"成绩历史已保存：{outcome.history_text}")
+        self._set_status("\n".join(parts), warn=pending["base_warn"] or bool(outcome.notes))
+
+        if outcome.class_saved and pending["class_name"]:
+            self.class_saved.emit(pending["class_name"])
         self.roster_changed.emit(self.roster())
+        if self._data_bus is not None:
+            self._data_bus.publish({"students", "grades", "classes", "archive"})
+
+    def _fail_commit(self, exc: BaseException) -> None:
+        pending = self._pending_commit or {"base_status": ""}
+        self._pending_commit = None
+        self._saving = False
+        self._import_btn.setEnabled(True)
+        self._term_box.setEnabled(True)
+        if self._data_bus is not None:
+            self._data_bus.set_busy(False)
+        prefix = f"{pending['base_status']}\n" if pending["base_status"] else ""
+        self._set_status(f"{prefix}保存失败：{exc.__class__.__name__}", error=True)
 
     # ------------------------------------------------------------ 成绩历史
     def _resolve_grade_conflicts(self, parsed: Any, results: Any) -> dict[str, str]:
@@ -1095,48 +1267,6 @@ class AnalysisPage(QWidget):
             questions, lambda question: ask_conflict_choice(self, question)
         )
         return decisions
-
-    def _save_grade_history(self, parsed: Any, results: Any) -> None:
-        """把这一批写进 ``grade_history.json.enc``，然后弹一行结果。
-
-        ★ 数字全部来自 :meth:`core.database.GradeHistoryDB.apply` 的返回值 ——
-          界面不自己数，数错了没人看得出来。
-        ★ 写盘失败（没登录 / 库坏了）只写状态行，**不弹错误框** ——
-          成绩已经算完并显示了，这是顺带存一份历史。
-        """
-        if not self._username:
-            return
-        records = grade_history_records(parsed, results)
-        if not records:
-            return
-        decisions = dict(getattr(self, "_grade_decisions", None) or {})
-        try:
-            history = GradeHistoryDB(username=self._username, store=self._store)
-            batch = new_batch_id(
-                existing=[row.get("import_batch_id") for row in history.rows()]
-            )
-            counts = history.apply(
-                records,
-                semester=self.term,
-                batch_id=batch,
-                policy=USE_OVERWRITE,
-                # ★ 冲突已经在导入前问过了，这里**只回答**不问 ——
-                #   再弹一次就是问两遍，而且第二次弹在"已经算完"之后，
-                #   用户根本没有上下文回答它。
-                on_conflict=lambda conflicted: {
-                    question.student_id: decisions.get(question.student_id, USE_SKIP)
-                    for question in conflicted
-                },
-            )
-        except (CryptoError, ValueError, OSError) as exc:
-            self._note_history_failure(f"{exc}")
-            return
-        except Exception as exc:  # noqa: BLE001 - 意外也不能炸掉整条导入
-            self._note_history_failure(f"{exc.__class__.__name__}")
-            return
-        QMessageBox.information(
-            self, "成绩历史已保存", conflict_result_text(counts)
-        )
 
     def reset_import_view(self) -> None:
         self._archive = None
@@ -1203,66 +1333,6 @@ class AnalysisPage(QWidget):
         payload = load_user_json(self._store, self._username, ARCHIVE_FILE, strict=True)
         return Archive.from_dict(payload) if payload is not None else None
 
-    def _save_archive(self) -> None:
-        """把纵向归档写进加密库（成长档案页靠它跨重启存活）。
-
-        ★ 归档是**便利数据**：存不上不弹窗、不中断，只在状态行里说一声。
-          成绩本身已经在屏幕上了，用户不该因为归档写不进去而看不到数字。
-        """
-        if self._archive is None or not self._username:
-            return
-        try:
-            payload = self._archive.as_dict()
-        except Exception:  # noqa: BLE001
-            return
-        try:
-            save_user_json(self._store, self._username, ARCHIVE_FILE, payload)
-        except (CryptoError, ValueError, OSError) as exc:
-            self._note_class_failure(f"归档没能存进加密库（{type(exc).__name__}）")
-
-    def _save_student_roster(self, class_name: str) -> None:
-        if not self._username:
-            return
-        students = [(row.student_id, row.student) for row in self._rows if row.student_id and row.student]
-        try:
-            StudentStore(store=self._store, username=self._username).upsert_import_many(students, class_name)
-        except (CryptoError, OSError, ValueError) as exc:
-            applog.write("import.roster", type(exc).__name__, root=self._store.root)
-            self._status.setText(self._status.text() + "\n⚠ 成绩已计算，学生主档未能保存。")
-
-    def _save_class(self, class_name: str, source: str, school_year: str = "") -> bool:
-        """把本班成绩快照写进加密库，并广播 ``class_saved``。"""
-        if not self._username:
-            self._note_class_failure("还没登录，班级数据没地方存")
-            return False
-        try:
-            record = self._build_class_record(class_name, source, school_year)
-            save_class(self._store, self._username, record)
-        except (CryptoError, ValueError, OSError) as exc:
-            self._note_class_failure(f"{type(exc).__name__}: {exc}")
-            return False
-        return True
-
-    def _note_class_failure(self, reason: str) -> None:
-        """班级存不上时，把原因追加到状态行（**不弹窗打断**）。"""
-        self._status.setText(
-            self._status.text()
-            + f"\n⚠ 班级成绩没能存进加密库（{reason}）—— "
-            "奖学金测算那一页会看不到这个班。"
-        )
-
-    def _note_history_failure(self, reason: str) -> None:
-        """成绩历史存不上时的状态行提示（同样不弹窗）。
-
-        ★ 和 :meth:`_note_class_failure` 分开写，是为了**一个字都不动**
-          班级/归档那两条既有路径的文案 —— "现有流程一个字不变"。
-        """
-        self._status.setText(
-            self._status.text()
-            + f"\n⚠ 成绩历史没能存进加密库（{reason}）—— "
-            "个人档案页的成绩明细会看不到这一批。"
-        )
-
     def _refresh_flags(self) -> None:
         """为核心口径算红标。**按行序**返回，同名也不会串。"""
         anchor_exceeded = getattr(self._anchor_report, "exceeded", ()) or ()
@@ -1275,19 +1345,29 @@ class AnalysisPage(QWidget):
 
     # ---------------------------------------------------------------- 填表
     def _fill_table(self) -> None:
+        # ★ 重填前先逐行卸载并销毁旧的操作列控件：Qt6 直接覆盖 setCellWidget 时，
+        #   旧容器可能残留在 viewport 原坐标，窗口最大化/缩放后露出双列「侧写」按钮。
+        for prev_row in range(self._table.rowCount()):
+            old = self._table.cellWidget(prev_row, ACTION_COLUMN)
+            if old is not None:
+                self._table.removeCellWidget(prev_row, ACTION_COLUMN)
+                old.hide()
+                old.setParent(None)
+                old.deleteLater()
+        self._table.setRowCount(0)
         self._table.setRowCount(len(self._rows))
         for row in self._rows:
             i = row.index
 
             name_cell = QTableWidgetItem(row.student)
             name_cell.setTextAlignment(
-                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
             )
             self._table.setItem(i, NAME_COLUMN, name_cell)
 
             id_cell = QTableWidgetItem(row.student_id if row.has_id else "—")
             id_cell.setTextAlignment(
-                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
             )
             if not row.has_id:
                 id_cell.setToolTip(
@@ -1301,7 +1381,7 @@ class AnalysisPage(QWidget):
                 result = self._result_at(scope, i)
                 cell = QTableWidgetItem(_fmt(result.weighted_average) if result else "—")
                 cell.setTextAlignment(
-                    int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
                 )
                 self._table.setItem(i, FIRST_SCOPE_COLUMN + offset, cell)
 
@@ -1383,13 +1463,14 @@ class AnalysisPage(QWidget):
                 f"{title}＝{_fmt(result.weighted_average)}"
                 f"（Σ学分 {result.total_credit:g}，Σ成绩×学分 {result.weighted_sum:g}）"
             )
-        flag = self._flag_at(self._scope, index)
-        if flag is not None and flag.reasons:
-            parts.append(f"预警（{flag.label}）：{'；'.join(flag.reasons)}")
         head = f"【{row.label}】"
         if not row.has_id:
             head += "（无学号）"
-        self._detail.setText(head + "　|　".join(parts))
+        text = head + "　".join(parts)
+        flag = self._flag_at(self._scope, index)
+        if flag is not None and flag.reasons:
+            text += f"\n预警（{flag.label}）：{'；'.join(flag.reasons)}"
+        self._detail.setText(text)
         self._repolish(self._detail)
 
     # ---------------------------------------------------------------- 选中
@@ -1517,7 +1598,7 @@ class AnalysisPage(QWidget):
         text = (
             f"已导入 {self._source}　·　学期「{self.term}」　·　"
             f"{len(parsed.courses)} 门课 / "
-            f"{parsed.total_credit:g} 学分　·　{len(self._rows)} 名学生　·　"
+            f"{parsed.total_credit:g} 学分　·　{len(self._rows)} 名学生\n"
             f"当前口径「{FILTER_LABELS[self._scope]}」"
             f"（{scope_breakdown(self._scope)}）　·　"
             f"红标 {danger} 人 / 黄标 {warning} 人　·　{anchor_text}"

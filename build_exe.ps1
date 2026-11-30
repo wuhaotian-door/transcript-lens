@@ -72,9 +72,60 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 #   （打包日志里那段"源码自检"就是这么糊掉的，而报告文件本身是好的）。
 $env:PYTHONIOENCODING = 'utf-8'
 $env:PYTHONUTF8 = '1'
+$env:PYTHONHOME = $null
 
 $Root = $PSScriptRoot
 Set-Location $Root
+
+$DepsDir = Join-Path $Root '.deps\v200'
+if (Test-Path $DepsDir) {
+    if ($env:PYTHONPATH) {
+        if (($env:PYTHONPATH -split ';') -notcontains $DepsDir) {
+            $env:PYTHONPATH = "$DepsDir;$($env:PYTHONPATH)"
+        }
+    }
+    else {
+        $env:PYTHONPATH = $DepsDir
+    }
+}
+
+$VenvPython = Join-Path $Root '.venv\Scripts\python.exe'
+$CondaPython = Join-Path $env:USERPROFILE 'anaconda3\python.exe'
+if (Test-Path $VenvPython) {
+    $PythonExe = $VenvPython
+}
+else {
+    $defaultOk = $false
+    try {
+        & python -c 'import sys, PySide6; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>$null | Out-Null
+        $defaultOk = ($LASTEXITCODE -eq 0)
+    }
+    catch {
+        $defaultOk = $false
+    }
+    if ($defaultOk) {
+        $PythonExe = 'python'
+    }
+    elseif (Test-Path $CondaPython) {
+        $PythonExe = $CondaPython
+    }
+    else {
+        $PythonExe = 'python'
+    }
+}
+
+$PythonDir = (& $PythonExe -B -c "import os, sys; print(os.path.dirname(os.path.abspath(sys.executable)))").Trim()
+if ($LASTEXITCODE -ne 0 -or -not $PythonDir) {
+    throw '无法定位构建用 Python 目录'
+}
+$PinDirs = @(
+    $PythonDir,
+    (Join-Path $PythonDir 'Library\bin'),
+    (Join-Path $PythonDir 'DLLs'),
+    (Join-Path $PythonDir 'Scripts')
+) | Where-Object { Test-Path $_ }
+$ExistingPath = ($env:PATH -split ';') | Where-Object { $_ -and ($PinDirs -notcontains $_) }
+$env:PATH = (@($PinDirs) + @($ExistingPath)) -join ';'
 
 # --- 跑外部命令的小工具 -----------------------------------------------------
 #
@@ -101,12 +152,12 @@ function Invoke-Native {
 
 # --- 打包前自检：源码都不跑通，打出来的 exe 一定更跑不通 ---------------------
 Write-Host '=== 1/4 打包前：源码自检 ===' -ForegroundColor Cyan
-if ((Invoke-Native python -B main.py --selfcheck) -ne 0) {
+if ((Invoke-Native $PythonExe -B main.py --selfcheck) -ne 0) {
     throw '源码自检失败，先修好再打包'
 }
 
 # Windows 文件属性和安装向导统一读取版本源。
-$version = & python -B -c 'from core.version import CURRENT_VERSION; print(CURRENT_VERSION)'
+$version = & $PythonExe -B -c 'from core.version import CURRENT_VERSION; print(CURRENT_VERSION)'
 if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') { throw '读取构建版本失败' }
 $versionTuple = ($version -replace '\.', ',') + ',0'
 $versionDir = (New-Item -ItemType Directory -Force -Path (Join-Path $Root 'build')).FullName
@@ -312,7 +363,7 @@ function Build-One {
     Write-Host "`n=== 打包 $Kind -> dist\$name$(if ($Kind -eq 'release') { '.exe' }) ===" -ForegroundColor Cyan
     # 注意别用 $args 当变量名：那是 PowerShell 的自动变量
     $pyArgs = $Common + $extra + @('--name', $name, 'main.py')
-    if ((Invoke-Native python @pyArgs) -ne 0) { throw "PyInstaller 打包失败（$Kind）" }
+    if ((Invoke-Native $PythonExe @pyArgs) -ne 0) { throw "PyInstaller 打包失败（$Kind）" }
 
     if ($Kind -eq 'debug') {
         $exe = Join-Path $Root "dist\$name\$name.exe"
@@ -332,6 +383,36 @@ function Build-One {
     else {
         $sizeMb = [math]::Round((Get-Item $exe).Length / 1MB, 1)
         Write-Host "产物：$exe  ($sizeMb MB，单文件)" -ForegroundColor Green
+
+        $dllCheck = @"
+import hashlib
+from pathlib import Path
+from PyInstaller.archive.readers import CArchiveReader
+
+exe_path = r'''$exe'''
+python_dir = Path(r'''$PythonDir''')
+search_dirs = [python_dir, python_dir / 'Library' / 'bin', python_dir / 'DLLs']
+reader = CArchiveReader(exe_path)
+toc_map = {name.lower(): name for name in reader.toc}
+checked = []
+for dll in ('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'sqlite3.dll'):
+    key = toc_map.get(dll)
+    if not key:
+        raise SystemExit(f'missing expected runtime DLL in exe TOC: {dll}')
+    packed_sha = hashlib.sha256(reader.extract(key)).hexdigest()
+    expected_hashes = []
+    for base in search_dirs:
+        candidate = base / dll
+        if candidate.is_file():
+            expected_hashes.append((str(candidate), hashlib.sha256(candidate.read_bytes()).hexdigest()))
+    if expected_hashes and not any(packed_sha == h for _, h in expected_hashes):
+        sources = ', '.join(f'{p}={h[:12]}' for p, h in expected_hashes)
+        raise SystemExit(f'DLL mismatch for {dll}: packed={packed_sha[:12]} expected one of [{sources}]')
+    checked.append(f'{dll}={packed_sha[:12]}')
+print('DLL check OK: ' + ', '.join(checked))
+"@
+        $dllCheck | & $PythonExe -B -
+        if ($LASTEXITCODE -ne 0) { throw "打包产物 DLL 一致性校验失败（$Kind）" }
     }
 
     if (-not $SkipSelfCheck) {
@@ -474,6 +555,26 @@ if (($Both -or $Target -eq 'release') -and -not $ShowConsole) {
     New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
     $releaseExe = Join-Path $releaseDir "朝夕工作台-${version}.exe"
     Copy-Item -LiteralPath (Join-Path $Root 'dist\transcript-lens.exe') -Destination $releaseExe -Force
+    $sha = (Get-FileHash -LiteralPath $releaseExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    $shaLine = "$sha  朝夕工作台-${version}.exe`n"
+    [IO.File]::WriteAllText("$releaseExe.sha256", $shaLine, (New-Object System.Text.UTF8Encoding $false))
+
+    Get-ChildItem -LiteralPath $releaseDir -Force | ForEach-Object {
+        if ($_.PSIsContainer -and $_.Name -like '*-备份') {
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force
+        }
+        elseif (-not $_.PSIsContainer) {
+            $name = $_.Name
+            $isOldPortable = ($name -like '朝夕工作台-*.exe' -or $name -like '朝夕工作台-*.exe.sha256') -and
+                             ($name -notlike '*-安装向导.exe*') -and
+                             ($name -ne "朝夕工作台-${version}.exe") -and
+                             ($name -ne "朝夕工作台-${version}.exe.sha256")
+            if ($isOldPortable) {
+                Remove-Item -LiteralPath $_.FullName -Force
+                Write-Host "  已清理旧版产物  $name" -ForegroundColor Yellow
+            }
+        }
+    }
     $built += $releaseExe
 }
 

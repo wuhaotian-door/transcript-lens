@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
 
 from core.ai.settings import AI_SETTINGS_FILE, DEFAULT_AI_ROLE, MAX_ROLE_LENGTH, configured_ai_role, read_ai_settings, validate_ai_role
 from core.user_store import save_user_json
-from ui.anim import make_card
+from ui.materials import BreathingIndicator, make_glass_card, make_page_hero
 from ui.model_center_dialog import ModelCenterDialog, _backend_available
 from ui.workbench_models_dialog import WorkbenchModelsDialog
 from ui.workbench_widgets import button
@@ -23,16 +23,33 @@ class ModelCenterPage(QWidget):
         self._catalog = None
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 20, 22, 20)
-        layout.setSpacing(14)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(15)
+
+        hero = make_page_hero()
+        header = QHBoxLayout(hero)
+        header.setContentsMargins(20, 16, 20, 16)
+        header.setSpacing(12)
+        title_col = QVBoxLayout()
+        title_col.setSpacing(3)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
+        self._core_dot = BreathingIndicator("amber", size=11)
+        title_row.addWidget(self._core_dot)
         title = QLabel("模型中心")
-        title.setObjectName("H1")
-        header = QHBoxLayout()
-        header.addWidget(title, 1)
+        title.setObjectName("PageHeroTitle")
+        title_row.addWidget(title)
+        title_row.addStretch(1)
+        title_col.addLayout(title_row)
+        sub = QLabel("管理本地离线对话模型、规章检索与照片匹配模型，以及 AI 辅导角色设定")
+        sub.setObjectName("PageHeroSub")
+        sub.setWordWrap(True)
+        title_col.addWidget(sub)
+        header.addLayout(title_col, 1)
         auxiliary = button("辅助模型", self._open_aux_models)
         auxiliary.setToolTip("管理规章语义检索与照片匹配所需模型")
         header.addWidget(auxiliary)
-        layout.addLayout(header)
+        layout.addWidget(hero)
 
         self._views = QStackedWidget()
         layout.addWidget(self._views, 1)
@@ -46,18 +63,24 @@ class ModelCenterPage(QWidget):
 
     def _build_setup(self) -> QWidget:
         page = QWidget()
-        frame = make_card(shadow=False)
-        frame.setMinimumWidth(360)
-        frame.setMaximumWidth(490)
+        frame = make_glass_card(object_name="GlassCard", reveal=True, tone="amber")
+        frame.setMinimumWidth(380)
+        frame.setMaximumWidth(510)
         card = QVBoxLayout(frame)
-        card.setContentsMargins(28, 32, 28, 32)
+        card.setContentsMargins(30, 32, 30, 32)
         card.setSpacing(14)
+
+        dot_row = QHBoxLayout()
+        dot_row.addStretch(1)
+        dot_row.addWidget(BreathingIndicator("amber", size=14))
+        dot_row.addStretch(1)
+        card.addLayout(dot_row)
 
         heading = QLabel("本机还未下载推理核心")
         heading.setObjectName("H2")
         heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
         card.addWidget(heading)
-        detail = QLabel("如需启用 AI，请点击下方按钮下载推理核心。")
+        detail = QLabel("如需启用本地 AI 流式辅导与侧写，请点击下方按钮下载推理核心。")
         detail.setObjectName("Muted")
         detail.setWordWrap(True)
         detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -92,11 +115,12 @@ class ModelCenterPage(QWidget):
         body = QWidget()
         layout = QVBoxLayout(body)
         layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(12)
+        layout.setSpacing(14)
 
-        role = make_card(shadow=False)
+        role = make_glass_card(object_name="GlassCard", reveal=True, tone="primary")
         role_layout = QVBoxLayout(role)
-        role_layout.setContentsMargins(18, 14, 18, 14)
+        role_layout.setContentsMargins(20, 16, 20, 16)
+        role_layout.setSpacing(10)
         role_header = QHBoxLayout()
         role_title = QLabel("AI 角色提示词")
         role_title.setObjectName("H2")
@@ -115,9 +139,10 @@ class ModelCenterPage(QWidget):
         role_layout.addWidget(self._role)
         layout.addWidget(role)
 
-        remote = make_card(shadow=False)
+        remote = make_glass_card(object_name="GlassCard", reveal=True, tone="verification")
         remote_layout = QVBoxLayout(remote)
-        remote_layout.setContentsMargins(18, 14, 18, 14)
+        remote_layout.setContentsMargins(20, 16, 20, 16)
+        remote_layout.setSpacing(10)
         remote_title = QLabel("远程 AI")
         remote_title.setObjectName("H2")
         remote_layout.addWidget(remote_title)
@@ -157,7 +182,10 @@ class ModelCenterPage(QWidget):
         self.refresh()
 
     def refresh(self) -> None:
-        if not _backend_available():
+        ready = _backend_available()
+        if hasattr(self, "_core_dot"):
+            self._core_dot.set_tone("success" if ready else "amber")
+        if not ready:
             self._views.setCurrentWidget(self._setup)
         elif self._catalog is None:
             self._build_workspace()

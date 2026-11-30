@@ -1,6 +1,6 @@
 """在同一菜单中选择已安装的模型或进入模型配置。"""
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QMenu, QToolButton
 
 
@@ -38,3 +38,10 @@ class ModelPicker(QToolButton):
         label = model_label(selected) if selected is not None else ""
         self.setText(f"当前模型  {label[:22]}{'…' if len(label) > 22 else ''}" if label else "选择模型")
         self.setToolTip(label or "选择本地模型，或前往模型中心")
+
+    def keyPressEvent(self, event) -> None:
+        """拦截回车键，避免焦点停留在模型选择器时误弹菜单或冒泡触发对话框默认按钮。"""
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            event.accept()
+            return
+        super().keyPressEvent(event)

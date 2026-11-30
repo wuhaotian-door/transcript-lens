@@ -51,12 +51,23 @@ from __future__ import annotations
 from PySide6.QtCore import (
     QAbstractAnimation,
     QEasingCurve,
+    QPointF,
     QPropertyAnimation,
+    QRectF,
     Qt,
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QRadialGradient,
+)
 from PySide6.QtWidgets import QApplication, QWidget
 
 from core.version import CURRENT_VERSION
@@ -121,15 +132,50 @@ def _render_pixmap(title: str, version: str, slogan: str) -> QPixmap:
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
-    # 圆角深色底
+    # 圆角深色晨雾渐变底
     path = QPainterPath()
     path.addRoundedRect(0, 0, _WIDTH, _HEIGHT, _RADIUS, _RADIUS)
-    painter.fillPath(path, QColor(_BG))
+    bg = QLinearGradient(0, 0, _WIDTH, _HEIGHT)
+    bg.setColorAt(0.0, QColor("#132238"))
+    bg.setColorAt(1.0, QColor(_BG))
+    painter.fillPath(path, bg)
 
-    # 左侧一条主色装饰线
+    # 裁剪内层：双核晨雾光斑（左上霁蓝 + 右下晨曦暖金）与左侧双色装饰线
     painter.setClipPath(path)
-    painter.fillRect(0, 0, 6, _HEIGHT, QColor(_ACCENT))
+
+    mist_blue = QRadialGradient(QPointF(_WIDTH * 0.20, _HEIGHT * 0.16), _WIDTH * 0.62)
+    mist_blue.setColorAt(0.0, QColor(56, 189, 248, 48))
+    mist_blue.setColorAt(0.55, QColor(59, 130, 246, 16))
+    mist_blue.setColorAt(1.0, QColor(59, 130, 246, 0))
+    painter.fillRect(0, 0, _WIDTH, _HEIGHT, mist_blue)
+
+    dawn_gold = QRadialGradient(QPointF(_WIDTH * 0.88, _HEIGHT * 0.84), _WIDTH * 0.50)
+    dawn_gold.setColorAt(0.0, QColor(255, 191, 112, 40))
+    dawn_gold.setColorAt(1.0, QColor(255, 191, 112, 0))
+    painter.fillRect(0, 0, _WIDTH, _HEIGHT, dawn_gold)
+
+    sheen = QLinearGradient(0, 0, 0, _HEIGHT * 0.45)
+    sheen.setColorAt(0.0, QColor(255, 255, 255, 16))
+    sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+    painter.fillRect(0, 0, _WIDTH, _HEIGHT, sheen)
+
+    accent_bar = QLinearGradient(0, 0, 0, _HEIGHT)
+    accent_bar.setColorAt(0.0, QColor("#38BDF8"))
+    accent_bar.setColorAt(0.55, QColor(_ACCENT))
+    accent_bar.setColorAt(1.0, QColor("#FFBF70"))
+    painter.fillRect(0, 0, 6, _HEIGHT, accent_bar)
     painter.setClipping(False)
+
+    # 1px 琉璃内高光边
+    border_path = QPainterPath()
+    border_path.addRoundedRect(QRectF(0.5, 0.5, _WIDTH - 1.0, _HEIGHT - 1.0), _RADIUS - 0.5, _RADIUS - 0.5)
+    edge = QLinearGradient(0, 0, _WIDTH, _HEIGHT)
+    edge.setColorAt(0.0, QColor(255, 255, 255, 44))
+    edge.setColorAt(0.55, QColor(147, 197, 253, 24))
+    edge.setColorAt(1.0, QColor(255, 191, 112, 34))
+    painter.setPen(QPen(edge, 1.0))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawPath(border_path)
 
     # 标题
     painter.setPen(QColor(_TITLE))
@@ -139,7 +185,7 @@ def _render_pixmap(title: str, version: str, slogan: str) -> QPixmap:
                      title)
 
     # 版本号
-    painter.setPen(QColor(_ACCENT))
+    painter.setPen(QColor("#60A5FA"))
     painter.setFont(QFont(UI_FONT, 11, QFont.Weight.Bold))
     painter.drawText(46, 158, _WIDTH - 60, 24,
                      int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
@@ -152,9 +198,20 @@ def _render_pixmap(title: str, version: str, slogan: str) -> QPixmap:
                      int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                      slogan)
 
-    # 底部进度条（纯装饰，表示"在启动"）
-    painter.fillRect(44, _HEIGHT - 34, _WIDTH - 88, 3, QColor("#334155"))
-    painter.fillRect(44, _HEIGHT - 34, int((_WIDTH - 88) * 0.55), 3, QColor(_ACCENT))
+    # 底部流光进度条（纯装饰，表示"在启动"）
+    bar_x, bar_y, bar_w = 44, _HEIGHT - 34, _WIDTH - 88
+    track = QPainterPath()
+    track.addRoundedRect(QRectF(bar_x, bar_y, bar_w, 3.5), 1.75, 1.75)
+    painter.fillPath(track, QColor("#2A3B52"))
+
+    fill_w = int(bar_w * 0.58)
+    fill = QPainterPath()
+    fill.addRoundedRect(QRectF(bar_x, bar_y, fill_w, 3.5), 1.75, 1.75)
+    fill_grad = QLinearGradient(bar_x, bar_y, bar_x + fill_w, bar_y)
+    fill_grad.setColorAt(0.0, QColor("#38BDF8"))
+    fill_grad.setColorAt(0.65, QColor(_ACCENT))
+    fill_grad.setColorAt(1.0, QColor("#FFBF70"))
+    painter.fillPath(fill, fill_grad)
 
     painter.end()
     return pixmap
@@ -181,7 +238,7 @@ class SplashScreen(QWidget):
         self,
         title: str = "朝夕工作台",
         version: str = f"v{CURRENT_VERSION}",
-        slogan: str = "把成绩单，变成能坐下来谈的东西",
+        slogan: str = "循分数的脉络，见成长的模样",
         *,
         hold_ms: int = HOLD_MS,
         fade_ms: int = FADE_MS,

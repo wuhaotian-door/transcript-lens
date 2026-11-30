@@ -26,8 +26,31 @@ cd /d "%~dp0"
 
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8
+set PYTHONHOME=
 
-python main.py %*
+if exist "%~dp0.deps\v200" (
+    if defined PYTHONPATH (
+        set "PYTHONPATH=%~dp0.deps\v200;%PYTHONPATH%"
+    ) else (
+        set "PYTHONPATH=%~dp0.deps\v200"
+    )
+)
+
+set "PY="
+if exist "%~dp0.venv\Scripts\python.exe" (
+    set "PY=%~dp0.venv\Scripts\python.exe"
+) else (
+    python -c "import sys, PySide6; sys.exit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
+    if not errorlevel 1 (
+        set "PY=python"
+    ) else if exist "%USERPROFILE%\anaconda3\python.exe" (
+        set "PY=%USERPROFILE%\anaconda3\python.exe"
+    ) else (
+        set "PY=python"
+    )
+)
+
+"%PY%" main.py %*
 set CODE=%ERRORLEVEL%
 
 REM Keep the window open on failure -- otherwise a crash just makes a

@@ -281,9 +281,7 @@ class ReviewDialog(QDialog):
                     item.setBackground(QBrush(_WARN_BG))
                     item.setForeground(QBrush(_WARN_FG))
                 if col in (0, 3):
-                    item.setTextAlignment(
-                        int(Qt.AlignmentFlag.AlignCenter)
-                    )
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 table.setItem(row, col, item)
 
         # ★ 交互式表头（用户可自己调列宽）+ 最小列宽：任何路径都不许把列压没。

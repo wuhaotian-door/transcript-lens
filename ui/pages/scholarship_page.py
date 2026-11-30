@@ -48,6 +48,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ui.materials import BreathingIndicator, make_glass_card
 from core.crypto_store import CryptoError, CryptoStore
 from core.import_workers import (
     ImportFormatError,
@@ -122,7 +123,7 @@ _AWARD_STYLE: dict[str, tuple[str, str]] = {
 def _cell(text: str, *, align=Qt.AlignmentFlag.AlignCenter,
           bg: str = "", fg: str = "", bold: bool = False) -> QTableWidgetItem:
     item = QTableWidgetItem(text)
-    item.setTextAlignment(int(align | Qt.AlignmentFlag.AlignVCenter))
+    item.setTextAlignment(align | Qt.AlignmentFlag.AlignVCenter)
     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
     if bg:
         item.setBackground(QColor(bg))
@@ -210,6 +211,13 @@ class ScholarshipPage(QWidget):
     def class_names(self) -> list[str]:
         return [self._class_box.itemData(i) for i in range(self._class_box.count())]
 
+    def set_embedded(self, embedded: bool) -> None:
+        self._title_label.setVisible(not embedded)
+        if embedded:
+            self._inner_layout.setContentsMargins(22, 10, 22, 18)
+        else:
+            self._inner_layout.setContentsMargins(22, 20, 22, 20)
+
     # ---------------------------------------------------------------- 搭界面
     def _build(self) -> None:
         outer = QVBoxLayout(self)
@@ -224,11 +232,17 @@ class ScholarshipPage(QWidget):
         box = QVBoxLayout(inner)
         box.setContentsMargins(22, 20, 22, 20)
         box.setSpacing(14)
+        self._inner_layout = box
 
-        title = QLabel("💰  奖学金测算")
-        title.setObjectName("H1")
-        box.addWidget(title)
+        self._title_label = QLabel("💰  奖学金测算")
+        self._title_label.setObjectName("H1")
+        box.addWidget(self._title_label)
 
+        formula_card = make_glass_card(object_name="GlassCard", reveal=False)
+        formula_row = QHBoxLayout(formula_card)
+        formula_row.setContentsMargins(16, 11, 16, 11)
+        formula_row.setSpacing(10)
+        formula_row.addWidget(BreathingIndicator("amber", size=10))
         formula = QLabel(
             f"最终成绩 = 智育加权（必修＋限选）× {ACADEMIC_WEIGHT:g}"
             f" + 德育分 × {MORAL_WEIGHT:g}　·　"
@@ -236,7 +250,8 @@ class ScholarshipPage(QWidget):
         )
         formula.setObjectName("Muted")
         formula.setWordWrap(True)
-        box.addWidget(formula)
+        formula_row.addWidget(formula, 1)
+        box.addWidget(formula_card)
 
         box.addWidget(self._build_class_card())
         box.addWidget(self._build_moral_card())
@@ -249,7 +264,7 @@ class ScholarshipPage(QWidget):
 
     # --- ① 班级 ---
     def _build_class_card(self) -> QFrame:
-        card = make_card()
+        card = make_glass_card(object_name="Card", reveal=True, tone="primary")
         box = QHBoxLayout(card)
         box.setContentsMargins(20, 16, 20, 16)
         box.setSpacing(10)
@@ -260,7 +275,8 @@ class ScholarshipPage(QWidget):
 
         self._class_box = QComboBox()
         self._class_box.setMinimumHeight(36)
-        self._class_box.setMinimumWidth(220)
+        self._class_box.setMinimumWidth(180)
+        self._class_box.setMaximumWidth(240)
         self._class_box.currentIndexChanged.connect(self._load_current_class)
         box.addWidget(self._class_box)
 
@@ -268,6 +284,8 @@ class ScholarshipPage(QWidget):
         self._year_box = QComboBox()
         self._year_box.addItems(ACADEMIC_YEARS)
         self._year_box.setMinimumHeight(36)
+        self._year_box.setMinimumWidth(92)
+        self._year_box.setMaximumWidth(120)
         self._year_box.currentIndexChanged.connect(self._load_current_class)
         box.addWidget(self._year_box)
 
@@ -280,13 +298,15 @@ class ScholarshipPage(QWidget):
 
         self._head_status = QLabel("")
         self._head_status.setObjectName("Muted")
-        self._head_status.setWordWrap(True)
+        self._head_status.setWordWrap(False)
+        self._head_status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._head_status.setMinimumWidth(180)
         box.addWidget(self._head_status)
         return card
 
     # --- ② 德育分 ---
     def _build_moral_card(self) -> QFrame:
-        card = make_card()
+        card = make_glass_card(object_name="Card", reveal=True, tone="primary")
         box = QVBoxLayout(card)
         box.setContentsMargins(20, 16, 20, 16)
         box.setSpacing(10)
@@ -350,7 +370,7 @@ class ScholarshipPage(QWidget):
 
     # --- ③ 名额 ---
     def _build_quota_card(self) -> QFrame:
-        card = make_card()
+        card = make_glass_card(object_name="Card", reveal=True, tone="amber")
         box = QHBoxLayout(card)
         box.setContentsMargins(20, 16, 20, 16)
         box.setSpacing(10)
@@ -365,7 +385,7 @@ class ScholarshipPage(QWidget):
             spin = QSpinBox()
             spin.setRange(0, 500)
             spin.setMinimumHeight(34)
-            spin.setMinimumWidth(78)
+            spin.setFixedWidth(84)
             self._quota_spins[key] = spin
             box.addWidget(spin)
 
@@ -395,7 +415,7 @@ class ScholarshipPage(QWidget):
 
     # --- ④ 结果 ---
     def _build_result_card(self) -> QFrame:
-        card = make_card()
+        card = make_glass_card(object_name="Card", reveal=True, tone="verification")
         box = QVBoxLayout(card)
         box.setContentsMargins(20, 16, 20, 16)
         box.setSpacing(10)
@@ -511,14 +531,14 @@ class ScholarshipPage(QWidget):
             academic = student.get("academic")
             self._moral_table.setItem(
                 i, M_ACADEMIC_COL,
-                _cell("—" if academic is None else f"{float(academic):.6f}"),
+                _cell("—" if academic is None else f"{float(academic):.2f}"),
             )
             value = moral.get(str(student.get("key") or ""))
             # 没录过就给空白（不是 0）—— 0 是"真的德育 0 分"，
             # 空白是"还没录"，这两个必须能分开（红线 2 的同一条道理）
             item = QTableWidgetItem("" if value is None else str(value).removesuffix(".0"))
-            item.setTextAlignment(int(Qt.AlignmentFlag.AlignCenter
-                                      | Qt.AlignmentFlag.AlignVCenter))
+            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter
+                                  | Qt.AlignmentFlag.AlignVCenter)
             self._moral_table.setItem(i, M_MORAL_COL, item)
         self._moral_table.blockSignals(blocked)
         self._refresh_moral_status()

@@ -21,10 +21,12 @@ Spec 八：``fade_in`` / ``fade_out`` / ``switch_stack``。
 from __future__ import annotations
 
 import sys
+import time
 import traceback
 from typing import Callable
 
 from PySide6.QtCore import (
+    Property,
     QAbstractAnimation,
     QEasingCurve,
     QEvent,
@@ -33,7 +35,7 @@ from PySide6.QtCore import (
     Qt,
     QTimer,
 )
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
     QFrame,
     QGraphicsDropShadowEffect,
@@ -295,6 +297,30 @@ def fade_out(
     anim.start(QAbstractAnimation.DeletionPolicy.KeepWhenStopped)
 
 
+def _suspend_breathing_clock_safe() -> None:
+    """惰性暂停全局共享呼吸时钟，避免切页转场期间叠加额外重绘。"""
+    try:
+        from ui.materials import suspend_breathing_clock
+
+        suspend_breathing_clock()
+    except Exception:  # noqa: BLE001 - 转场不因材质模块异常阻塞
+        pass
+
+
+def _resume_breathing_clock_safe() -> None:
+    """惰性恢复全局共享呼吸时钟。"""
+    try:
+        from ui.materials import resume_breathing_clock
+
+        resume_breathing_clock()
+    except Exception:  # noqa: BLE001 - 转场不因材质模块异常阻塞
+        pass
+
+
+#: 切页幕布底色（与 ui/styles.qss 中 QFrame#WindowRoot / QWidget#PageCover 一致）
+_PAGE_COVER_RGB = (0xF1, 0xF5, 0xF9)
+
+
 class _PageCover(QWidget):
     """切页时盖住内容区的一层**纯色幕布**。
 
@@ -305,27 +331,121 @@ class _PageCover(QWidget):
     **文字的光栅化方式不一样**（没有 ClearType，字形的次像素取整也不同）。
     动画跑完、效果一摘，整页**重新光栅化一遍** —— 所有字都换了个画法。
 
-    实测（抓整窗，带对照组校准）：挂着效果 @1.0 和摘掉效果两张图，
-    **17.4% 的像素不一样，最大通道差 240**
-    （同一个坐标上一个版本是深色字 `#0f173b`、另一个版本是纯白 `#ffffff`）。
-    这个重画发生在淡入结束之后约 30~60ms，用户看到的就是"切过去之后抖一下"。
-
-    修法：**页面永远不挂效果**（永远走正常渲染路径，永远不重光栅化）。
-    要淡入的改成盖在上面的一层纯色幕布淡出：
-    幕布是一整块纯色，离屏渲染和直接渲染画出来**逐像素一致**，
-    摘效果时没有任何可看出来的变化。
-
-    视觉上和"新页 0→1 淡入"完全一样 —— 因为新页本来就贴在
-    ``#F1F5F9`` 的背景上从背景里浮出来。
+    修法：**页面和幕布都不挂 QGraphicsOpacityEffect**。幕布直接用
+    ``QPainter.fillRect`` 绘制带透明度的纯色 ``#F1F5F9``，由
+    ``QPropertyAnimation`` 驱动 ``coverOpacity`` 从 1.0 过渡到 0.0：
+    零离屏 pixmap 分配、零二次光栅化、且动画结束无需额外摘除效果。
     """
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
+        self._cover_opacity: float = 1.0
+        self._anim: QPropertyAnimation | None = None
+        self._deadline: QTimer | None = None
+        self._done = False
         self.setObjectName("PageCover")
-        # QSS 给非顶层 QWidget 设 background 必须开这个属性
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setGeometry(parent.rect())
+
+    def _get_cover_opacity(self) -> float:
+        return self._cover_opacity
+
+    def _set_cover_opacity(self, value: float) -> None:
+        clamped = max(0.0, min(1.0, float(value)))
+        if clamped != self._cover_opacity:
+            self._cover_opacity = clamped
+            self.update()
+
+    coverOpacity = Property(float, _get_cover_opacity, _set_cover_opacity)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        alpha = int(round(self._cover_opacity * 255.0))
+        if alpha <= 0:
+            return
+        painter = QPainter(self)
+        painter.fillRect(event.rect(), QColor(*_PAGE_COVER_RGB, alpha))
+        painter.end()
+
+    def _cleanup_anim(self) -> None:
+        if self._deadline is not None and is_alive(self._deadline) and self._deadline.isActive():
+            self._deadline.stop()
+        anim = self._anim
+        self._anim = None
+        if anim is not None and is_alive(anim):
+            if anim.state() == QAbstractAnimation.State.Running:
+                anim.stop()
+            bucket = _KEEP.get(id(self))
+            if bucket and anim in bucket:
+                bucket.remove(anim)
+            if bucket is not None and not bucket:
+                _KEEP.pop(id(self), None)
+            anim.deleteLater()
+
+    def cancel(self) -> None:
+        """中止正在进行的淡出（如看门狗强行落位），阻止延迟回调再触发。"""
+        self._done = True
+        self._cleanup_anim()
+
+    def fade_out(
+        self,
+        ms: int,
+        on_done: Callable[[], None] | None = None,
+        *,
+        started_at: float | None = None,
+    ) -> None:
+        t0 = time.monotonic() if started_at is None else started_at
+        self._done = False
+        anim = QPropertyAnimation(self, b"coverOpacity", self)
+        anim.setDuration(ms)
+        anim.setStartValue(self._cover_opacity)
+        anim.setEndValue(0.0)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim = anim
+
+        deadline = QTimer(self)
+        deadline.setSingleShot(True)
+        self._deadline = deadline
+
+        syncing = False
+
+        def _finish() -> None:
+            if self._done:
+                return
+            self._done = True
+            self._cleanup_anim()
+            if is_alive(self):
+                self._set_cover_opacity(0.0)
+            if on_done is not None:
+                on_done()
+
+        def _sync(_value=None) -> None:
+            nonlocal syncing
+            if self._done or syncing or not is_alive(anim):
+                return
+            if anim.state() != QAbstractAnimation.State.Running:
+                return
+            elapsed = int((time.monotonic() - t0) * 1000.0)
+            if elapsed >= ms:
+                # 延后一拍收尾，避开 QAbstractAnimationPrivate::setCurrentTime 栈帧内停表风险
+                QTimer.singleShot(0, self, _finish)
+                return
+            if elapsed > anim.currentTime() + 2:
+                syncing = True
+                try:
+                    anim.setCurrentTime(elapsed)
+                finally:
+                    syncing = False
+
+        anim.valueChanged.connect(_sync)
+        _retain(self, anim)
+        anim.finished.connect(_finish)
+        deadline.timeout.connect(_finish)
+        remaining_ms = max(1, ms - int((time.monotonic() - t0) * 1000.0))
+        deadline.start(remaining_ms)
+        anim.start(QAbstractAnimation.DeletionPolicy.KeepWhenStopped)
 
 
 class StackSwitcher(QObject):
@@ -357,6 +477,7 @@ class StackSwitcher(QObject):
         super().__init__(parent)
         self._stack = stack
         self._busy = False
+        self._clock_suspended = False
         #: 这一趟要切到哪一页。看门狗靠它把转场直接做完。
         self._pending: int | None = None
         #: 正在淡出的幕布（同时最多一块）
@@ -369,6 +490,7 @@ class StackSwitcher(QObject):
         self._watchdog.timeout.connect(self._force_finish)
         # 幕布要跟着内容区一起变宽变高（窗口缩放、最大化）
         stack.installEventFilter(self)
+        self.destroyed.connect(lambda _obj=None: self._resume_clock())
 
     # ------------------------------------------------------------------ 幕布
     def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Qt 命名
@@ -395,6 +517,7 @@ class StackSwitcher(QObject):
         cover = self._cover
         self._cover = None
         if cover is not None and is_alive(cover):
+            cover.cancel()
             cover.hide()
             cover.deleteLater()
 
@@ -410,14 +533,26 @@ class StackSwitcher(QObject):
         self._on_switched = callback
 
     # ------------------------------------------------------------------ 内部
+    def _suspend_clock(self) -> None:
+        if not self._clock_suspended:
+            self._clock_suspended = True
+            _suspend_breathing_clock_safe()
+
+    def _resume_clock(self) -> None:
+        if self._clock_suspended:
+            self._clock_suspended = False
+            _resume_breathing_clock_safe()
+
     def _acquire(self) -> None:
         self._busy = True
+        self._suspend_clock()
         self._watchdog.start(LOCK_TIMEOUT_MS)
 
     def _release(self) -> None:
         self._watchdog.stop()
         self._busy = False
         self._pending = None
+        self._resume_clock()
 
     def _force_finish(self) -> None:
         """看门狗到点：把这一次转场直接做完。"""
@@ -439,6 +574,7 @@ class StackSwitcher(QObject):
         index = self._pending
         self._watchdog.stop()
         if not self._busy:  # pragma: no cover - _release 已经停了定时器
+            self._resume_clock()
             return
         print(
             f"[StackSwitcher] {reason}，已直接把这一页落到位"
@@ -448,6 +584,7 @@ class StackSwitcher(QObject):
         self._busy = False
         self._pending = None
         if index is None:  # pragma: no cover - 有 _busy 就一定有 _pending
+            self._resume_clock()
             return
         self._drop_cover()
         self._stack.setCurrentIndex(index)
@@ -455,6 +592,7 @@ class StackSwitcher(QObject):
         # 免得以后有人改回"给页面挂效果"时留下"缓存 pixmap 不失效 → 整页空白"。
         for i in range(self._stack.count()):
             clear_effect(self._stack.widget(i))
+        self._resume_clock()
         self._land(index)
 
     def _run(self, what: str, fn: Callable[[], None]) -> None:
@@ -488,6 +626,7 @@ class StackSwitcher(QObject):
             return True
 
         # ★ 先记下"要切到哪一页"：看门狗和异常兜底都靠它把转场做完。
+        started_at = time.monotonic()
         self._pending = index
         self._acquire()
         try:
@@ -495,7 +634,7 @@ class StackSwitcher(QObject):
                 # 瞬时换页：旧页直接消失，新页淡入。
                 # 一样走 _run —— 出异常时它会调用 _finish_now 把页面落到位，
                 # 而不是把锁挂在半路上（见 _force_finish 的注释）。
-                self._run("瞬时换页", lambda: self._after_out(index))
+                self._run("瞬时换页", lambda: self._after_out(index, started_at=started_at))
             else:
                 fade_out(
                     old,
@@ -508,7 +647,7 @@ class StackSwitcher(QObject):
             raise
         return True
 
-    def _after_out(self, index: int) -> None:
+    def _after_out(self, index: int, *, started_at: float | None = None) -> None:
         """换页 + 盖幕布 + 幕布淡出。
 
         ★ 顺序是命门，三件事一件都不能挪：
@@ -531,10 +670,10 @@ class StackSwitcher(QObject):
             self._release()
             return
         cover = self._raise_cover()
-        fade_out(
-            cover,
+        cover.fade_out(
             FADE_IN_MS,
             lambda: self._run("幕布淡出", lambda: self._after_in(index)),
+            started_at=started_at,
         )
 
     def _after_in(self, index: int) -> None:

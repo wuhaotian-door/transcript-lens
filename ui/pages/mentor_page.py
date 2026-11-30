@@ -17,6 +17,7 @@ from core.mentor_practice import (
 )
 from core.photo_matching import FaceEngine, configure_matching, index_photo, match_photo, valid_consent
 from core.workbench_models import installed
+from ui.materials import BreathingIndicator, install_reveal, make_glass_card, make_page_hero
 from ui.mentor_practice_dialog import PracticeDialog, student_caption
 from ui.widgets.profile_reading import profile_scroll
 from ui.workbench_widgets import TaskDialog, button, fields, label, review_table, unlock
@@ -80,6 +81,7 @@ def _tile(icon, title, summary, callback, tone):
     tile.setCursor(Qt.CursorShape.PointingHandCursor)
     tile.setMinimumHeight(84)
     tile.clicked.connect(callback)
+    install_reveal(tile, radius=12, tone="primary" if tone == "practice" else "verification")
     row = QHBoxLayout(tile)
     row.setContentsMargins(16, 11, 16, 11)
     row.setSpacing(13)
@@ -108,22 +110,37 @@ class MentorPage(QWidget):
         self.vault = None
         surface = QWidget()
         box = QVBoxLayout(surface)
-        box.setContentsMargins(28, 22, 28, 22)
-        box.setSpacing(14)
+        box.setContentsMargins(24, 20, 24, 20)
+        box.setSpacing(16)
 
-        header = QHBoxLayout()
-        header.setSpacing(9)
-        header.addWidget(label("导师自核", "H1"))
-        header.addStretch()
+        hero = make_page_hero()
+        header = QHBoxLayout(hero)
+        header.setContentsMargins(20, 16, 20, 16)
+        header.setSpacing(12)
+        title_col = QVBoxLayout()
+        title_col.setSpacing(3)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
+        self._lock_dot = BreathingIndicator("muted", size=11)
+        title_row.addWidget(self._lock_dot)
+        title_row.addWidget(label("导师自核", "PageHeroTitle"))
+        title_row.addStretch(1)
+        title_col.addLayout(title_row)
+        sub = label("按班级开展认人记忆巩固与本地授权照片核对", "PageHeroSub")
+        sub.setWordWrap(True)
+        title_col.addWidget(sub)
+        header.addLayout(title_col, 1)
+
         scope = label("班级", "Muted")
         self.classes = QComboBox()
-        self.classes.setMinimumWidth(140)
+        self.classes.setMinimumWidth(148)
+        self.classes.setMinimumHeight(34)
         scope.setBuddy(self.classes)
         header.addWidget(scope)
         header.addWidget(self.classes)
-        self.access = button("解锁练习", self._toggle)
+        self.access = button("解锁练习", self._toggle, "Primary")
         header.addWidget(self.access)
-        box.addLayout(header)
+        box.addWidget(hero)
 
         self.actions = []
         self._add_section(box, "认人练习", "practice", (
@@ -132,16 +149,16 @@ class MentorPage(QWidget):
             ("review", "错题练习", "重练当前班级认错的学生", lambda: self._quiz(MODE_REVIEW)),
             ("stats", "练习统计", "按轮查看得分与逐题结果", self._history),
         ))
+        models = button("前往模型中心", self.model_center.emit)
         self._add_section(box, "照片核对", "verification", (
             ("scan", "照片找人", "从已授权的照片中查找候选", self._match),
             ("id", "按学号查找", "定位学生并打开资料", self._manual),
             ("index", "批量提取照片特征", "处理具备有效授权的照片", self._index),
             ("shield", "配置照片匹配", "设置学校授权和候选阈值", self._configure),
-        ))
-        models = button("前往模型中心", self.model_center.emit)
-        box.addWidget(models, alignment=Qt.AlignmentFlag.AlignRight)
+        ), trailing=models)
         self.status = label("", "Muted")
         self.status.setWordWrap(True)
+        self.status.hide()
         box.addWidget(self.status)
         box.addStretch()
 
@@ -153,21 +170,36 @@ class MentorPage(QWidget):
         self.timer.start()
         self._poll()
 
-    def _add_section(self, layout, title, tone, actions):
-        layout.addWidget(label(title, "H2"))
+    def _add_section(self, layout, title, tone, actions, *, trailing=None):
+        section_card = make_glass_card(object_name="GlassCard", reveal=False)
+        section_box = QVBoxLayout(section_card)
+        section_box.setContentsMargins(18, 15, 18, 16)
+        section_box.setSpacing(12)
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.addWidget(label(title, "H2"))
+        head.addStretch(1)
+        if trailing is not None:
+            head.addWidget(trailing)
+        section_box.addLayout(head)
         grid = QGridLayout()
-        grid.setSpacing(10)
+        grid.setSpacing(12)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         for index, (icon, title, summary, callback) in enumerate(actions):
             tile = _tile(icon, title, summary, callback, tone)
             grid.addWidget(tile, index // 2, index % 2)
             self.actions.append(tile)
-        layout.addLayout(grid)
+        section_box.addLayout(grid)
+        layout.addWidget(section_card)
+
+    def _set_status(self, message: str) -> None:
+        self.status.setText(message)
+        self.status.setVisible(bool(message))
 
     def set_vault(self, vault):
         self.vault = vault
-        self.status.clear()
+        self._set_status("")
         self.reload()
         self._poll()
 
@@ -186,10 +218,12 @@ class MentorPage(QWidget):
         state = bool(self.vault and self.vault.unlocked)
         self.access.setText("锁定资料" if state else "解锁练习")
         self.access.setEnabled(bool(self.vault and self.vault.username))
+        if hasattr(self, "_lock_dot"):
+            self._lock_dot.set_tone("success" if state else "muted")
         for tile in self.actions:
             tile.setEnabled(state)
         if not state:
-            self.status.clear()
+            self._set_status("")
 
     def _toggle(self):
         if self.vault and self.vault.unlocked:
@@ -219,10 +253,10 @@ class MentorPage(QWidget):
         if not self.vault.unlocked:
             return
         if not candidates:
-            self.status.setText(message)
+            self._set_status(message)
             return
         vault = self.vault
-        self.status.clear()
+        self._set_status("")
         dialog = self._private_dialog("学生候选")
         tip = label(message, "Muted")
         tip.setWordWrap(True)
@@ -270,11 +304,11 @@ class MentorPage(QWidget):
         except (ValueError, OSError) as error:
             QMessageBox.warning(self, "未启用匹配", str(error))
             return
-        self.status.setText("已启用。请在学生资料逐人记录有效授权后提取照片特征。")
+        self._set_status("已启用。请在学生资料逐人记录有效授权后提取照片特征。")
 
     def _match(self):
         if not installed(self.vault.store.root, "face"):
-            self.status.setText("请在模型中心安装照片匹配模型，或按学号核对。")
+            self._set_status("请在模型中心安装照片匹配模型，或按学号核对。")
             return
         if QMessageBox.question(self, "使用查询照片", "确认该照片具备本次核对的处理授权？") != QMessageBox.StandardButton.Yes:
             return
@@ -304,7 +338,7 @@ class MentorPage(QWidget):
         def done(value):
             good, skipped, failures = value
             summary = f"已提取 {good} 人，未授权或过期 {skipped} 人，失败 {len(failures)} 人。"
-            self.status.setText(summary)
+            self._set_status(summary)
             if failures:
                 dialog = self._private_dialog("照片特征提取结果")
                 dialog.body.addWidget(label(summary, "Muted"))
@@ -449,10 +483,10 @@ class MentorPage(QWidget):
         def start(result):
             students, targets = result
             if len(students) < 2:
-                self.status.setText("当前班级至少需要两名有可用照片的学生。")
+                self._set_status("当前班级至少需要两名有可用照片的学生。")
                 return
             if not targets:
-                self.status.setText("当前班级没有待重练的错题。")
+                self._set_status("当前班级没有待重练的错题。")
                 return
             dialog = PracticeDialog(self, vault, new_round(scope, kind, len(targets)), targets, students)
             self._watch_vault(dialog)

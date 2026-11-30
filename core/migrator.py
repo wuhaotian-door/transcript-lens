@@ -258,6 +258,16 @@ def _lift_1_9_9_to_2_0_0(data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def _lift_2_0_0_to_2_0_1(data: dict[str, Any]) -> dict[str, Any]:
+    """数据格式不变，只提升版本标记。"""
+    return data
+
+
+def _lift_2_0_1_to_2_0_2(data: dict[str, Any]) -> dict[str, Any]:
+    """保留现有数据格式，由迁移链更新版本标记。"""
+    return data
+
+
 #: 版本链：``(起点, 终点, 变换函数)``。
 #:
 #: ★ 这是"未来版本在此添加分支"的那张表（任务书 2.3）。加一跳只需要
@@ -278,6 +288,8 @@ _STEPS: tuple[tuple[str, str, Callable[[dict[str, Any]], dict[str, Any]]], ...] 
     ("1.9.7", "1.9.8", _lift_1_9_7_to_1_9_8),
     ("1.9.8", "1.9.9", _lift_1_9_8_to_1_9_9),
     ("1.9.9", "2.0.0", _lift_1_9_9_to_2_0_0),
+    ("2.0.0", "2.0.1", _lift_2_0_0_to_2_0_1),
+    ("2.0.1", "2.0.2", _lift_2_0_1_to_2_0_2),
 )
 
 

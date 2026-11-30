@@ -19,7 +19,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QSignalBlocker, Qt, QUrl, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
@@ -48,6 +48,7 @@ from PySide6.QtWidgets import (
 from core.ai.model_downloader import model_dir
 from core.crypto_store import CryptoError, CryptoStore
 from core.database import clear_library, library_inventory
+from core.sensitive_vault import LOCK_CHOICES
 from core.exporter import export_anonymized_xlsx, export_plain_xlsx
 from core import update_apply
 from core.gpa import (
@@ -61,7 +62,13 @@ from core.updater import (
     UpdateCheck,
     check_for_update,
 )
-from ui.anim import make_card
+from ui.materials import (
+    BreathingIndicator,
+    load_appearance_prefs,
+    make_glass_card,
+    make_page_hero,
+    set_appearance_prefs,
+)
 from ui.update_dialog import (
     ModuleChoiceDialog,
     ask_restart,
@@ -317,9 +324,11 @@ class SettingsPage(QWidget):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._data_root = root
         self._store = store if store is not None else CryptoStore(root)
         self._username = ""
         self.vault = None
+        self.data_bus = None
         self._gpa_settings = load_settings()
         #: 由主窗口注入：返回当前要导出的记录列表（可能为空）
         self._export_provider: Callable[[], list[dict[str, Any]]] | None = None
@@ -332,6 +341,7 @@ class SettingsPage(QWidget):
         self._username = username or ""
         self._gpa_settings = load_settings(self._store, self._username)
         self._sync_gpa_card()
+        self._sync_privacy_card()
 
     def set_export_provider(self, provider: Callable[[], list[dict[str, Any]]]) -> None:
         self._export_provider = provider
@@ -356,15 +366,35 @@ class SettingsPage(QWidget):
         self._scroll.setWidget(body)
 
         box = QVBoxLayout(body)
-        box.setContentsMargins(22, 20, 22, 20)
-        box.setSpacing(14)
+        box.setContentsMargins(24, 20, 24, 20)
+        box.setSpacing(15)
 
+        hero = make_page_hero()
+        hero_row = QHBoxLayout(hero)
+        hero_row.setContentsMargins(20, 16, 20, 16)
+        hero_row.setSpacing(12)
+        hero_col = QVBoxLayout()
+        hero_col.setSpacing(3)
+        hero_title_row = QHBoxLayout()
+        hero_title_row.setSpacing(8)
+        hero_title_row.addWidget(BreathingIndicator("primary", size=11))
         title = QLabel("设置")
-        title.setObjectName("H1")
-        box.addWidget(title)
+        title.setObjectName("PageHeroTitle")
+        hero_title_row.addWidget(title)
+        hero_title_row.addStretch(1)
+        hero_col.addLayout(hero_title_row)
+        hero_sub = QLabel("统一配置成绩导出、GPA 换算、规章知识库、晨雾外观与隐私安全")
+        hero_sub.setObjectName("PageHeroSub")
+        hero_sub.setWordWrap(True)
+        hero_col.addWidget(hero_sub)
+        hero_row.addLayout(hero_col, 1)
+        hero_badge = QLabel(f"v{CURRENT_VERSION}")
+        hero_badge.setObjectName("HeroBadge")
+        hero_row.addWidget(hero_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        box.addWidget(hero)
 
         # --- 导出 ---
-        exp_card = make_card()
+        exp_card = make_glass_card(object_name="GlassCard", reveal=True, tone="primary")
         exp = QVBoxLayout(exp_card)
         exp.setContentsMargins(24, 20, 24, 20)
         exp.setSpacing(10)
@@ -372,7 +402,14 @@ class SettingsPage(QWidget):
         exp_title = QLabel("导出")
         exp_title.setObjectName("H2")
         exp_row = QHBoxLayout()
-        exp_row.addWidget(exp_title, 1)
+        exp_text = QVBoxLayout()
+        exp_text.setSpacing(4)
+        exp_text.addWidget(exp_title)
+        exp_note = QLabel("将当前智育分析结果导出为 Excel，支持含姓名版或脱敏版。")
+        exp_note.setObjectName("Muted")
+        exp_note.setWordWrap(True)
+        exp_text.addWidget(exp_note)
+        exp_row.addLayout(exp_text, 1)
         plain = QPushButton("含姓名版")
         plain.setToolTip("导出含学生姓名的 Excel 文件")
         plain.setObjectName("Ghost")
@@ -391,11 +428,12 @@ class SettingsPage(QWidget):
         self._exp_status = QLabel("")
         self._exp_status.setObjectName("Muted")
         self._exp_status.setWordWrap(True)
+        self._exp_status.hide()
         exp.addWidget(self._exp_status)
         box.addWidget(exp_card)
 
         # --- 删除成绩库 ---
-        clr_card = make_card()
+        clr_card = make_glass_card(object_name="GlassCard", reveal=True, tone="primary")
         clr = QVBoxLayout(clr_card)
         clr.setContentsMargins(24, 20, 24, 20)
         clr.setSpacing(10)
@@ -420,24 +458,222 @@ class SettingsPage(QWidget):
         self._clr_status = QLabel("")
         self._clr_status.setObjectName("Muted")
         self._clr_status.setWordWrap(True)
+        self._clr_status.hide()
         clr.addWidget(self._clr_status)
         box.addWidget(self._build_gpa_card())
 
         from ui.workbench_widgets import button, label
 
-        kb_card = make_card()
-        kb = QHBoxLayout(kb_card)
-        kb.setContentsMargins(24, 16, 24, 16)
-        kb.addWidget(label("规章制度知识库", "H2"), 1)
+        kb_card = make_glass_card(object_name="GlassCard", reveal=True, tone="primary")
+        kb_box = QVBoxLayout(kb_card)
+        kb_box.setContentsMargins(24, 20, 24, 20)
+        kb_box.setSpacing(6)
+        kb = QHBoxLayout()
+        kb_text = QVBoxLayout()
+        kb_text.setSpacing(4)
+        kb_text.addWidget(label("规章制度知识库", "H2"))
+        kb_note = QLabel("导入并管理学校规章文档，供工作台与 AI 辅导在回答时结合参考。")
+        kb_note.setObjectName("Muted")
+        kb_note.setWordWrap(True)
+        kb_text.addWidget(kb_note)
+        kb.addLayout(kb_text, 1)
         kb.addWidget(button("管理知识库", self._open_knowledge))
+        kb_box.addLayout(kb)
         box.addWidget(kb_card)
+        box.addWidget(self._build_appearance_card())
+        box.addWidget(self._build_privacy_card())
         box.addWidget(self._build_update_card())
         box.addWidget(clr_card)
         box.addStretch(1)
 
+    # ---------------------------------------------------------------- 外观与动效
+    def _build_appearance_card(self) -> QFrame:
+        card = make_glass_card(object_name="GlassCard", reveal=True, tone="amber")
+        box = QVBoxLayout(card)
+        box.setContentsMargins(24, 20, 24, 20)
+        box.setSpacing(10)
+
+        head = QHBoxLayout()
+        title = QLabel("外观与动效")
+        title.setObjectName("H2")
+        head.addWidget(title, 1)
+
+        self._appearance_dot = BreathingIndicator("primary", size=12)
+        head.addWidget(self._appearance_dot)
+        box.addLayout(head)
+
+        prefs = load_appearance_prefs(self._data_root)
+        self._ambient_box = QCheckBox("启用晨雾材质与微光高光")
+        self._ambient_box.setChecked(prefs.ambient_materials)
+        self._ambient_box.toggled.connect(self._on_appearance_changed)
+        box.addWidget(self._ambient_box)
+
+        self._breathing_box = QCheckBox("启用轻呼吸动效")
+        self._breathing_box.setChecked(prefs.breathing_motion)
+        self._breathing_box.toggled.connect(self._on_appearance_changed)
+        box.addWidget(self._breathing_box)
+
+        note = QLabel(
+            "开启后在侧栏、工作台横幅与卡片呈现柔和材质层次和轻呼吸微光；"
+            "窗口失焦、最小化或隐藏时动效自动暂停，不额外占用后台资源。"
+        )
+        note.setObjectName("Muted")
+        note.setWordWrap(True)
+        note.setTextFormat(Qt.TextFormat.PlainText)
+        box.addWidget(note)
+
+        self._appearance_status = QLabel("")
+        self._appearance_status.setObjectName("Muted")
+        self._appearance_status.setWordWrap(True)
+        self._appearance_status.setTextFormat(Qt.TextFormat.PlainText)
+        self._appearance_status.hide()
+        box.addWidget(self._appearance_status)
+        self._refresh_appearance_indicator(prefs.ambient_materials, prefs.breathing_motion)
+        return card
+
+    def _refresh_appearance_indicator(self, ambient: bool, breathing: bool) -> None:
+        if not hasattr(self, "_appearance_dot"):
+            return
+        if ambient and breathing:
+            self._appearance_dot.set_tone("primary")
+        elif ambient or breathing:
+            self._appearance_dot.set_tone("amber")
+        else:
+            self._appearance_dot.set_tone("muted")
+
+    def _on_appearance_changed(self) -> None:
+        ambient = self._ambient_box.isChecked()
+        breathing = self._breathing_box.isChecked()
+        set_appearance_prefs(
+            ambient_materials=ambient,
+            breathing_motion=breathing,
+            root=self._data_root,
+            persist=True,
+        )
+        self._refresh_appearance_indicator(ambient, breathing)
+        if ambient and breathing:
+            text = "已开启晨雾材质与轻呼吸动效。"
+        elif ambient:
+            text = "已开启晨雾材质，呼吸动效已暂停。"
+        elif breathing:
+            text = "已关闭材质高光，仅保留状态光点呼吸。"
+        else:
+            text = "已切换为静默极简外观。"
+        self._appearance_status.setText(text)
+        self._appearance_status.show()
+
+    # ---------------------------------------------------------------- 隐私与安全
+    def _build_privacy_card(self) -> QFrame:
+        card = make_glass_card(object_name="GlassCard", reveal=True, tone="verification")
+        box = QVBoxLayout(card)
+        box.setContentsMargins(24, 20, 24, 20)
+        box.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        self._privacy_dot = BreathingIndicator("muted", size=10)
+        head.addWidget(self._privacy_dot)
+        title = QLabel("隐私与安全")
+        title.setObjectName("H2")
+        head.addWidget(title, 1)
+
+        self._lock_state_label = QLabel("学生敏感资料：已锁定")
+        self._lock_state_label.setObjectName("Muted")
+        head.addWidget(self._lock_state_label)
+        head.addSpacing(10)
+
+        self._lock_now_btn = QPushButton("立即锁定")
+        self._lock_now_btn.setObjectName("Ghost")
+        self._lock_now_btn.setMinimumHeight(38)
+        self._lock_now_btn.clicked.connect(self._lock_vault_now)
+        head.addWidget(self._lock_now_btn)
+        box.addLayout(head)
+
+        auto_row = QHBoxLayout()
+        auto_label = QLabel("自动锁定")
+        auto_row.addWidget(auto_label)
+        self._lock_minutes_box = QComboBox()
+        for minutes in LOCK_CHOICES:
+            self._lock_minutes_box.addItem(f"{minutes} 分钟", minutes)
+        self._lock_minutes_box.setMinimumHeight(34)
+        self._lock_minutes_box.setCurrentIndex(1)
+        self._lock_minutes_box.currentIndexChanged.connect(self._on_lock_minutes_changed)
+        auto_row.addWidget(self._lock_minutes_box)
+        auto_row.addStretch(1)
+        box.addLayout(auto_row)
+
+        note = QLabel(
+            "照片、联系方式、谈话记录与人工总结使用登录密码派生的密钥加密，只保存在本机。"
+            "复制完整号码后 60 秒自动清空剪贴板。"
+        )
+        note.setObjectName("Muted")
+        note.setWordWrap(True)
+        note.setTextFormat(Qt.TextFormat.PlainText)
+        box.addWidget(note)
+
+        self._privacy_status = QLabel("")
+        self._privacy_status.setObjectName("Muted")
+        self._privacy_status.setWordWrap(True)
+        self._privacy_status.setTextFormat(Qt.TextFormat.PlainText)
+        self._privacy_status.hide()
+        box.addWidget(self._privacy_status)
+
+        self._privacy_timer = QTimer(self, interval=1000)
+        self._privacy_timer.timeout.connect(self._refresh_privacy_status)
+        self._privacy_timer.start()
+        self._sync_privacy_card()
+        return card
+
+    def _set_privacy_status(self, text: str) -> None:
+        self._privacy_status.setText(text)
+        self._privacy_status.setVisible(bool(text))
+
+    def _sync_privacy_card(self) -> None:
+        if not hasattr(self, "_lock_minutes_box"):
+            return
+        self._set_privacy_status("")
+        if self.vault is not None:
+            idx = self._lock_minutes_box.findData(self.vault.lock_minutes)
+            if idx >= 0:
+                with QSignalBlocker(self._lock_minutes_box):
+                    self._lock_minutes_box.setCurrentIndex(idx)
+        self._refresh_privacy_status()
+
+    def _refresh_privacy_status(self) -> None:
+        if not hasattr(self, "_lock_state_label"):
+            return
+        unlocked = bool(self.vault is not None and self.vault.unlocked)
+        self._lock_state_label.setText(
+            "学生敏感资料：已解锁" if unlocked else "学生敏感资料：已锁定"
+        )
+        if hasattr(self, "_privacy_dot"):
+            self._privacy_dot.set_tone("success" if unlocked else "muted")
+        self._lock_now_btn.setEnabled(unlocked)
+
+    def _lock_vault_now(self) -> None:
+        if self.vault is not None:
+            self.vault.lock()
+        self._refresh_privacy_status()
+
+    def _on_lock_minutes_changed(self) -> None:
+        if self.vault is None or not self._username:
+            return
+        minutes = self._lock_minutes_box.currentData()
+        if minutes is None:
+            return
+        try:
+            self.vault.set_lock_minutes(int(minutes))
+            self._set_privacy_status(f"已将自动锁定时间设为 {minutes} 分钟。")
+        except (CryptoError, OSError, ValueError) as exc:
+            self._set_privacy_status(f"保存自动锁定设置失败：{exc}")
+            idx = self._lock_minutes_box.findData(self.vault.lock_minutes)
+            if idx >= 0:
+                with QSignalBlocker(self._lock_minutes_box):
+                    self._lock_minutes_box.setCurrentIndex(idx)
+
     # ---------------------------------------------------------------- GPA 规则
     def _build_gpa_card(self) -> QFrame:
-        card = make_card()
+        card = make_glass_card(object_name="GlassCard", reveal=True, tone="primary")
         box = QVBoxLayout(card)
         box.setContentsMargins(24, 20, 24, 20)
         box.setSpacing(10)
@@ -448,8 +684,10 @@ class SettingsPage(QWidget):
         row = QHBoxLayout()
         self._gpa_combo = QComboBox()
         self._gpa_combo.setMinimumHeight(34)
+        self._gpa_combo.setMinimumWidth(280)
+        self._gpa_combo.setMaximumWidth(400)
         self._gpa_combo.currentIndexChanged.connect(self._on_gpa_scheme_changed)
-        row.addWidget(self._gpa_combo, 1)
+        row.addWidget(self._gpa_combo)
         self._gpa_edit = QPushButton("编辑")
         self._gpa_edit.setObjectName("Ghost")
         self._gpa_edit.clicked.connect(lambda: self._edit_gpa_scheme(self.gpa_definition()))
@@ -458,6 +696,7 @@ class SettingsPage(QWidget):
         self._gpa_delete.setObjectName("Ghost")
         self._gpa_delete.clicked.connect(self._delete_gpa_scheme)
         row.addWidget(self._gpa_delete)
+        row.addStretch(1)
         box.addLayout(row)
 
         self._gpa_status = QLabel("")
@@ -589,7 +828,7 @@ class SettingsPage(QWidget):
           charter v1.8 第四节 ❌ 一栏里"自动更新/静默下载"依然禁止 ——
           这里没有任何"启动时顺手更新一下"的路径。
         """
-        card = make_card()
+        card = make_glass_card(object_name="GlassCard", reveal=True, tone="amber")
         box = QVBoxLayout(card)
         box.setContentsMargins(24, 20, 24, 20)
         box.setSpacing(10)
@@ -615,6 +854,7 @@ class SettingsPage(QWidget):
         self._upd_status.setObjectName("Muted")
         self._upd_status.setWordWrap(True)
         self._upd_status.setTextFormat(Qt.TextFormat.PlainText)
+        self._upd_status.hide()
         box.addWidget(self._upd_status)
         self._release_btn = QPushButton("打开 GitHub 发布页")
         self._release_btn.setObjectName("Ghost")
@@ -625,6 +865,7 @@ class SettingsPage(QWidget):
 
     def _set_update_status(self, text: str, *, error: bool = False) -> None:
         self._upd_status.setText(text)
+        self._upd_status.setVisible(bool(text))
         self._release_btn.setVisible(error)
         self._upd_status.setObjectName("Danger" if error else "Muted")
         style = self._upd_status.style()
@@ -782,9 +1023,11 @@ class SettingsPage(QWidget):
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "导出失败", f"{type(exc).__name__}: {exc}")
             self._exp_status.setText(f"导出失败：{exc}")
+            self._exp_status.show()
             return
 
         self._exp_status.setText(f"已导出 {result.rows} 行 → {result.path}")
+        self._exp_status.show()
         QMessageBox.information(self, "导出完成", f"已写到：\n{result.path}")
 
     def _open_knowledge(self):
@@ -794,6 +1037,9 @@ class SettingsPage(QWidget):
             KnowledgeDialog(self, self._store, self._username).exec()
 
     def _do_clear_student_data(self):
+        if getattr(self, "data_bus", None) is not None and self.data_bus.busy:
+            QMessageBox.information(self, "请稍候", "正在保存导入数据，请稍后再清除")
+            return
         from PySide6.QtCore import QTimer
         from PySide6.QtWidgets import QLineEdit
         from core.workbench_cleanup import clear_all_student_data, clear_inventory
@@ -829,6 +1075,7 @@ class SettingsPage(QWidget):
                     dialog.status.setText("部分文件仍存在，请检查后重试：\n" + "\n".join(report["failed"]))
                     return
                 self._clr_status.setText(f"清除完成，共处理 {report['removed']} 个文件。")
+                self._clr_status.show()
                 self.student_data_cleared.emit()
                 dialog.accept()
             dialog.execute(work, done, "正在清除当前账户的学生数据…")
@@ -881,6 +1128,7 @@ class SettingsPage(QWidget):
             #   文件"，也不是侧写/快照还剩几份）。清完库再点进设置页必须走到
             #   这里，不许再出现"界面说有名单、设置页说没数据"。
             self._clr_status.setText("没有成绩库：本账户还没有导入过成绩。")
+            self._clr_status.show()
             QMessageBox.information(
                 self, "没有成绩库",
                 "本账户还没有导入过成绩，没有可删除的数据。",
@@ -898,6 +1146,7 @@ class SettingsPage(QWidget):
         )
         if first != QMessageBox.StandardButton.Yes:
             self._clr_status.setText("已取消，什么都没删。")
+            self._clr_status.show()
             return
 
         second = QMessageBox.warning(
@@ -909,6 +1158,7 @@ class SettingsPage(QWidget):
         )
         if second != QMessageBox.StandardButton.Yes:
             self._clr_status.setText("已取消，什么都没删。")
+            self._clr_status.show()
             return
 
         try:
@@ -921,12 +1171,14 @@ class SettingsPage(QWidget):
         except Exception as exc:  # noqa: BLE001 - 删失败要说清楚，不许静默
             QMessageBox.critical(self, "删除失败", f"{type(exc).__name__}: {exc}")
             self._clr_status.setText(f"删除失败：{exc}")
+            self._clr_status.show()
             return
 
         text = clear_summary_text(report)
         self._clr_status.setText(
             text + "　相关页面（成长档案 / 智育分析）会重新读一次库。"
         )
+        self._clr_status.show()
         if report.get("failed"):
             QMessageBox.warning(self, "部分文件没删掉", text)
         else:

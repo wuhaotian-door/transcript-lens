@@ -261,13 +261,13 @@ BADGE_STYLE = (
 #: 「卸载」小按钮（文本是 ×，**不用 emoji**）。
 UNINSTALL_STYLE = (
     "QPushButton {"
-    "background: #FFFFFF; color: #64748B;"
-    "border: 1px solid #E2E8F0; border-radius: 6px;"
-    "font-size: 13px; font-weight: 700; padding: 0;"
+    "background: #FEF2F2; color: #DC2626;"
+    "border: 1px solid #FECACA; border-radius: 6px;"
+    "font-size: 15px; font-weight: 700; padding: 0;"
     "}"
-    "QPushButton:hover { background: #FEF2F2; color: #EF4444;"
+    "QPushButton:hover { background: #FEE2E2; color: #B91C1C;"
     " border: 1px solid #FCA5A5; }"
-    "QPushButton:disabled { color: #CBD5E1; border: 1px solid #E2E8F0; }"
+    "QPushButton:disabled { background: #F8FAFC; color: #CBD5E1; border: 1px solid #E2E8F0; }"
 )
 
 #: 卡片上那个「复制链接」兜底按钮（只在前两次下载都失败时出现）。
@@ -449,7 +449,7 @@ class ModelCard(QFrame):
         self.setObjectName("ModelCard")
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setMinimumSize(CARD_MIN_WIDTH, CARD_MIN_HEIGHT)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setStyleSheet(CARD_STYLE)
@@ -576,11 +576,12 @@ class ModelCard(QFrame):
         bottom_layout.addWidget(self.copy_btn)
 
         self.uninstall_btn = QPushButton("×", bottom)
-        self.uninstall_btn.setFixedSize(22, 22)
+        self.uninstall_btn.setFixedSize(26, 26)
+        self.uninstall_btn.setAccessibleName("卸载模型")
         self.uninstall_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.uninstall_btn.setStyleSheet(UNINSTALL_STYLE)
         self.uninstall_btn.setToolTip(
-            "把已经下好的模型文件从硬盘上删掉，需要时可以重新下载。"
+            "卸载此模型：把已经下好的模型文件从硬盘上删掉，需要时可以重新下载。"
         )
         self.uninstall_btn.clicked.connect(
             lambda _checked=False: self._dialog._on_uninstall(self._choice.model.id)
@@ -1194,6 +1195,8 @@ class ModelCenterDialog(QDialog):
                     row, column = divmod(index, self._columns)
                     self._add_card(choice, self._grid_row + row, column)
                 self._grid_row += (len(items) + self._columns - 1) // self._columns
+            if groups:
+                self._grid.setRowStretch(self._grid_row, 1)
         finally:
             self._populating = False
 
@@ -1210,6 +1213,8 @@ class ModelCenterDialog(QDialog):
         self._update_plan()
 
     def _clear_cards(self) -> None:
+        for row in range(self._grid.rowCount()):
+            self._grid.setRowStretch(row, 0)
         while self._grid.count():
             item = self._grid.takeAt(0)
             widget = item.widget()
@@ -1279,6 +1284,7 @@ class ModelCenterDialog(QDialog):
         card = ModelCard(self, choice)
         if self._embedded:
             card.setMinimumHeight(144)
+            card.setMaximumHeight(245)
             card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         model_id = choice.model.id
 

@@ -8,6 +8,9 @@
    ★ Qt 的 QSS 不是 CSS：不支持 box-shadow。卡片阴影一律用
      QGraphicsDropShadowEffect（见 ui/anim.py 的 apply_shadow），
      圆角才走这里的 border-radius。
+   ★ 唯一的例外是**窗口级阴影**：整窗挂 QGraphicsDropShadowEffect 会把
+     内容重定向进离屏 pixmap（无 ClearType，鼠标一动整窗重光栅化 → 字发颤），
+     改由 ui/frameless.py 的 WindowShadowHost 自绘，见 build_root_frame()。
 
    ★ 给 QWidget 直接设 background 往往不生效 —— 要么用 QFrame，
      要么 setAttribute(Qt.WA_StyledBackground, True)。本文件里的
@@ -135,9 +138,9 @@ QLabel#Success {
 
 /* ------------------------------------------------------------------ 卡片 */
 QFrame#Card {
-    background: #FFFFFF;
-    border: 1px solid #E2E8F0;
-    border-radius: 10px;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #FFFFFF, stop:1 #FAFBFD);
+    border: 1px solid #DCE6F2;
+    border-radius: 12px;
 }
 
 /* ------------------------------------------------------------------ 侧栏 */
@@ -162,7 +165,7 @@ QLabel#BrandSub {
     font-size: 11px;
 }
 
-/* 导航按钮：选中态 = 左侧 4px 蓝线 + 浅蓝底（Spec 三·四） */
+/* 导航按钮：选中态 = 左侧 4px 蓝线 + 浅蓝晨雾玻璃底（Spec 三·四） */
 QPushButton#NavButton {
     background: transparent;
     color: #CBD5E1;
@@ -173,26 +176,30 @@ QPushButton#NavButton {
     font-size: 14px;
 }
 QPushButton#NavButton:hover {
-    background: #273549;
-    color: #F1F5F9;
+    background: rgba(148, 163, 184, 0.14);
+    color: #F8FAFC;
 }
 QPushButton#NavButton:checked {
-    /* 深色侧栏上的"浅蓝底"用半透明蓝叠出来，比实心深蓝更像"被选中" */
-    background: rgba(59, 130, 246, 0.26);
+    /* 深色侧栏上的"浅蓝底"用半透明蓝叠出来，透出底层晨雾呼吸光斑 */
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 rgba(59, 130, 246, 0.30),
+        stop:1 rgba(56, 189, 248, 0.12));
     color: #FFFFFF;
     border-left: 4px solid #3B82F6;
     font-weight: 700;
 }
 QPushButton#NavButton:checked:hover {
-    background: rgba(59, 130, 246, 0.34);
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 rgba(59, 130, 246, 0.38),
+        stop:1 rgba(56, 189, 248, 0.18));
 }
 
 /* ------------------------------------------------------------- 顶部窄条 */
 /* 顶栏同时充当主窗口的自定义标题栏：右上角跟着窗口圆角，整条可拖拽 */
 QFrame#TopBar {
-    background: #FFFFFF;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #FFFFFF, stop:1 #F8FBFF);
     border: none;
-    border-bottom: 1px solid #E2E8F0;
+    border-bottom: 1px solid #DCE6F2;
     border-top-right-radius: 11px;
 }
 QFrame#TopBar[tlMaximized="true"] {
@@ -249,7 +256,14 @@ QToolButton#ModelPicker:focus, QToolButton#ClassShortcuts:focus {
     background: #EFF6FF;
     border-color: #3B82F6;
 }
-QToolButton#ClassShortcuts:disabled { color: #94A3B8; }
+QToolButton#ModelPicker:disabled, QToolButton#ClassShortcuts:disabled { color: #94A3B8; }
+QToolButton#ModelPicker::menu-indicator, QToolButton#ClassShortcuts::menu-indicator {
+    subcontrol-origin: padding;
+    subcontrol-position: right center;
+    right: 6px;
+    width: 10px;
+    height: 10px;
+}
 
 QTextEdit#chatInputEdit {
     background: #FFFFFF;
@@ -329,6 +343,9 @@ QLineEdit, QComboBox, QSpinBox {
     selection-background-color: #3B82F6;
     selection-color: #FFFFFF;
 }
+QSpinBox {
+    padding: 5px 24px 5px 10px;
+}
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus {
     border: 1px solid #3B82F6;
 }
@@ -336,6 +353,54 @@ QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {
     background: #F1F5F9;
     color: #94A3B8;
     border: 1px solid #E2E8F0;
+}
+QSpinBox::up-button, QSpinBox::down-button {
+    subcontrol-origin: border;
+    width: 20px;
+    border-left: 1px solid #E2E8F0;
+    background: #F8FAFC;
+}
+QSpinBox::up-button {
+    subcontrol-position: top right;
+    border-top-right-radius: 7px;
+    border-bottom: 1px solid #E2E8F0;
+}
+QSpinBox::down-button {
+    subcontrol-position: bottom right;
+    border-bottom-right-radius: 7px;
+}
+QSpinBox::up-button:hover, QSpinBox::down-button:hover {
+    background: #EFF6FF;
+}
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed {
+    background: #DBEAFE;
+}
+QSpinBox::up-arrow {
+    width: 0;
+    height: 0;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-bottom: 5px solid #475569;
+}
+QSpinBox::down-arrow {
+    width: 0;
+    height: 0;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-top: 5px solid #475569;
+}
+QSpinBox::up-arrow:disabled {
+    border-bottom-color: #CBD5E1;
+}
+QSpinBox::down-arrow:disabled {
+    border-top-color: #CBD5E1;
+}
+QLabel#StudentPhotoBox {
+    background: #F8FAFC;
+    color: #64748B;
+    border: 1px dashed #CBD5E1;
+    border-radius: 10px;
+    font-size: 13px;
 }
 QComboBox::drop-down {
     border: none;
@@ -349,19 +414,10 @@ QComboBox QAbstractItemView {
     outline: none;
 }
 
+/* 复选框指示器不在此处用无图规则覆写，避免遮蔽对勾；主窗通过
+   _CheckIndicatorStyle 矢量自绘品牌蓝圆角对勾，脱离主窗时自动回退原生对勾。 */
 QCheckBox {
     spacing: 8px;
-}
-QCheckBox::indicator {
-    width: 16px;
-    height: 16px;
-    border: 1px solid #CBD5E1;
-    border-radius: 4px;
-    background: #FFFFFF;
-}
-QCheckBox::indicator:checked {
-    background: #3B82F6;
-    border: 1px solid #3B82F6;
 }
 
 QRadioButton {
@@ -715,10 +771,15 @@ QMessageBox QPushButton:hover {
 QMessageBox QPushButton:default {
     background: #3B82F6;
     color: #FFFFFF;
-    border: none;
+    border: 1px solid #3B82F6;
 }
 QMessageBox QPushButton:default:hover {
     background: #2F76E8;
+    border-color: #2F76E8;
+}
+QMessageBox QPushButton:default:pressed {
+    background: #2563EB;
+    border-color: #2563EB;
 }
 
 /* ------------------------------------------------------------- 标签页 (P1-2) */
@@ -768,13 +829,21 @@ QPushButton#SegmentButton:hover:!checked {
     background-color: #e3edf9;
     border-color: #a8c4e6;
 }
+QPushButton#SegmentButton:pressed:!checked {
+    background-color: #d6e6fa;
+    border-color: #8ab3e0;
+}
 QPushButton#SegmentButton:checked {
     background-color: #123558;
     color: #ffffff;
     border-color: #123558;
 }
+QPushButton#SegmentButton:checked:hover {
+    background-color: #18436e;
+    border-color: #18436e;
+}
 QPushButton#SegmentButton:focus {
-    border: 2px solid #4485df;
+    border-color: #4485df;
 }
 
 /* 工作台 */
@@ -784,12 +853,29 @@ QFrame#WorkbenchMasthead {
 }
 QLabel#WorkbenchHeading { color: #f5d58c; }
 QPushButton#WorkbenchPrimary {
-    color: #142538; background: #ffbf70; border: 1px solid #ffbf70;
-    border-radius: 7px; font-weight: 600; padding: 5px 14px;
+    color: #142538;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #ffca7d, stop:1 #f5b35c);
+    border: 1px solid #ffd599;
+    border-radius: 8px;
+    font-weight: 600;
+    padding: 6px 15px;
 }
-QPushButton#WorkbenchPrimary:hover { background: #ffd295; }
-QPushButton#WorkbenchPrimary:focus { border: 2px solid #fff4e5; }
-QFrame#WorkbenchStrip { background: #fbfdff; border: 1px solid #dbe5ef; border-radius: 10px; }
+QPushButton#WorkbenchPrimary:hover {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #ffd89d, stop:1 #ffc474);
+}
+QPushButton#WorkbenchPrimary:pressed {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #f5b963, stop:1 #eaa348);
+}
+QPushButton#WorkbenchPrimary:focus { border-color: #fff4e5; }
+QFrame#WorkbenchStrip {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #FFFFFF, stop:1 #F8FBFF);
+    border: 1px solid #DCE6F2;
+    border-radius: 12px;
+}
+QLabel#BrandAmbientNote {
+    color: #94A3B8;
+    font-size: 12px;
+}
 QLabel#WorkbenchValue { color: #142539; font-size: 27px; font-weight: 700; }
 QLabel#WorkbenchCaption { color: #4a6279; font-size: 13px; }
 QLabel#WorkbenchLegendLabel { color: #28405b; font-size: 13px; }
@@ -884,14 +970,76 @@ QPushButton#QuizChoice:hover:enabled, QPushButton#QuizChoice:focus:enabled {
 }
 QPushButton#QuizChoice[answerState="correct"]:disabled {
     background: #E5F5ED;
-    border: 2px solid #36845F;
+    border-color: #36845F;
     color: #175F41;
 }
 QPushButton#QuizChoice[answerState="wrong"]:disabled {
     background: #FFF0EE;
-    border: 2px solid #BE6058;
+    border-color: #BE6058;
     color: #8B332C;
 }
+QFrame#GlassCard {
+    background: transparent;
+    border: none;
+}
+QFrame#PageHero {
+    background: transparent;
+    border: none;
+}
+QFrame#AiBanner {
+    background: transparent;
+    border: none;
+}
+QLabel#PageHeroTitle {
+    color: #0F172A;
+    font-size: 22px;
+    font-weight: 700;
+}
+QLabel#PageHeroSub {
+    color: #526780;
+    font-size: 13px;
+}
+QLabel#AiBannerTitle {
+    color: #F8FAFC;
+    font-size: 20px;
+    font-weight: 700;
+}
+QLabel#AiBannerSub {
+    color: #CBD5E1;
+    font-size: 12px;
+}
+QLabel#AiLivePill {
+    color: #E2E8F0;
+    background: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(191, 219, 254, 0.24);
+    border-radius: 10px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#TopPageTitle {
+    color: #0F172A;
+    font-size: 14px;
+    font-weight: 700;
+}
+QLabel#HeroBadge {
+    color: #1D4ED8;
+    background: #EAF2FF;
+    border: 1px solid #C7DCFC;
+    border-radius: 10px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QFrame#SidebarDivider {
+    background: rgba(148, 163, 184, 0.20);
+    border: none;
+}
+QLabel#SidebarFooter {
+    color: #94A3B8;
+    font-size: 11px;
+}
+
 QPushButton#QuizChoice:checked {
     font-weight: 700;
 }
