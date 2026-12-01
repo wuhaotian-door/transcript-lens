@@ -159,3 +159,20 @@
 
 - `dist/transcript-lens.exe` 与 `release/朝夕工作台-2.0.2.exe` 逐字节一致；两个 `.sha256` 文件、上表与 `release/release_notes_v2.0.2.md` 校验表三方一致。
 - 已按 §40 清理 `release/` 旧版单文件产物，仅保留当前版本；`update/manifest.json` 未改动，在线更新仍指向 2026-11-30 已发布附件。
+
+### 2026-12-01 党员发展页多选与选中描边（human #753）
+
+- `ui/pages/party_page.py`：名册表新增行首「选择」列，点击即勾选 / 取消，无需 Ctrl；勾选与选择模型双向同步，Ctrl / Shift 连选也会同步打勾；「选择」表头单击可全选本页，再单击清空。
+- 选中行由 `_PartyRosterTable.paintEvent` 按共享低频时钟相位绘制蓝色圆角呼吸描边与淡色填充（QPainter，不挂 QGraphicsEffect）；未选中行同位置无蓝色描边。
+- 批量栏新增提示「勾选行首方框即可多选，也可按 Ctrl / Shift 点击整行」。
+- 回归：`tests/test_party_page.py` 15 passed（新增 1 项，含勾选多选、Ctrl 同步、描边像素、相位差与表头全选）；全量 1253 passed / 0 failed；`main.py --selfcheck` = `RESULT: ALL OK`。
+- 版本仍为 2.0.2，未升版、未重新打包、未上传发行版。
+
+### 2026-12-02 安装向导旧版检测、卸载升级与降级防护（human #749 / #50）
+
+- `installer/transcript-lens.iss`：
+  - **同源注册表绑定与归属校验**：按 `HKCU64 → HKCU32 → HKLM64 → HKLM32`（32 位系统 `HKCU → HKLM`）顺序在同一注册表根与视图内原子读取旧版记录（`DisplayVersion`、`InstallLocation`、`UninstallString`、`DisplayName`、`Publisher`），禁止跨根混读回退；无注册表记录时仅在默认安装目录同时存在 `transcript-lens.exe`、`unins000.exe` 与 `unins000.dat` 才回退判定。自动卸载前校验 `unins*.exe` 与同名 `.dat`、目录一致性及程序/品牌标识，归属不明时禁止自动卸载并提示手动卸载。
+  - **覆盖安装与先卸载再装**：检测到已有同版或旧版时提供「覆盖安装（推荐）」与「先卸载旧版本，再全新安装」；选择先卸载再装时，先检测 `transcript-lens.exe` 运行状态并要求用户正常退出旧程序，卸载返回 `0` 后轮询核验旧注册表项、原卸载器与主程序彻底清理完毕（防 Inno Setup 二阶段自删竞争），并检查 `PendingFileRenameOperations` 确认无目标路径待重启清理残留。两种方式均不改动 `%LOCALAPPDATA%\SGMS` 登录与成绩数据。
+  - **降级防护口径**：静默模式（`/SILENT` / `/VERYSILENT`）检测到本机版本高于安装包时默认中止退出（返回非零退出码），禁止静默覆盖降级；交互模式明确警示「旧版本程序可能无法打开已由新版迁移的本地成绩库」，需二次确认后方可继续。
+- 文档同步：`README.md`、`README.en.md`、`docs/DISTRIBUTION.md`、`manual/使用说明书.md`、`docs/DEV_SUMMARY.md`、`release/release_notes_v2.0.2.md`（保留 2026-12-01 旧校验值记录，待重打包验收后统一回填）。
+- 验证：Inno Setup 6.7.4 `ISCC` 隔离编译通过（exit 0）；全量安装包矩阵验收与重打包将在后续构建阶段执行，版本号维持 2.0.2。

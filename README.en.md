@@ -138,6 +138,7 @@ No real grade sheets or credentials are in this repository — test data is limi
 
 **Install on 64-bit Windows 10/11.** Run the setup wizard you received and choose an installation
 folder. Launch from the chosen folder, or select the Start menu shortcut in the wizard. The standalone EXE also runs directly.
+The wizard detects an existing installation on launch (reading matching registry records atomically) and lets you overwrite-upgrade or quit the running app and uninstall the old version first (if the uninstaller is missing or unverified, manual uninstall is required; downgrades require double confirmation with a local-vault compatibility warning and are aborted in silent mode); neither path touches sign-in or grade data in `%LOCALAPPDATA%\SGMS`. For the standalone build, replace the same-named EXE.
 If installation or startup fails, right-click the corresponding EXE and choose **Run as administrator**.
 
 Public builds are distributed through

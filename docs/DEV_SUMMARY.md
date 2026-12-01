@@ -2827,7 +2827,7 @@ v1.9.2 发出去之后，现场报回来四个症状。四个都不是"功能没
 #### 党员发展与日期控件
 
 - `core/database.py`、`core/party.py` 在加密学生主档增加 `party_year`（连续两年）和 `party_since`（有效日期且不晚于今天）。旧行缺字段时读取为空。支持按学号批量标记和清除，整批校验后一次写入，沿用修改学生信息的审计。学年从 9 月起算，可选最近 8 个学年。
-- `ui/pages/party_page.py` 提供全部名册和五个阶段页，同班学生集中展示。用户可多选、全选本页、批量保存和清除。保存须选学年，除团员外须选正式确立日期。红底金字圆角徽章采用共享呼吸时钟。
+- `ui/pages/party_page.py` 提供全部名册和五个阶段页，同班学生集中展示。行首「选择」勾选列点击即多选（无需 Ctrl），勾选状态与表格选择模型双向同步；「选择」表头可全选 / 取消全选；选中行绘制蓝色呼吸圆角描边（见 §32.7.2）。支持批量保存和清除。保存须选学年，除团员外须选正式确立日期。红底金字圆角徽章采用共享呼吸时钟。
 - `ui/pages/student_details.py`、`ui/widgets/date_input.py` 和 `ui/styles.qss` 统一生日和正式确立日期的下拉日历，以及下拉列表的外观。共享日期控件绘制品牌色箭头和圆角边框，谈话时间与制度日期复用同一实现。生日可保留为空，日历最大日期为当天。
 
 #### 验收
@@ -2861,3 +2861,25 @@ v1.9.2 发出去之后，现场报回来四个症状。四个都不是"功能没
 
 - 两个 `.sha256` 文件已回填并与上表一致；`dist` 与 `release` 单文件包逐字节相同。旧版单文件 exe 已按 §40 清理，`update/manifest.json` 未改动。
 - **与旧包的区别**：本表是 **12-01 现行值**。11-30 的 #29 包为 `0c54b67a…`，两者版本号同为 `2.0.2` 但字节不同——**引用哈希时必须带构建日期**，否则会把两个同号不同字节的包混为一谈。
+
+#### 32.7.2 2026-12-01 党员发展页多选与选中描边（human #753）
+
+- **现象**：human 反馈党员发展模块「鼠标点击一次只能选择一个、没有选中效果」，批量操作实际只能用 Ctrl / Shift 连选，且 QSS 选中底色与白底只差一档，多选后肉眼几乎看不出来。
+- **修复**（`ui/pages/party_page.py`）：
+  - `COLUMN_TITLES` 新增行首「选择」列（`SELECT_COLUMN`），`_PartyRosterTable.mousePressEvent` 拦截该列按下事件，点击即切换勾选、**不再清空其他行**；分组头行 `NoItemFlags` 不参与勾选。
+  - 勾选列与 `QItemSelectionModel` 双向同步：勾选 → `Select | Rows`；Ctrl / Shift 连选 → `sync_selection_checks()` 把勾选框刷成一致。批量栏仍以 `selected_sids()` 为唯一判据。
+  - 「选择」表头单击 = 全选本页，再单击 = 清空；`_RosterPage.selection_changed` 信号负责刷新「已选 N 人」（表头路径是静默选择，不会发 `itemSelectionChanged`）。
+  - 选中行由 `_PartyRosterTable.paintEvent` 在 `super().paintEvent()` 之后绘制整行蓝色圆角描边 + 淡色填充，透明度随共享低频时钟相位变化；**只用 QPainter，不挂 QGraphicsEffect**（AGENTS §4b / §17）。帧的左右边界按可见列范围计算，分组头行不画。
+  - 批量栏新增提示「勾选行首方框即可多选，也可按 Ctrl / Shift 点击整行」。
+- **判据**（`tests/test_party_page.py`）：新增 1 项用例覆盖——不按 Ctrl 连点两行得到 2 人选中；Ctrl 点整行后勾选框同步打勾；选中行顶边条带蓝色描边像素 > 40，未选中行同条带为 0；把共享时钟相位拨到 0 / 1 时描边像素颜色必须不同（证明是呼吸框而非静态框）；「选择」表头两次点击完成全选 / 清空。
+- **回归**：`tests/test_party_page.py` **15 passed**；相关数据层与档案页联跑 **150 passed**；全量 **1253 passed / 0 failed**（12 批串行，含 `tools/` 44 项）；`main.py --selfcheck` = `RESULT: ALL OK`。
+- **版本边界**：仍为 `2.0.2`，未新增迁移跳、未重新打包、未改动 `dist/`、`release/` 与在线清单。
+
+#### 32.7.3 2026-12-02 安装向导旧版检测、卸载升级与降级防护（human #749 / #50）
+
+- **背景**（human #749）：旧版安装向导仅靠覆盖文件安装，不主动告知已有版本、不支持「先卸载再重装」，也缺少降级风险提示。
+- **实现与审校加固**（`installer/transcript-lens.iss`）：
+  - **同源注册表绑定与归属校验**：`TryReadInstallRecordFromRoot` 按 `HKCU64 → HKCU32 → HKLM64 → HKLM32`（32 位系统 `HKCU → HKLM`）顺序在同一注册表根与视图原子读取 `DisplayVersion`、`InstallLocation`（或 `Inno Setup: App Path`）、`UninstallString`（或 `QuietUninstallString`）、`DisplayName` 与 `Publisher`，严禁跨 HKCU/HKLM 或 32/64 位视图混读回退。无注册表记录时，仅在默认目录同时存在 `transcript-lens.exe`、`unins000.exe` 与 `unins000.dat` 时回退判定。`ResolveAndVerifyUninstaller` 核验 `unins*.exe` 命名、同名 `.dat`、目录一致性及程序/品牌标识；归属不明或卸载器缺失时禁止自动卸载，明确提示用户先手动卸载。
+  - **先退出旧程序与二阶段清理轮询**：检测到同版或旧版时询问「覆盖安装（推荐）」或「先卸载旧版本，再全新安装」。选择先卸载再装进入 `ssInstall` 后，`IsOldAppRunning()` 检出 `transcript-lens.exe` 运行中则要求用户正常退出旧程序（重试/取消），避免文件占用遗留待重启清理项；静默卸载返回 `0` 后，`WaitForUninstallCleanup` 轮询最长 30 秒（120 × 250ms）核验旧卸载注册表项已移除、原卸载器与主程序已清理（防 Inno Setup 6.7.4 二阶段删卸载器竞争），`HasPendingFileRenameForDir` 再校验 `PendingFileRenameOperations` 无涉及旧目录或目标安装目录的待重启删除残留。两种安装路径均不改动 `%LOCALAPPDATA%\SGMS` 数据。
+  - **降级防护口径**：`WizardSilent` 静默模式检测到本机版本高于当前安装包时默认中止退出（返回非零退出码），严禁跳过版本校验静默覆盖降级；交互模式明确警示「旧版本程序可能无法打开已由新版迁移的本地成绩库」，须用户二次确认后方可继续。
+- **文档与验收边界**：同步 `README.md`、`README.en.md`、`docs/DISTRIBUTION.md`、`manual/使用说明书.md`、`CHANGELOG_v2.0.2.md` 与 `release/release_notes_v2.0.2.md`；`transcript-lens.iss` 已通过 Inno Setup 6.7.4 `ISCC` 隔离编译验证（exit 0）。全量安装包矩阵验收、单文件与向导重打包及新哈希回填在后续阶段完成；本阶段保留 §32.7.1 的 12-01 旧校验值不动，版本锁为 `2.0.2`。

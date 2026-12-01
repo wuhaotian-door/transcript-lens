@@ -25,8 +25,8 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QDate, QPoint, Qt
-from PySide6.QtGui import QColor, QFontMetrics
+from PySide6.QtCore import QDate, QEvent, QPoint, QPointF, QRect, Qt
+from PySide6.QtGui import QColor, QFontMetrics, QMouseEvent
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import (
     QApplication,
@@ -66,10 +66,11 @@ from ui.pages.party_page import (
     COLUMN_TITLES,
     PARTY_EMPTY_HINT,
     PARTY_STAGE_EMPTY_HINT,
+    SELECT_COLUMN,
     STAGE_COLUMN,
     _PartyStageCellDelegate,
 )
-from ui.tokens import COLOR_PARTY_BADGE_BG, COLOR_PARTY_BADGE_TEXT
+from ui.tokens import COLOR_PARTY_BADGE_BG, COLOR_PARTY_BADGE_TEXT, COLOR_PRIMARY
 from ui.widgets.date_input import ThemedDateEdit
 
 USER = "合成党员账号"
@@ -180,6 +181,25 @@ def _count_near_colors(
                     break
     total = max(0, right - left) * max(0, bottom - top)
     return counts, total
+
+
+def _count_blue_border(image, rect, *, tolerance: int = 45) -> int:
+    """统计 ``rect`` 里「蓝色明显压过红/绿」的像素数（描边抗锯齿后仍是蓝调）。"""
+    dpr = image.devicePixelRatio() or 1.0
+    left = max(0, int(rect.left() * dpr))
+    top = max(0, int(rect.top() * dpr))
+    right = min(image.width(), int((rect.left() + rect.width()) * dpr))
+    bottom = min(image.height(), int((rect.top() + rect.height()) * dpr))
+    hits = 0
+    for y in range(top, bottom):
+        for x in range(left, right):
+            pixel = image.pixelColor(x, y)
+            if (
+                pixel.blue() - pixel.red() >= tolerance
+                and pixel.blue() - pixel.green() >= tolerance
+            ):
+                hits += 1
+    return hits
 
 
 def _count_color_in_image(image, hex_color: str, *, tolerance: int = 18) -> int:
@@ -328,6 +348,172 @@ def test_party_page_select_all_skips_group_headers(qapp, store):
         qapp.processEvents()
         assert page.stage_pages[0].selected_sids() == []
         assert page._selection_note.text() == "已选 0 人"  # noqa: SLF001
+    finally:
+        page.close()
+        page.deleteLater()
+        qapp.processEvents()
+
+
+def test_party_page_checkbox_multiselect_sync_and_breathing_frame(qapp, store, monkeypatch):
+    """human #753：行首勾选即可多选；选中行必须画出蓝色呼吸描边。
+
+    对照组：未选中行的同一横向条带里蓝色描边像素应为 0，证明量到的不是
+    选中底色或阶段徽章。
+    """
+    _seed_roster(store)
+    prev_qss = qapp.styleSheet()
+    qss_path = Path("ui/styles.qss")
+    if qss_path.exists():
+        qapp.setStyleSheet(qss_path.read_text(encoding="utf-8"))
+    page = _open_page(qapp, store, size=(1180, 1000))
+    roster = page.stage_pages[0]
+    table = roster.table
+    name_column = COLUMN_TITLES.index("姓名")
+    try:
+        assert table.horizontalHeaderItem(SELECT_COLUMN).text() == "选择"
+
+        # 1. 不按 Ctrl，逐行点勾选列 → 两行同时选中，互不清除
+        for sid in ("30002", "30004"):
+            row = _data_row_index(page, 0, sid)
+            table.scrollToItem(table.item(row, SELECT_COLUMN))
+            qapp.processEvents()
+            rect = table.visualItemRect(table.item(row, SELECT_COLUMN))
+            QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=rect.center())
+            qapp.processEvents()
+        assert set(roster.selected_sids()) == {"30002", "30004"}
+        assert page._selection_note.text() == "已选 2 人"  # noqa: SLF001
+        for sid in ("30002", "30004"):
+            row = _data_row_index(page, 0, sid)
+            assert (
+                table.item(row, SELECT_COLUMN).checkState()
+                == Qt.CheckState.Checked
+            )
+
+        # 2. Ctrl 点击整行 → 勾选框同步打勾（两套状态不许漂移）
+        row_30001 = _data_row_index(page, 0, "30001")
+        rect = table.visualItemRect(table.item(row_30001, name_column))
+        QTest.mouseClick(
+            table.viewport(),
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.ControlModifier,
+            pos=rect.center(),
+        )
+        qapp.processEvents()
+        assert set(roster.selected_sids()) == {"30001", "30002", "30004"}
+        assert (
+            table.item(row_30001, SELECT_COLUMN).checkState()
+            == Qt.CheckState.Checked
+        )
+
+        # 3. 选中行整行蓝色呼吸描边（顶边条带），未选中行同条带为 0
+        selected_row = _data_row_index(page, 0, "30002")
+        unselected_row = _data_row_index(page, 0, "30003")
+        table.scrollToItem(table.item(selected_row, SELECT_COLUMN))
+        qapp.processEvents()
+        top = table.rowViewportPosition(selected_row)
+        height = table.rowHeight(selected_row)
+        strip = QRect(6, top + 1, table.viewport().width() - 12, 5)
+        image = table.viewport().grab().toImage()
+        selected_hits = _count_blue_border(image, strip)
+        control_top = table.rowViewportPosition(unselected_row)
+        control_strip = QRect(6, control_top + 1, table.viewport().width() - 12, 5)
+        control_hits = _count_blue_border(image, control_strip)
+        assert selected_hits > 40, f"选中行没有蓝色呼吸描边：{selected_hits} 像素"
+        assert control_hits == 0, f"未选中行不该有蓝色描边：{control_hits} 像素"
+
+        # 4. 描边透明度必须随共享呼吸相位变化（缓慢呼吸，不是一条死框）
+        monkeypatch.setattr(
+            "ui.widgets.party_badge.is_breathing_enabled", lambda: True
+        )
+
+        def _border_color(phase: float):
+            roster.ticker._phase = phase  # noqa: SLF001 - 直接拨相位测绘制
+            table.viewport().update()
+            qapp.processEvents()
+            shot = table.viewport().grab().toImage()
+            dpr = shot.devicePixelRatio() or 1.0
+            return shot.pixelColor(
+                int(shot.width() * 0.5), int((top + 3) * dpr)
+            )
+
+        low_phase = _border_color(0.0)
+        high_phase = _border_color(1.0)
+        assert low_phase != high_phase, "描边没有随呼吸相位变化，成了静态框"
+
+        # 5. 「选择」表头点一下 = 全选本页，再点一下 = 清空
+        header = table.horizontalHeader()
+        header_rect = QRect(
+            header.sectionViewportPosition(SELECT_COLUMN),
+            0,
+            header.sectionSize(SELECT_COLUMN),
+            header.height(),
+        )
+        QTest.mouseClick(
+            header.viewport(), Qt.MouseButton.LeftButton, pos=header_rect.center()
+        )
+        qapp.processEvents()
+        assert set(roster.selected_sids()) == {"30001", "30002", "30003", "30004"}
+        QTest.mouseClick(
+            header.viewport(), Qt.MouseButton.LeftButton, pos=header_rect.center()
+        )
+        qapp.processEvents()
+        assert roster.selected_sids() == []
+        assert page._selection_note.text() == "已选 0 人"  # noqa: SLF001
+    finally:
+        page.close()
+        page.deleteLater()
+        qapp.setStyleSheet(prev_qss)
+        qapp.processEvents()
+
+
+def test_party_page_select_column_double_click_toggles_without_swallowing(qapp, store):
+    """快速连点（触发双击事件）勾选列时第 2 击不得被吞，也不得清空其他行选中。"""
+    _seed_roster(store)
+    page = _open_page(qapp, store, size=(1180, 1000))
+    roster = page.stage_pages[0]
+    table = roster.table
+    try:
+        row_1 = _data_row_index(page, 0, "30001")
+        row_2 = _data_row_index(page, 0, "30002")
+        for row in (row_1, row_2):
+            table.scrollToItem(table.item(row, SELECT_COLUMN))
+            qapp.processEvents()
+            rect = table.visualItemRect(table.item(row, SELECT_COLUMN))
+            QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=rect.center())
+            qapp.processEvents()
+        assert set(roster.selected_sids()) == {"30001", "30002"}
+
+        # 1. 快速连点两次（第 1 击 mouseClick + 第 2 击 mouseDClick 模拟 ~400ms 内双击），
+        #    Qt6 的 QTest.mouseDClick 仅发送 MouseButtonDblClick，故与 mouseClick 组合模拟真实双击序列；
+        #    两击均应触发切换，保持两行选中，且不误触发整行双击回填。
+        rect_2 = table.visualItemRect(table.item(row_2, SELECT_COLUMN))
+        spy = QSignalSpy(table.row_check_requested)
+        dbl_spy = QSignalSpy(table.cellDoubleClicked)
+        QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=rect_2.center())
+        QTest.mouseDClick(table.viewport(), Qt.MouseButton.LeftButton, pos=rect_2.center())
+        qapp.processEvents()
+        assert spy.count() == 2, f"勾选列双击第 2 击被吞：仅触发 {spy.count()} 次"
+        assert dbl_spy.count() == 0, "勾选列双击不应穿透触发 cellDoubleClicked"
+        assert set(roster.selected_sids()) == {"30001", "30002"}
+        assert table.item(row_2, SELECT_COLUMN).checkState() == Qt.CheckState.Checked
+        assert page._selection_note.text() == "已选 2 人"  # noqa: SLF001
+
+        # 2. 单独派发 MouseButtonDblClick 应准确取消 row_2 勾选，且保留 row_1
+        pos_f = QPointF(rect_2.center())
+        dbl_event = QMouseEvent(
+            QEvent.Type.MouseButtonDblClick,
+            pos_f,
+            pos_f,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(table.viewport(), dbl_event)
+        qapp.processEvents()
+        assert dbl_spy.count() == 0, "勾选列双击不应穿透触发 cellDoubleClicked"
+        assert roster.selected_sids() == ["30001"]
+        assert table.item(row_2, SELECT_COLUMN).checkState() == Qt.CheckState.Unchecked
+        assert page._selection_note.text() == "已选 1 人"  # noqa: SLF001
     finally:
         page.close()
         page.deleteLater()

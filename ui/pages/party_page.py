@@ -12,6 +12,12 @@
 ★ 批量栏对当前页的选中行生效（单行也走同一入口）；学年 / 日期 / 阶段
   的界面校验只在批量写之前做，数据层的最终校验仍在 ``core.party``。
 
+★ 多选入口是行首「选择」勾选列：点一下切换该行，不需要按 Ctrl；勾选状态与
+  表格选择模型双向同步（Ctrl / Shift 连选同样会打勾），所以批量栏仍以
+  ``selected_sids()`` 为唯一判据。选中行由 :class:`_PartyRosterTable` 在
+  ``paintEvent`` 之后画一圈蓝色呼吸圆角描边（共享低频时钟的相位），
+  **不挂任何 QGraphicsEffect**（AGENTS §4b / §17）。
+
 ★ 阶段列用 :func:`ui.widgets.party_badge.paint_party_badge` 自绘
   「圆角胶囊 + 红底金字 + 金色呼吸光晕」，呼吸相位来自
   :class:`ui.widgets.party_badge.PartyGlowTicker`（页面隐藏即 detach）。
@@ -53,7 +59,12 @@ from core.party import (
     party_year_options,
     set_party_stage_bulk,
 )
-from ui.materials import BreathingIndicator, make_glass_card, make_page_hero
+from ui.materials import (
+    DEFAULT_STATIC_PHASE,
+    BreathingIndicator,
+    make_glass_card,
+    make_page_hero,
+)
 from ui.tokens import (
     CARD_GAP,
     COLOR_PRIMARY,
@@ -79,6 +90,7 @@ __all__ = [
     "PARTY_EMPTY_HINT",
     "PARTY_STAGE_EMPTY_HINT",
     "PartyPage",
+    "SELECT_COLUMN",
     "STAGE_COLUMN",
 ]
 
@@ -94,6 +106,7 @@ PARTY_STAGE_EMPTY_HINT = "「{stage}」阶段下还没有学生。切换到「�
 
 #: 表格列（唯一来源；不要在别处手写下标）。
 COLUMN_TITLES: tuple[str, ...] = (
+    "选择",
     "学号",
     "姓名",
     "班级",
@@ -103,11 +116,18 @@ COLUMN_TITLES: tuple[str, ...] = (
     "备注",
     "更新时间",
 )
+SELECT_COLUMN = COLUMN_TITLES.index("选择")
+_ID_COLUMN = COLUMN_TITLES.index("学号")
+_NAME_COLUMN = COLUMN_TITLES.index("姓名")
+_CLASS_COLUMN = COLUMN_TITLES.index("班级")
 STAGE_COLUMN = COLUMN_TITLES.index("阶段")
+_YEAR_COLUMN = COLUMN_TITLES.index("学年度")
+_SINCE_COLUMN = COLUMN_TITLES.index("确立日期")
 _REMARK_COLUMN = COLUMN_TITLES.index("备注")
+_UPDATED_COLUMN = COLUMN_TITLES.index("更新时间")
 
 #: 各列宽度（备注列拉伸，其余固定，避免表头 ↔ 单元格漂移）。
-_COLUMN_WIDTHS: tuple[int, ...] = (112, 96, 128, 148, 104, 108, 200, 136)
+_COLUMN_WIDTHS: tuple[int, ...] = (48, 112, 96, 128, 148, 104, 108, 200, 136)
 
 #: 日期控件用最小日期当「未填写」哨兵（与资料页 birth_date 同一做法）。
 _DATE_EMPTY = QDate(1900, 1, 1)
@@ -301,8 +321,119 @@ class _StageTabButton(QPushButton):
         painter.drawText(badge, int(Qt.AlignmentFlag.AlignCenter), str(self._count))
 
 
+class _PartyRosterTable(QTableWidget):
+    """名册表格：行首勾选列即点即选，选中行画蓝色呼吸圆角描边。
+
+    ★ 为什么不只靠 QSS 的 ``item:selected``：真实 QSS 下选中底色与白底只差
+      一档，多选后几乎看不出来（human #753）。
+      这里在 ``super().paintEvent()`` 之后按共享低频时钟的相位给整行描边，
+      **只用 QPainter，不挂 QGraphicsEffect**（AGENTS §4b / §17）。
+    ★ 勾选列拦截鼠标按下与双击事件，避免 Qt 默认的「单击清空其他选择」以及
+      双击窗口期内第 2 击被吞掉导致快速连点失效。
+    """
+
+    row_check_requested = Signal(int)
+
+    _FRAME_RADIUS = 9.0
+
+    def __init__(self, rows: int, columns: int, parent: QWidget | None = None) -> None:
+        super().__init__(rows, columns, parent)
+        self._glow_ticker: PartyGlowTicker | None = None
+
+    def attach_glow_ticker(self, ticker: PartyGlowTicker) -> None:
+        self._glow_ticker = ticker
+
+    def _breath_phase(self) -> float:
+        ticker = self._glow_ticker
+        return ticker.phase if ticker is not None else DEFAULT_STATIC_PHASE
+
+    def _handle_select_column_click(self, event) -> bool:
+        """左键点击或双击行首勾选列时拦截事件并请求切换勾选。"""
+        if event.button() != Qt.MouseButton.LeftButton:
+            return False
+        index = self.indexAt(event.position().toPoint())
+        if not index.isValid() or index.column() != SELECT_COLUMN:
+            return False
+        item = self.item(index.row(), SELECT_COLUMN)
+        # 分组头行是 NoItemFlags，不参与勾选。
+        if item is not None and (item.flags() & Qt.ItemFlag.ItemIsEnabled):
+            self.row_check_requested.emit(index.row())
+            event.accept()
+            return True
+        return False
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if self._handle_select_column_click(event):
+            return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if self._handle_select_column_click(event):
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().paintEvent(event)
+        model = self.selectionModel()
+        if model is None:
+            return
+        selected_rows = sorted({index.row() for index in model.selectedRows()})
+        if not selected_rows:
+            return
+
+        viewport = self.viewport()
+        first = last = -1
+        for column in range(self.columnCount()):
+            if self.isColumnHidden(column):
+                continue
+            if first < 0:
+                first = column
+            last = column
+        if first < 0:
+            return
+        left = float(self.columnViewportPosition(first)) + 2.0
+        right = float(self.columnViewportPosition(last) + self.columnWidth(last)) - 2.0
+        right = min(right, float(viewport.width()) - 2.0)
+        if right <= left:
+            return
+
+        phase = max(0.0, min(1.0, self._breath_phase()))
+        fill = QColor(COLOR_PRIMARY)
+        fill.setAlpha(int(14 + 20 * phase))
+        glow = QColor(COLOR_PRIMARY)
+        glow.setAlpha(int(26 + 40 * phase))
+        border = QColor(COLOR_PRIMARY)
+        border.setAlpha(int(150 + 90 * phase))
+
+        painter = QPainter(viewport)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for row in selected_rows:
+            top = float(self.rowViewportPosition(row))
+            row_height = float(self.rowHeight(row))
+            if top + row_height <= 0.0 or top >= float(viewport.height()):
+                continue
+            rect = QRectF(left, top + 2.0, right - left, row_height - 4.0)
+            if rect.width() <= 0 or rect.height() <= 0:
+                continue
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(rect, self._FRAME_RADIUS, self._FRAME_RADIUS)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(glow, 4.0 + 1.6 * phase))
+            painter.drawRoundedRect(
+                rect.adjusted(-0.5, -0.5, 0.5, 0.5), self._FRAME_RADIUS, self._FRAME_RADIUS
+            )
+            painter.setPen(QPen(border, 1.4 + 0.6 * phase))
+            painter.drawRoundedRect(rect, self._FRAME_RADIUS, self._FRAME_RADIUS)
+        painter.end()
+
+
 class _RosterPage(QWidget):
     """一个阶段页：一张分组名册表 + 空状态提示 + 共享呼吸时钟。"""
+
+    #: 表头全选 / 取消全选走的是静默选择，需要主动通知页面刷新「已选 N 人」。
+    selection_changed = Signal()
 
     def __init__(
         self, stage: str, empty_hint: str, *, object_suffix: str, parent: QWidget | None = None
@@ -311,6 +442,7 @@ class _RosterPage(QWidget):
         self.stage = stage
         self._rows: list[_StudentRow] = []
         self._row_sids: list[str | None] = []
+        self._syncing_checks = False
         self.setObjectName(f"PartyRosterPage{object_suffix}")
 
         layout = QVBoxLayout(self)
@@ -328,7 +460,7 @@ class _RosterPage(QWidget):
             "background: transparent;"
         )
 
-        self.table = QTableWidget(0, len(COLUMN_TITLES))
+        self.table = _PartyRosterTable(0, len(COLUMN_TITLES))
         self.table.setObjectName(f"PartyRosterTable{object_suffix}")
         self.table.setHorizontalHeaderLabels(COLUMN_TITLES)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -344,11 +476,20 @@ class _RosterPage(QWidget):
             self.table.setColumnWidth(column, width)
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(_REMARK_COLUMN, QHeaderView.ResizeMode.Stretch)
+        select_header = self.table.horizontalHeaderItem(SELECT_COLUMN)
+        if select_header is not None:
+            select_header.setToolTip("点击「选择」表头可全选 / 取消全选本页")
 
         #: 阶段列自绘胶囊徽章；呼吸相位由本页 viewport 订阅共享低频时钟。
         self.ticker = PartyGlowTicker(self.table.viewport(), self)
+        self.table.attach_glow_ticker(self.ticker)
         self._stage_delegate = _PartyStageCellDelegate(self.ticker, self.table)
         self.table.setItemDelegateForColumn(STAGE_COLUMN, self._stage_delegate)
+
+        #: 勾选列 ↔ 选择模型双向同步（勾选状态即批量判据）。
+        self.table.itemChanged.connect(self._on_check_item_changed)
+        self.table.row_check_requested.connect(self._toggle_row_check)
+        header.sectionClicked.connect(self._on_header_clicked)
 
         layout.addWidget(self.empty, 1)
         layout.addWidget(self.table, 1)
@@ -401,17 +542,30 @@ class _RosterPage(QWidget):
                 for member in members:
                     table_row = self.table.rowCount()
                     self.table.insertRow(table_row)
-                    values = (
-                        member.sid,
-                        member.name or "—",
-                        member.class_name or "—",
-                        member.stage,
-                        member.year or "—",
-                        member.since or "—",
-                        member.note or "",
-                        _format_stamp(member.updated_at),
+                    checked = bool(selected) and member.sid in selected
+                    check_item = QTableWidgetItem("")
+                    # 检查指示器由 CheckStateRole 绘制；勾选动作由
+                    # _PartyRosterTable.mousePressEvent 拦截，不走 Qt 默认选择。
+                    check_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                    check_item.setData(
+                        Qt.ItemDataRole.CheckStateRole,
+                        Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked,
                     )
-                    for column, value in enumerate(values):
+                    check_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    check_item.setToolTip("勾选后参与批量标记")
+                    self.table.setItem(table_row, SELECT_COLUMN, check_item)
+
+                    values = {
+                        _ID_COLUMN: member.sid,
+                        _NAME_COLUMN: member.name or "—",
+                        _CLASS_COLUMN: member.class_name or "—",
+                        STAGE_COLUMN: member.stage,
+                        _YEAR_COLUMN: member.year or "—",
+                        _SINCE_COLUMN: member.since or "—",
+                        _REMARK_COLUMN: member.note or "",
+                        _UPDATED_COLUMN: _format_stamp(member.updated_at),
+                    }
+                    for column, value in values.items():
                         cell = QTableWidgetItem(value)
                         cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                         if column == _REMARK_COLUMN:
@@ -462,17 +616,84 @@ class _RosterPage(QWidget):
         for row in rows:
             model.select(self.table.model().index(row, 0), flags)
 
+    def _on_check_item_changed(self, item: QTableWidgetItem) -> None:
+        """勾选列变化 → 同步选择模型（``selected_sids`` 仍是唯一判据）。"""
+        if self._syncing_checks or item.column() != SELECT_COLUMN:
+            return
+        row = item.row()
+        if not self.row_sid(row):
+            return
+        model = self.table.selectionModel()
+        if model is None:
+            return
+        checked = item.checkState() == Qt.CheckState.Checked
+        flags = QItemSelectionModel.SelectionFlag.Rows
+        if checked:
+            flags |= QItemSelectionModel.SelectionFlag.Select
+        else:
+            flags |= QItemSelectionModel.SelectionFlag.Deselect
+        self._syncing_checks = True
+        try:
+            model.select(self.table.model().index(row, 0), flags)
+        finally:
+            self._syncing_checks = False
+
+    def _toggle_row_check(self, row: int) -> None:
+        item = self.table.item(row, SELECT_COLUMN)
+        if item is None or not self.row_sid(row):
+            return
+        checked = item.checkState() == Qt.CheckState.Checked
+        item.setCheckState(
+            Qt.CheckState.Unchecked if checked else Qt.CheckState.Checked
+        )
+
+    def _on_header_clicked(self, column: int) -> None:
+        if column != SELECT_COLUMN:
+            return
+        data_rows = [row for row, sid in enumerate(self._row_sids) if sid]
+        if not data_rows:
+            return
+        if len(self.selected_sids()) >= len(data_rows):
+            self.clear_selection()
+        else:
+            self.select_all()
+        self.selection_changed.emit()
+
+    def sync_selection_checks(self) -> None:
+        """选择模型变化（Ctrl / Shift / 全选）后，把勾选框刷成一致。"""
+        model = self.table.selectionModel()
+        if model is None:
+            return
+        selected = {index.row() for index in model.selectedRows()}
+        self._syncing_checks = True
+        try:
+            for row in range(self.table.rowCount()):
+                if not self.row_sid(row):
+                    continue
+                item = self.table.item(row, SELECT_COLUMN)
+                if item is None:
+                    continue
+                wanted = (
+                    Qt.CheckState.Checked if row in selected else Qt.CheckState.Unchecked
+                )
+                if item.checkState() != wanted:
+                    item.setCheckState(wanted)
+        finally:
+            self._syncing_checks = False
+
     def select_sids(self, sids: set[str] | list[str]) -> None:
         wanted = set(sids)
-        if not wanted:
-            return
         blocker = QSignalBlocker(self.table)
         try:
-            self._select_rows(
-                [row for row, sid in enumerate(self._row_sids) if sid in wanted]
-            )
+            if not wanted:
+                self.table.clearSelection()
+            else:
+                self._select_rows(
+                    [row for row, sid in enumerate(self._row_sids) if sid in wanted]
+                )
         finally:
             blocker.unblock()
+        self.sync_selection_checks()
 
     def select_all(self) -> None:
         blocker = QSignalBlocker(self.table)
@@ -481,6 +702,7 @@ class _RosterPage(QWidget):
             self._select_rows([row for row, sid in enumerate(self._row_sids) if sid])
         finally:
             blocker.unblock()
+        self.sync_selection_checks()
 
     def clear_selection(self) -> None:
         blocker = QSignalBlocker(self.table)
@@ -488,6 +710,7 @@ class _RosterPage(QWidget):
             self.table.clearSelection()
         finally:
             blocker.unblock()
+        self.sync_selection_checks()
 
 
 class PartyPage(QWidget):
@@ -612,6 +835,7 @@ class PartyPage(QWidget):
             page = _RosterPage(key, hint, object_suffix=f"_{index}")
             page.table.itemSelectionChanged.connect(self._on_selection_changed)
             page.table.cellDoubleClicked.connect(self._on_row_double_clicked)
+            page.selection_changed.connect(self._on_selection_changed)
             self._pages.append(page)
             self._stack.addWidget(page)
         roster_box.addWidget(self._stack)
@@ -641,6 +865,15 @@ class PartyPage(QWidget):
             "background: transparent;"
         )
         selection_row.addWidget(self._selection_note)
+
+        self._select_hint = QLabel("勾选行首方框即可多选，也可按 Ctrl / Shift 点击整行")
+        self._select_hint.setObjectName("PartySelectionHint")
+        self._select_hint.setStyleSheet(
+            f"color: {COLOR_WB_NEUTRAL_MUTED};"
+            "font-size: 12px;"
+            "background: transparent;"
+        )
+        selection_row.addWidget(self._select_hint)
 
         self._select_all_button = QPushButton("全选本页")
         self._select_all_button.setObjectName("Ghost")
@@ -892,6 +1125,9 @@ class PartyPage(QWidget):
 
     # ---------------------------------------------------------------- 选择
     def _on_selection_changed(self) -> None:
+        # Ctrl / Shift 连选走选择模型，这里把勾选框刷成一致，避免「框没打勾
+        # 却已经算进批量」的两套状态。
+        self._current_page().sync_selection_checks()
         self._update_selection_state()
         # 只选 1 人时把该生现有阶段信息回填到批量栏：否则改阶段时
         # 默认的空学年度 / 空日期 / 空备注会把已有数据静默清掉（K 审阅提醒）。
@@ -911,7 +1147,9 @@ class PartyPage(QWidget):
         self._current_page().clear_selection()
         self._update_selection_state()
 
-    def _on_row_double_clicked(self, row: int, _column: int) -> None:
+    def _on_row_double_clicked(self, row: int, column: int) -> None:
+        if column == SELECT_COLUMN:
+            return
         page = self._current_page()
         sid = page.row_sid(row)
         if not sid:
