@@ -14,6 +14,9 @@ from core.workbench_models import installed, model_directory, verify_model
 FILE = "knowledge/registry.json.enc"
 MODEL_ID = "bge-small-zh-v1.5/int8-75c43b0"
 MISS = "制度库中没有找到明确依据。"
+_POLICY_EMPTY = "【本机制度库目录】\n本机尚未导入学校规章，请明确说明依据不足，不要编造条款。"
+_POLICY_UNAVAILABLE = "本机制度库暂时无法读取，请明确说明依据不足，不要编造条款。"
+_LEXICAL_THRESHOLD = 0.18
 QUERY_PREFIX = "为这个句子生成表示以用于检索相关文章："
 
 
@@ -296,9 +299,8 @@ class KnowledgeLibrary:
             save_user_json(self.store, self.username, FILE, current)
         return len(pending)
 
-    def search(self, query: str, limit: int = 6) -> list[dict]:
-        import numpy as np
-
+    def _effective_documents(self) -> list[dict]:
+        """按当前学校、学年、日期和版本优先顺序选出有效制度。"""
         data = self._data()
         scope = data["scope"]
         school, year = scope.get("school", ""), scope.get("year", "")
@@ -314,7 +316,41 @@ class KnowledgeLibrary:
                      doc.get("indexed", ""))
             if key not in versions or value >= versions[key][0]:
                 versions[key] = (value, doc)
-        entries = [doc for _, doc in versions.values()]
+        return [doc for _, doc in versions.values()]
+
+    def document_index(self, limit: int = 12) -> list[dict]:
+        """列出当前生效制度及首段摘要。"""
+        return [
+            {
+                "title": doc["title"],
+                "source": doc["source"],
+                "year": doc["year"],
+                "summary": next((chunk["text"][:80] for chunk in doc["chunks"] if chunk["text"]), ""),
+            }
+            for doc in self._effective_documents()[:max(0, limit)]
+        ]
+
+    @staticmethod
+    def _match(doc: dict, chunk: dict, score: float) -> dict:
+        return {"score": score, "text": chunk["text"],
+                "source": f"《{doc['title']}》{chunk['location']}（{doc['source']}）"}
+
+    def search_lexical(self, query: str, limit: int = 4) -> list[dict]:
+        """按词法得分返回有重合的摘录，无需加载语义模型。"""
+        terms = keywords(query)
+        matches = []
+        if terms and limit > 0:
+            for doc in self._effective_documents():
+                for chunk in doc["chunks"]:
+                    score = keyword_score(terms, chunk["text"])
+                    if score > 0:
+                        matches.append(self._match(doc, chunk, score))
+        return sorted(matches, key=lambda item: -item["score"])[:max(0, limit)]
+
+    def search(self, query: str, limit: int = 6) -> list[dict]:
+        import numpy as np
+
+        entries = self._effective_documents()
         vector = None
         if entries and any(doc.get("model") == MODEL_ID for doc in entries) and installed(self.store.root, "semantic"):
             vector = Embedder(self.store.root).encode([query], query=True)[0]
@@ -325,10 +361,9 @@ class KnowledgeLibrary:
                 lexical = keyword_score(terms, chunk["text"])
                 cosine = (float(np.dot(vector, chunk["vector"])) if vector is not None
                           and doc.get("model") == MODEL_ID and chunk.get("vector") else 0.0)
-                if lexical < .18 and cosine < .62:
+                if lexical < _LEXICAL_THRESHOLD and cosine < .62:
                     continue
-                matches.append({"score": lexical + .7 * max(0, cosine), "text": chunk["text"],
-                                "source": f"《{doc['title']}》{chunk['location']}（{doc['source']}）"})
+                matches.append(self._match(doc, chunk, lexical + .7 * max(0, cosine)))
         return sorted(matches, key=lambda item: -item["score"])[:limit]
 
 
@@ -337,3 +372,40 @@ def policy_context(matches: list[dict]) -> str:
         return MISS
     return "\n".join(f"[{number}] {match['source']}\n{match['text']}"
                       for number, match in enumerate(matches, 1))
+
+
+def build_policy_prompt(store, username: str, query: str, *, limit: int = 4, semantic: bool = True) -> str:
+    """提供本地制度目录、相关摘录与引用说明，不将原问题写入提示词。"""
+    try:
+        library = KnowledgeLibrary(store, username)
+        index = library.document_index()
+        if not index and not library._data()["documents"]:
+            return _POLICY_EMPTY
+        maximum = max(0, limit)
+        matches = []
+        if index and maximum:
+            if semantic:
+                matches = library.search(query, limit=maximum)
+                if not matches:
+                    matches = library.search_lexical(query, limit=min(3, maximum))
+            else:
+                lexical = library.search_lexical(query, limit=maximum)
+                matches = [item for item in lexical if item["score"] >= _LEXICAL_THRESHOLD]
+                if not matches:
+                    matches = lexical[:3]
+        index_lines = [
+            f"《{doc['title']}》（{doc['source']} · {doc['year']}）{doc['summary']}"
+            for doc in index
+        ]
+        excerpts = [
+            f"[{number}] {match['source']}\n{match['text'][:420]}"
+            for number, match in enumerate(matches, 1)
+        ]
+        return "\n".join([
+            "【本机制度库目录】", *(index_lines or ["当前学校和学年没有生效的学校规章。"]),
+            "【与问题相关的制度摘录】", *(excerpts or ["未检索到直接相关条款。"]),
+            "【使用要求】",
+            "摘录仅作内部依据，不得编造条款；未命中时明确说明依据不足，再给常规做法。",
+        ])
+    except Exception:  # noqa: BLE001 - 制度库异常时依然可以继续会话
+        return _POLICY_UNAVAILABLE

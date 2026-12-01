@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from datetime import date
+from typing import Any, Iterable
 
 from core.crypto_store import CryptoStore
 from core.database import StudentStore, _bare_student_id
-from core.user_store import ROSTER_WRITE_LOCK
 
 PARTY_STAGES: tuple[str, ...] = ("团员", "入党积极分子", "发展对象", "预备党员", "中共党员")
 PARTY_UNMARKED = "未标记"
@@ -22,6 +22,8 @@ class PartyMember:
     stage: str
     note: str
     updated_at: str
+    year: str = ""
+    since: str = ""
 
 
 def _validated_stage(stage: str) -> str:
@@ -40,6 +42,8 @@ def _member(row: dict[str, Any]) -> PartyMember:
         stage=str(row.get("party_stage") or ""),
         note=str(row.get("party_note") or ""),
         updated_at=str(row.get("updated_at") or ""),
+        year=str(row.get("party_year") or ""),
+        since=str(row.get("party_since") or ""),
     )
 
 
@@ -58,19 +62,43 @@ def load_party_roster(
 
 
 def set_party_stage(
-    store: CryptoStore | None, username: str, sid: str, stage: str, note: str = ""
+    store: CryptoStore | None, username: str, sid: str, stage: str, note: str = "",
+    *, year: str = "", since: str = "",
 ) -> PartyMember:
-    """保存发展阶段和备注。沿用主档变更审计。"""
+    """保存一个学生的发展阶段及其信息。"""
+    return set_party_stage_bulk(store, username, (sid,), stage, note=note, year=year, since=since)[0]
+
+
+def set_party_stage_bulk(
+    store: CryptoStore | None, username: str, sids: Iterable[str], stage: str,
+    *, note: str = "", year: str = "", since: str = "",
+) -> list[PartyMember]:
+    """整批保存发展阶段；任一学号不存在或字段非法时不落盘。"""
     clean_stage = _validated_stage(stage)
-    with ROSTER_WRITE_LOCK:
-        row = StudentStore(store=store, username=username).update(sid, party_stage=clean_stage, party_note=note)
-    return _member(row)
+    rows, _ = StudentStore(store=store, username=username)._update_many(
+        sids, party_stage=clean_stage, party_note=note, party_year=year, party_since=since,
+    )
+    return [_member(row) for row in rows]
 
 
 def clear_party_stage(store: CryptoStore | None, username: str, sid: str) -> None:
-    """清除发展标记和备注，保留学生主档。"""
-    with ROSTER_WRITE_LOCK:
-        StudentStore(store=store, username=username).update(sid, party_stage="", party_note="")
+    """清除一个学生的发展阶段及其信息。"""
+    clear_party_stage_bulk(store, username, (sid,))
+
+
+def clear_party_stage_bulk(store: CryptoStore | None, username: str, sids: Iterable[str]) -> int:
+    """整批清除发展阶段及其信息，返回实际清除人数。"""
+    _, cleared = StudentStore(store=store, username=username)._update_many(
+        sids, party_stage="", party_note="", party_year="", party_since="",
+    )
+    return cleared
+
+
+def party_year_options(today: date | None = None) -> tuple[str, ...]:
+    """从当前学年起倒序返回最近八个学年，学年从九月开始。"""
+    today = today or date.today()
+    start = today.year - int(today.month < 9)
+    return tuple(f"{year:04d}-{year + 1:04d}" for year in range(start, start - 8, -1))
 
 
 def party_counts(store: CryptoStore | None, username: str) -> dict[str, int]:

@@ -63,7 +63,7 @@ from __future__ import annotations
 from datetime import date
 import logging
 import re
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from core.crypto_store import CryptoError, CryptoStore, StoreCorruptError
 from core.archival import semester_rank
@@ -1539,7 +1539,9 @@ def _student_rows(store: CryptoStore, username: str) -> int:
         return 0
 
 
-_STUDENT_OPTIONAL_FIELDS = ("birth_date", "id_number", "age", "party_stage", "party_note")
+_STUDENT_OPTIONAL_FIELDS = (
+    "birth_date", "id_number", "age", "party_stage", "party_note", "party_year", "party_since",
+)
 
 
 def _student_row_for_read(row: dict[str, Any]) -> dict[str, Any]:
@@ -1547,7 +1549,7 @@ def _student_row_for_read(row: dict[str, Any]) -> dict[str, Any]:
     return {**dict.fromkeys(_STUDENT_OPTIONAL_FIELDS, ""), **row}
 
 
-def _parse_student_birth_date(value: Any) -> date | None:
+def _parse_student_date(value: Any, label: str) -> date | None:
     text = _clean_text(value)
     if not text:
         return None
@@ -1556,7 +1558,11 @@ def _parse_student_birth_date(value: Any) -> date | None:
             return date.fromisoformat(text)
         except ValueError:
             pass
-    raise ValueError("出生日期须为有效日期，格式为 YYYY-MM-DD，或留空。")
+    raise ValueError(f"{label}须为有效日期，格式为 YYYY-MM-DD，或留空。")
+
+
+def _parse_student_birth_date(value: Any) -> date | None:
+    return _parse_student_date(value, "出生日期")
 
 
 def _student_age_text(value: Any) -> str:
@@ -1572,6 +1578,19 @@ def _student_optional_value(field: str, value: Any) -> str:
     if field == "birth_date":
         birth = _parse_student_birth_date(value)
         return birth.isoformat() if birth is not None else ""
+    if field == "party_since":
+        since = _parse_student_date(value, "确立日期")
+        if since is not None and since > date.today():
+            raise ValueError("确立日期不能晚于今天。")
+        return since.isoformat() if since is not None else ""
+    if field == "party_year":
+        year = _clean_text(value)
+        if year and (
+            not re.fullmatch(r"[0-9]{4}-[0-9]{4}", year)
+            or int(year[:4]) < 1 or int(year[5:]) != int(year[:4]) + 1
+        ):
+            raise ValueError("学年度须为连续的两个年份，例如 2025-2026，或留空。")
+        return year
     if field == "age":
         return _student_age_text(value)
     if field == "id_number":
@@ -1770,27 +1789,49 @@ class StudentStore:
 
     def update(self, sid: str, *, _record: bool = True,
                **changes: Any) -> dict[str, Any]:
-        """改一个学生的字段：**只改传进来的那几个**（``None`` 一律视为"没传"）。
+        """只修改传入的字段，None 视为未传。学号变更须走 migrate_student_id。"""
+        rows, _ = self._update_many((sid,), _record=_record, **changes)
+        return rows[0]
 
-        可改：姓名、班级、性别、出生日期、证件号码、年龄、发展阶段及阶段备注、备注、归档、来源。
+    def _update_many(
+        self, sids: Iterable[str], *, _record: bool = True, **changes: Any
+    ) -> tuple[list[dict[str, Any]], int]:
+        """一次提交同一批字段修改；返回按输入顺序去重的行和实际变更人数。"""
+        if isinstance(sids, str):
+            raise TypeError("批量修改须传入学号序列。")
+        keys = dict.fromkeys(_student_id_of(sid) for sid in sids)
+        if not keys:
+            return [], 0
+        with ROSTER_WRITE_LOCK:
+            rows = self._load()
+            saved = []
+            changed = []
+            stamp = _now()
+            for key in keys:
+                row = rows.get(key)
+                if row is None:
+                    raise KeyError(f"主档里没有学号 {key}")
+                updated = self._updated_row(key, row, changes)
+                if updated != row:
+                    updated["updated_at"] = stamp
+                    rows[key] = updated
+                    changed.append(key)
+                saved.append(_student_row_for_read(updated))
+            if changed:
+                self._write(rows)
+                if _record:
+                    try:
+                        GradeAuditLog(username=self._username, uid=self._uid, store=self._store).record_many([
+                            {"operation": OP_STUDENT_EDIT, "student_id": key, "count": 1, "detail": "修改学生信息"}
+                            for key in changed
+                        ])
+                    except Exception as exc:  # noqa: BLE001 - 审计失败不影响主档
+                        _LOGGER.warning("学生主档审计日志没写进去（已忽略）：%s: %s",
+                                        type(exc).__name__, exc)
+        return saved, len(changed)
 
-        Args:
-            student_id: 学号
-            _record: 内部用 —— 归档/恢复要记自己的操作类型，别多记一条"修改"
-            changes: 要改的字段
-
-        Returns:
-            改完的那一行（副本）；一个字段都没变时返回原行（不写盘、不记日志）。
-
-        Raises:
-            KeyError: 主档里没有这个学号。
-            ValueError: 想借这里改学号（请走 :func:`migrate_student_id`）。
-        """
-        key = _student_id_of(sid)
-        rows = self._load()
-        row = rows.get(key)
-        if row is None:
-            raise KeyError(f"主档里没有学号 {key}")
+    @staticmethod
+    def _updated_row(key: str, row: dict[str, Any], changes: dict[str, Any]) -> dict[str, Any]:
         if changes.get("student_id") is not None \
                 and _student_id_of(changes["student_id"]) != key:
             raise ValueError("改学号请调用 migrate_student_id()，它会把关联数据一起迁走")
@@ -1814,14 +1855,7 @@ class StudentStore:
                 updated.pop(field, None)
         if changes.get("archived") is not None:
             updated["archived"] = bool(changes["archived"])
-        if updated == row:
-            return _student_row_for_read(row)
-        updated["updated_at"] = _now()
-        rows[key] = updated
-        self._write(rows)
-        if _record:
-            self._audit(OP_STUDENT_EDIT, key, "修改学生信息")
-        return _student_row_for_read(updated)
+        return updated
 
     def upsert_import(self, student_id: str = "", name: str = "", class_name: str = "",
                       *, source: str = "import") -> dict[str, Any]:
