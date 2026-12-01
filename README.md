@@ -71,7 +71,7 @@
 ### 导师自核
 - 「看照片选名字」「看名字选照片」每轮 20 题，实时显示题号与答对数
 - 支持按班级错题练习、按轮统计与逐题明细，中途退出保留已答题
-- 照片候选与本地照片匹配只使用学生已授权的照片，不联网
+- 照片练习使用本机已导入的照片，不联网；人脸向量匹配只使用已单独授权且在有效期内的照片
 
 ### 奖学金测算
 - `最终分 = 智育加权（必修+限选）× 0.7 + 德育分 × 0.3`
@@ -96,12 +96,12 @@
 | 项 | 做法 |
 |---|---|
 | 存储位置 | `%LOCALAPPDATA%\SGMS\`，**不在仓库、不在程序目录** |
-| 落盘 | 只写 `.enc` 密文；**明文成绩、聊天记录、谈话与心理辅导记录都不落盘** |
+| 落盘 | 业务记录默认只写 `.enc` 密文；**明文成绩、聊天记录、谈话与心理辅导记录都不落盘**。账号索引 `users.json` 与用户主动导出的 Word 是普通文件 |
 | 加密 | 密码级（成绩）+ 应用级（德育分 / 档案 / 侧写 / 聊天 / 学生主档）+ 敏感库（联系方式 / 照片 / 谈话 / 心理辅导 / 人工总结，需再次解锁） |
 | 身份 | 一律用学号做键（`sid:<学号>`），同名不串号 |
-| 联网 | 只有以下几类，且全部由用户点击触发：找回密码的 SMTP、在线更新检查、用户确认后的更新包下载、模型下载、推理后端补装。没有自动更新、telemetry 或静默请求 |
+| 联网 | 只有以下几类，且全部由用户操作触发：找回密码与注册验证码的 SMTP、检查更新（先读 GitHub 清单，Gitee 兜底）、用户确认后的更新包下载、打开模型中心读取远端模型目录、用户确认后的模型下载、推理后端补装。没有自动更新、telemetry 或静默请求 |
 | 大模型 | 只走本机 GGUF 推理，断网可用；云端适配仅为未启用的占位骨架 |
-| AI 边界 | 心理辅导记录与敏感资料不会进入任何 AI 提示词 |
+| AI 边界 | 心理辅导记录与敏感资料默认不进入 AI 提示词；只有用户解锁敏感库并勾选「结合当前学生的谈话与人工总结」后，脱敏的谈话摘录与人工总结才作为本机推理的上下文 |
 
 仓库里不含任何真实成绩、真实凭据；测试数据全部是 `tests/fixtures/fake_*.xlsx`。
 
@@ -115,6 +115,9 @@
 
 公开附件请以 [GitHub Releases](https://github.com/wuhaotian-door/transcript-lens/releases)
 实际发布的版本为准。Gitee 仓库用于源码镜像与在线更新清单同步，不再单独发布安装包。
+
+当前 GitHub Releases 上的 2.0.2 安装包构建于 2026-11-30；2026-12-01 合入源码的党员发展、
+制度检索与 AI 对话增强尚未包含在该安装包中。需要这些能力请从源码运行或自行重新打包。
 
 ### 方式二：从源码运行
 
@@ -145,9 +148,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build_exe.ps1 -Both
 打包后，`dist\transcript-lens.exe` 是本地运行入口，`release\朝夕工作台-<版本号>.exe` 是单文件分发包。
 要制作安装向导，参见 [Windows 分发与安装](docs/DISTRIBUTION.md#windows-安装向导)。
 
-单文件版启动时要先把自己解包到临时目录，个别机器的安全软件会拦这一步，报
-`[PYI-xxxx:ERROR] Could not create temporary directory!`。遇到时改用目录版，
-或先 `set TEMP=<一个可写目录>` 再启动。
+单文件版启动时会按打包时的 `--runtime-tmpdir` 解包到 `%LOCALAPPDATA%\SGMS_RunCache`，
+个别机器的安全软件会拦这一步，报 `[PYI-xxxx:ERROR] Could not create temporary directory!`。
+遇到时改用目录版（`.\build_exe.ps1 -Target debug`），或确认该目录可写；修改 `TEMP` 不会改变解包位置。
 
 ## 使用流程
 
@@ -168,7 +171,7 @@ ui/          PySide6 界面（无边框窗口、页面、对话框、晨雾材�
 ai/          本地模板（云端适配仅为未启用的占位骨架）
 tests/       单元测试与假数据（1252 项，含 tools/ 44 项）
 tools/       分片发布等辅助脚本
-update/      版本清单与模型清单（Gitee raw 读取）
+update/      版本清单（先读 GitHub raw，Gitee 兜底）与模型清单（Gitee raw）
 docs/        开发总纲、2.0 开发契约、更新手册、分发与发布 SOP
 main.py      入口（GUI / --selfcheck / --bootcheck / --mailcheck）
 ```
@@ -176,8 +179,10 @@ main.py      入口（GUI / --selfcheck / --bootcheck / --mailcheck）
 ## 开发
 
 ```bat
-python -m pytest tests -q          :: 全量测试
-python main.py --selfcheck         :: 源码自检（封板哈希、闸门、清单一致性）
+REM 全量测试（含 tools/ 的 44 项，勿只跑 tests）
+python -m pytest -q
+REM 源码自检（封板哈希、闸门、清单一致性）
+python main.py --selfcheck
 dist\transcript-lens.exe --bootcheck
 ```
 

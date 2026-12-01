@@ -71,7 +71,8 @@ data directory.
   deadline, ready-to-use talking points, materials to verify, and risks; school policy is woven
   into the advice
 - Per-student chat history is encrypted by student ID
-  (`cache/chat_history_<student-id>.json.enc`, capped at 400 turns) and shared by the student
+  (`cache/chat_history_<student-id>.json.enc`, capped at 400 messages — user and assistant
+  each count as one) and shared by the student
   details and archive entry points
 - Streaming "blur to clear" output, cross-chunk redaction, and immediate stop-and-clear when
   the sensitive vault locks
@@ -90,8 +91,8 @@ data directory.
   counters
 - Class-scoped mistake practice, per-round statistics, per-question detail; progress is kept
   when exiting mid-round
-- Photo candidates and local face matching only use photos the student has consented to,
-  with no network access
+- Photo drills use the photos already imported on this machine and never access the network;
+  face-vector matching only uses photos with a separate, unexpired consent record
 
 ### Scholarships
 - `final = academic weighted average (required + limited-elective) × 0.7 + moral score × 0.3`
@@ -123,12 +124,12 @@ data directory.
 | | |
 |---|---|
 | Where data lives | `%LOCALAPPDATA%\SGMS\` — never in the repo or next to the exe |
-| On disk | only `.enc` blobs; **plaintext grades, chats, interviews, and counseling records never touch the disk** |
+| On disk | business records are stored only as `.enc` blobs; **plaintext grades, chats, interviews, and counseling records never touch the disk**. The account index `users.json` and Word files the user exports are ordinary files |
 | Crypto | password level (grades) + app level (moral scores, archives, profiles, chats, student records) + sensitive vault (contacts, photos, interviews, counseling, summaries; unlocked separately) |
 | Identity | always keyed by student ID (`sid:<id>`) — same-name students never collide |
-| Network | only user-triggered paths: password-recovery SMTP, update check, user-confirmed update download, model download, and inference-backend installation. No auto-update, telemetry, or silent requests |
+| Network | only user-triggered paths: password-recovery and registration-code SMTP, update check (GitHub manifest first, Gitee fallback), user-confirmed update download, remote model catalog read when the model center opens, user-confirmed model download, and inference-backend installation. No auto-update, telemetry, or silent requests |
 | LLM | on-device GGUF only, works fully offline; the cloud adapter is an inert placeholder |
-| AI boundary | counseling records and sensitive-vault content never enter any AI prompt |
+| AI boundary | counseling records and sensitive-vault content stay out of AI prompts by default; only after the user unlocks the vault and ticks "include the current student's interviews and manual summary" are redacted excerpts and the summary used as local-inference context |
 
 No real grade sheets or credentials are in this repository — test data is limited to
 `tests/fixtures/fake_*.xlsx`.
@@ -142,6 +143,10 @@ If installation or startup fails, right-click the corresponding EXE and choose *
 Public builds are distributed through
 [GitHub Releases](https://github.com/wuhaotian-door/transcript-lens/releases). The Gitee mirror
 carries source and the online update manifest; installers are not published there separately.
+
+The 2.0.2 installer currently on GitHub Releases was built on 2026-11-30; the party-development,
+regulation-search, and AI-dialogue enhancements merged on 2026-12-01 are not in that installer
+yet. To use them, run from source or rebuild the package yourself.
 
 **From source** (Windows 10/11, Python 3.13):
 
@@ -170,9 +175,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build_exe.ps1 -Both
 The local executable is `dist\transcript-lens.exe`. The distributable single-file build is in `release\`.
 See the [Windows distribution guide](docs/DISTRIBUTION.md#windows-安装向导) for the setup wizard.
 
-A single-file build must unpack itself into a temp folder first; if security software
-blocks that step you get `[PYI-xxxx:ERROR] Could not create temporary directory!` —
-use the onedir build or `set TEMP=<writable dir>` before launching.
+A single-file build unpacks itself into `%LOCALAPPDATA%\SGMS_RunCache` (the `--runtime-tmpdir`
+chosen at build time); if security software blocks that step you get
+`[PYI-xxxx:ERROR] Could not create temporary directory!` — use the onedir build
+(`.\build_exe.ps1 -Target debug`) or make sure that folder is writable. Changing `TEMP`
+does not move the unpack location.
 
 ## Workflow
 
@@ -197,7 +204,7 @@ ui/          PySide6 interface (frameless windows, pages, dialogs, mist material
 ai/          local templates (cloud adapter is an inert placeholder)
 tests/       unit tests and fake fixtures (1252 cases, including 44 under tools/)
 tools/       release helpers (part splitting)
-update/      version and model manifests (read from Gitee raw)
+update/      version manifest (GitHub raw first, Gitee fallback) and model manifest (Gitee raw)
 docs/        developer handbook, 2.0 contract, update guide, distribution and release SOP
 main.py      entry point (GUI / --selfcheck / --bootcheck / --mailcheck)
 ```
@@ -205,7 +212,9 @@ main.py      entry point (GUI / --selfcheck / --bootcheck / --mailcheck)
 ## Development
 
 ```bat
-python -m pytest tests -q
+REM full suite (includes the 44 cases under tools/; do not run tests/ alone)
+python -m pytest -q
+REM source self-check (frozen hashes, gates, manifest consistency)
 python main.py --selfcheck
 dist\transcript-lens.exe --bootcheck
 ```
