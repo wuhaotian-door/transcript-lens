@@ -139,8 +139,9 @@ No real grade sheets or credentials are in this repository — test data is limi
 folder. Launch from the chosen folder, or select the Start menu shortcut in the wizard. The standalone EXE also runs directly.
 If installation or startup fails, right-click the corresponding EXE and choose **Run as administrator**.
 
-See [GitHub Releases](https://github.com/wuhaotian-door/transcript-lens/releases) or
-[Gitee Releases](https://gitee.com/wuhaotiansystem/transcript-lens/releases) for publicly available builds.
+Public builds are distributed through
+[GitHub Releases](https://github.com/wuhaotian-door/transcript-lens/releases). The Gitee mirror
+carries source and the online update manifest; installers are not published there separately.
 
 **From source** (Windows 10/11, Python 3.13):
 

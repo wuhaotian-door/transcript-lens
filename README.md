@@ -114,7 +114,7 @@
 安装或运行遇到错误时，请右键点击对应的 EXE，选择「以管理员身份运行」。
 
 公开附件请以 [GitHub Releases](https://github.com/wuhaotian-door/transcript-lens/releases)
-或 [Gitee Releases](https://gitee.com/wuhaotiansystem/transcript-lens/releases) 实际发布的版本为准。
+实际发布的版本为准。Gitee 仓库用于源码镜像与在线更新清单同步，不再单独发布安装包。
 
 ### 方式二：从源码运行
 
