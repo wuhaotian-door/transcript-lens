@@ -2,66 +2,133 @@
 
 # 朝夕工作台 · transcript-lens
 
-**A local counselor workbench for Windows — student records, grade analysis, scholarships, counselor self-check, interview timelines, local policy RAG, and on-device face matching.**
+**A local student-affairs workbench for university counselors**
 
-Built for university counselors: manage student rosters and encrypted sensitive records locally, compute weighted averages under three scopes, rank scholarships, review regulations with citations, and keep every piece of data on this machine.
+Import registrar grade exports, maintain student rosters and sensitive records, search school
+regulations, rank scholarships, build growth archives, and generate policy-grounded advice with
+an on-device AI model — fully offline, with every record staying on this machine.
 
 </div>
 
 ## Why it exists
 
-Counselors juggle three things: grade exports, a hand-maintained moral-education sheet,
-and a pile of rankings nobody can reproduce. Every scholarship round means rebuilding
-the same tables by hand.
+Counselors juggle scattered Excel files: registrar grade exports, a hand-maintained
+moral-education sheet, student rosters and phone lists, the latest school regulations, and a
+pile of rankings nobody can reproduce. Every scholarship round means rebuilding the same tables.
 
-transcript-lens collapses that into one desktop app: **import once, then every statistic
-comes out of an encrypted local store** with fixed, reproducible definitions.
+transcript-lens collapses that into one desktop app: **import once, then every statistic comes
+out of an encrypted local store** with fixed, reproducible definitions. Student identity is
+always keyed by student ID; regulations are searched by school, academic year, and effective
+date, so AI advice cites the school's own clauses. Moving machines only requires carrying one
+data directory.
 
 ## Features
 
-**Academic analysis**
+### Workbench
+- Home page after login: class size, semester grade records, regulation overview, today's to-dos,
+  and quick actions
+- Metric cards and progress ring animate in and stop when the page is hidden
+
+### Academic analysis
 - Reads `.xlsx` / `.xls`; the engine is picked from the file's magic bytes, so "fake xlsx"
   exports from registrars still load
+- Semester selector (freshman fall → senior spring); imports are appended to the growth archive
 - Three-step manual confirmation (category, credits, anchor check) before anything is written
 - Three weighting scopes at any time: required only / required + limited-elective / all
-- Per-row warnings: failed courses, absences, out-of-range scores, credit anomalies
+- Per-row warnings: failed courses, absences, out-of-range scores, credit anomalies, with
+  one-click drill-down into that student's profile
 
-**Growth archive & side profiles**
-- Two-level interactive view: semester side profile directly embedded into archive
-- Full student management: add, edit, delete, or archive; student ID renaming migrates all associated records
-- Per-semester AI profiles that can be edited and saved to local encrypted store
+### Student records and sensitive vault
+- Import rosters, phone lists, and photos; match against the student master record and flag
+  duplicates, conflicts, and missing classes in the preview
+- **Student master record**: ID, name, class, notes, archive state; add, edit, delete, or
+  archive. Renaming a student ID migrates grades, profiles, chat history, moral scores, and tags
+- Birth date uses a drop-down calendar (optional, never later than today); age is derived
+  from a valid birth date
+- Contacts, photos, interview records, psychological status, and manual summaries live in a
+  **separately unlocked sensitive vault** with 5 / 10 / 30-minute auto-lock and an immediate
+  lock action
+- **Interview records**: calendar time, method, location, participants, topic tags, follow-up;
+  filterable timeline
+- **Manual summaries**: 2-second debounced drafts, last 5 versions, and confirmed restore
+- **Psychological counseling**: five status levels (unmarked / good / needs attention /
+  priority / crisis), an editable registration and follow-up form, draft continuation, and
+  Word export
 
-**Local AI chat & inference core**
-- Redesigned full-width AI assistant UI with multi-line editor, `Enter` to send (`Shift+Enter` for newline)
-- Built-in prompt chips for counseling outlines, failing grade interventions, and development plans
-- Automatic prompt and installation guidance for the local inference core (`llama-cpp-python`) across all AI touchpoints
+### Growth archive and side profiles
+- Semester-by-semester history with a clear Δ trend
+- **Two-level drill-down**: archive timeline → semester side profile, with a back button
+- **Student-wide profile**: an overall summary across all imported semesters, editable and saved
+- **Semester profile**: streamed generation, editable, stored in the local encrypted store
 
-**Scholarships**
-- `final = weighted average (all categories) × 0.7 + moral score × 0.3`
+### Regulation search and AI advice
+- **Regulation knowledge base**: import and manage school regulations with title, source,
+  school, academic year, and effective/expiry date validation
+- Search by current school, academic year, effective date, and version; returns a catalog,
+  excerpts, and publication source. When no clause matches, it says evidence is insufficient
+  instead of inventing text
+- AI advice follows a fixed structure: one conclusion, 3–5 executable steps with owner and
+  deadline, ready-to-use talking points, materials to verify, and risks; school policy is woven
+  into the advice
+- Per-student chat history is encrypted by student ID
+  (`cache/chat_history_<student-id>.json.enc`, capped at 400 turns) and shared by the student
+  details and archive entry points
+- Streaming "blur to clear" output, cross-chunk redaction, and immediate stop-and-clear when
+  the sensitive vault locks
+
+### Party development
+- "All students" plus five stage pages: League member, activist, development target,
+  probationary member, full member; students in the same class are grouped together
+- Multi-select, select-all-on-page, bulk save, and bulk clear; the whole batch is validated
+  before one write
+- Academic year starts in September (last 8 years selectable); the formal confirmation date
+  uses a calendar and cannot be later than today
+- Stage badges use rounded red-and-gold capsules with a shared breathing glow
+
+### Mentor self-check
+- "Photo → name" and "name → photo" rounds of 20 questions, with live question and correct
+  counters
+- Class-scoped mistake practice, per-round statistics, per-question detail; progress is kept
+  when exiting mid-round
+- Photo candidates and local face matching only use photos the student has consented to,
+  with no network access
+
+### Scholarships
+- `final = academic weighted average (required + limited-elective) × 0.7 + moral score × 0.3`
 - Per-class quotas for 1st/2nd/3rd prize; a special prize (top X and every course ≥ 90)
   that does not consume a quota and is not stacked by default
 - A missing moral score counts as 0 **and is labelled as such** — never silently faked
+- When a year's grades are incomplete, moral scores can be entered first and ranking is
+  enabled once the grades are complete
 
-**Model center**
+### Model center and local inference
 - GGUF catalog pulled from Gitee, annotated **easy / tight / hard** for this machine's
   RAM and VRAM
 - One-click download (resume + SHA256), install, uninstall; failed downloads fall back to
   "copy link"
+- Only easy models are checked by default; hard rows are disabled
+- Semantic-search and face-matching models are grouped as auxiliary models and are optional
+- The inference backend can be installed into the app-private directory; on failure the full
+  command is shown for manual retry
 
-**Diagnostics**
+### Diagnostics
 - Every critical error dialog has a **Copy error info** button that puts the full
   traceback, log path, and log tail on the clipboard
+- Tiered encrypted local storage (grades / app data / sensitive records), bulk moral-score import, grade-store deletion with
+  inventory and double confirmation, grade-change audit log, configurable GPA, appearance and
+  animation toggles, online update with split publishing
 
 ## Privacy and security
 
 | | |
 |---|---|
 | Where data lives | `%LOCALAPPDATA%\SGMS\` — never in the repo or next to the exe |
-| On disk | only `.enc` blobs; **plaintext grades never touch the disk** |
-| Crypto | two layers: password-level (grades) and app-level (moral scores, archives, profiles, chat) |
+| On disk | only `.enc` blobs; **plaintext grades, chats, interviews, and counseling records never touch the disk** |
+| Crypto | password level (grades) + app level (moral scores, archives, profiles, chats, student records) + sensitive vault (contacts, photos, interviews, counseling, summaries; unlocked separately) |
 | Identity | always keyed by student ID (`sid:<id>`) — same-name students never collide |
-| Network | only four paths: password-recovery SMTP, update check, and user-confirmed downloads (exe / model) |
-| LLM | on-device GGUF only; no cloud API, works fully offline |
+| Network | only user-triggered paths: password-recovery SMTP, update check, user-confirmed update download, model download, and inference-backend installation. No auto-update, telemetry, or silent requests |
+| LLM | on-device GGUF only, works fully offline; the cloud adapter is an inert placeholder |
+| AI boundary | counseling records and sensitive-vault content never enter any AI prompt |
 
 No real grade sheets or credentials are in this repository — test data is limited to
 `tests/fixtures/fake_*.xlsx`.
@@ -108,23 +175,29 @@ use the onedir build or `set TEMP=<writable dir>` before launching.
 
 ## Workflow
 
-1. **Academic analysis** → pick semester and class, import the grade sheet
-2. Confirm categories and credits → anchor check → save
-3. Review weighted scores and warnings; export
-4. **Scholarships** → import moral scores (bulk supported) → quotas → results
-5. **Archive** → open a student's overview for all imported semesters or a semester profile for details
-6. **Settings** → updates, GPA scheme, delete the grade store (with inventory and double confirmation)
+1. **Workbench** → review today's overview, to-dos, and quick actions; import student records first
+2. **Academic analysis** → pick semester and class, import the grade sheet → confirm categories
+   and credits → anchor check → save
+3. Review weighted scores and warnings; export; click **Profile** to open that student's archive
+4. **Archive** → drill into semester profiles; maintain student details, interviews, summaries,
+   and counseling
+5. **Party development** → select students and bulk-mark stage, academic year, and confirmation date
+6. **Mentor self-check** → after importing photos and rosters, run photo/name and mistake drills
+7. **Scholarships** → import moral scores (bulk supported) → quotas → results
+8. **Settings** → regulation library, updates, GPA scheme, privacy and security, appearance,
+   delete the grade store
 
 ## Layout
 
 ```
-core/        parsing, validation, weighting, encrypted storage, logical-table API, updater, inference
-ui/          PySide6 interface (frameless windows, pages, dialogs, stylesheet)
-ai/          local templates and a disabled cloud adapter skeleton
-tests/       unit tests and fake fixtures (887+ cases)
+core/        parsing, validation, weighting, encrypted storage, sensitive vault, policy search,
+             photo matching, updater, local inference
+ui/          PySide6 interface (frameless windows, pages, dialogs, mist materials, stylesheet)
+ai/          local templates (cloud adapter is an inert placeholder)
+tests/       unit tests and fake fixtures (1252 cases, including 44 under tools/)
 tools/       release helpers (part splitting)
 update/      version and model manifests (read from Gitee raw)
-docs/        developer handbook, update guide, distribution and release SOP
+docs/        developer handbook, 2.0 contract, update guide, distribution and release SOP
 main.py      entry point (GUI / --selfcheck / --bootcheck / --mailcheck)
 ```
 
@@ -136,7 +209,7 @@ python main.py --selfcheck
 dist\transcript-lens.exe --bootcheck
 ```
 
-Read `AGENTS.md` (38 sections of hard rules) and `docs/DEV_SUMMARY.md` before changing code.
+Read `AGENTS.md` (construction rules) and `docs/DEV_SUMMARY.md` before changing code.
 The version lives only in `core/version.py`; bumping it requires adding a migration hop in
 `core/migrator.py`.
 
@@ -147,6 +220,9 @@ The version lives only in `core/version.py`; bumping it requires adding a migrat
 - Blank score ≠ 0: unselected courses stay out of the denominator, an absent mark `0` counts
 - Scores above 100 drop out of the weighted denominator (still listed) — the UI forces confirmation
 - The 1.5 s welcome screen is a documented value, not a stall
+- Exported counseling Word documents are ordinary unencrypted files and must be stored by the user
+- Semantic search and face matching require auxiliary models downloaded separately; related
+  features clearly report when they are missing
 
 ## License
 
