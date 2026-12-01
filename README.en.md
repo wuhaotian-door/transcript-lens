@@ -145,9 +145,7 @@ Public builds are distributed through
 [GitHub Releases](https://github.com/wuhaotian-door/transcript-lens/releases). The Gitee mirror
 carries source and the online update manifest; installers are not published there separately.
 
-The 2.0.2 installer currently on GitHub Releases was built on 2026-11-30; the party-development,
-regulation-search, and AI-dialogue enhancements merged on 2026-12-01 are not in that installer
-yet. To use them, run from source or rebuild the package yourself.
+The 2.0.2 installer currently on GitHub Releases was built on 2026-11-30; the party-development multi-select outline, regulation-search, AI-dialogue, and setup-wizard upgrade/downgrade guard enhancements merged on 2026-12-01 / 12-02 are not in that online release yet. To use them, use the locally rebuilt 2.0.2 packages (built on 2026-12-02 from commit `f3d7f06`: standalone `朝夕工作台-2.0.2.exe`, `168,450,711` B, SHA-256 `8ca3f09c4f658123cd61f7e3dae029212005c99eeed90c58c00abc887f4a6dd2`; setup wizard `朝夕工作台-2.0.2-安装向导.exe`, `169,296,299` B, SHA-256 `1c9ce98f19f4a752e93c06106872f0da0045a71b3fd223c89b76a0def120f2de`, superseding the 2026-12-01 rebuild `5158603d…` / `afc7c5ff…`), run from source, or rebuild the package yourself.
 
 **From source** (Windows 10/11, Python 3.13):
 
@@ -203,7 +201,7 @@ core/        parsing, validation, weighting, encrypted storage, sensitive vault,
              photo matching, updater, local inference
 ui/          PySide6 interface (frameless windows, pages, dialogs, mist materials, stylesheet)
 ai/          local templates (cloud adapter is an inert placeholder)
-tests/       unit tests and fake fixtures (1252 cases, including 44 under tools/)
+tests/       unit tests and fake fixtures (1254 cases, including 44 under tools/)
 tools/       release helpers (part splitting)
 update/      version manifest (GitHub raw first, Gitee fallback) and model manifest (Gitee raw)
 docs/        developer handbook, 2.0 contract, update guide, distribution and release SOP

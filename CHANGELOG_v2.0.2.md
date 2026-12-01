@@ -126,7 +126,7 @@
 | `release/朝夕工作台-2.0.2.exe` | `0c54b67a0562170af4d2d3cd17b6f70adbe8f2c2fcc699f76c07a7a62be90b95` |
 | `release/朝夕工作台-2.0.2-安装向导.exe` | `c7b97ff8d8fc608ae44d3c9f56a8be2f0448d2a46bfaa3752e346b6bf3b6f730` |
 
-> **时效说明**：本表是 11-30 的 #29 验收包，`0c54b67a…` 与 `c7b97ff8…` 已被 12-01 的重打包取代并**作废**；现行值见下文「2026-12-01 同版本号维护重打包（human #687）」。引用前先确认是哪一次构建，别把两个同号不同字节的包混为一谈。
+> **时效说明**：本表是 11-30 的 #29 验收包，`0c54b67a…` 与 `c7b97ff8…` 已被后续重打包取代并**作废**；2026-12-01 包亦已作废，最新现行值见文末「2026-12-02 同版本号维护重打包与全场景验收（#54 / #55 / #56）」。引用前先确认是哪一次构建，别把同号不同字节的包混为一谈。
 
 - `dist/transcript-lens.exe` 与 `release/朝夕工作台-2.0.2.exe` 为**同一字节**，上表与两个 `.sha256` 文件及 `release/release_notes_v2.0.2.md` 的校验表三方一致。
 - 版本仍为 `2.0.2`，`core/migrator.py` 未新增迁移跳；封板四文件 sha256 与 `main.FROZEN_FILE_SHA256` 逐字节吻合。
@@ -149,7 +149,7 @@
 
 - **构建**：`build_exe.ps1 -Target release` 源码自检 `RESULT: ALL OK`，打包后 DLL 一致性校验通过；`build_installer.ps1` 用 Inno Setup 编译成功（`Successful compile`）。
 - **exe 验证**：新 `dist/transcript-lens.exe` 直接执行 `--selfcheck` 得 `RESULT: ALL OK`（RC=0），`--bootcheck` 得 `BOOTCHECK: ALL OK`（RC=0，主窗 `isVisible`、`opacity=1.000`）。注：计划任务上下文运行单文件 exe 会以 -1 退出且不写报告，用旧发布包做对照组同样复现，属本机单文件解包上下文限制，与本次构建无关；直接执行正常。
-- **产物与哈希**：
+- **产物与哈希（2026-12-01 旧包，已被 2026-12-02 重打包取代并作废）**：
 
 | 产物 | 字节数 | SHA-256 |
 | --- | --- | --- |
@@ -157,8 +157,7 @@
 | `release/朝夕工作台-2.0.2.exe` | 168,445,835 | `5158603d0a06438f7979213a8568db694ab61be8c94c9445aa2589ce325276a2` |
 | `release/朝夕工作台-2.0.2-安装向导.exe` | 169,287,852 | `afc7c5ff330da63d6fd09c2a18b58b2d1ef141bf142da371fd0e51f3c9104496` |
 
-- `dist/transcript-lens.exe` 与 `release/朝夕工作台-2.0.2.exe` 逐字节一致；两个 `.sha256` 文件、上表与 `release/release_notes_v2.0.2.md` 校验表三方一致。
-- 已按 §40 清理 `release/` 旧版单文件产物，仅保留当前版本；`update/manifest.json` 未改动，在线更新仍指向 2026-11-30 已发布附件。
+- 以上 2026-12-01 校验值已由 2026-12-02 重打包产物取代，现行值见下文「2026-12-02 同版本号维护重打包与全场景验收（#54 / #55 / #56）」。`update/manifest.json` 未改动，在线更新仍指向 2026-11-30 已发布附件。
 
 ### 2026-12-01 党员发展页多选与选中描边（human #753）
 
@@ -174,5 +173,21 @@
   - **同源注册表绑定与归属校验**：按 `HKCU64 → HKCU32 → HKLM64 → HKLM32`（32 位系统 `HKCU → HKLM`）顺序在同一注册表根与视图内原子读取旧版记录（`DisplayVersion`、`InstallLocation`、`UninstallString`、`DisplayName`、`Publisher`），禁止跨根混读回退；无注册表记录时仅在默认安装目录同时存在 `transcript-lens.exe`、`unins000.exe` 与 `unins000.dat` 才回退判定。自动卸载前校验 `unins*.exe` 与同名 `.dat`、目录一致性及程序/品牌标识，归属不明时禁止自动卸载并提示手动卸载。
   - **覆盖安装与先卸载再装**：检测到已有同版或旧版时提供「覆盖安装（推荐）」与「先卸载旧版本，再全新安装」；选择先卸载再装时，先检测 `transcript-lens.exe` 运行状态并要求用户正常退出旧程序，卸载返回 `0` 后轮询核验旧注册表项、原卸载器与主程序彻底清理完毕（防 Inno Setup 二阶段自删竞争），并检查 `PendingFileRenameOperations` 确认无目标路径待重启清理残留。两种方式均不改动 `%LOCALAPPDATA%\SGMS` 登录与成绩数据。
   - **降级防护口径**：静默模式（`/SILENT` / `/VERYSILENT`）检测到本机版本高于安装包时默认中止退出（返回非零退出码），禁止静默覆盖降级；交互模式明确警示「旧版本程序可能无法打开已由新版迁移的本地成绩库」，需二次确认后方可继续。
-- 文档同步：`README.md`、`README.en.md`、`docs/DISTRIBUTION.md`、`manual/使用说明书.md`、`docs/DEV_SUMMARY.md`、`release/release_notes_v2.0.2.md`（保留 2026-12-01 旧校验值记录，待重打包验收后统一回填）。
-- 验证：Inno Setup 6.7.4 `ISCC` 隔离编译通过（exit 0）；全量安装包矩阵验收与重打包将在后续构建阶段执行，版本号维持 2.0.2。
+- 文档同步：`README.md`、`README.en.md`、`docs/DISTRIBUTION.md`、`manual/使用说明书.md`、`docs/DEV_SUMMARY.md`、`release/release_notes_v2.0.2.md`（阶段 A 锁定提交 `f3d7f06`，新校验值已于阶段 C 统一回填）。
+- 验证：Inno Setup 6.7.4 `ISCC` 隔离编译通过（exit 0）；全量安装包矩阵验收、前端抽检与重打包已于 2026-12-02 完成，版本号维持 `2.0.2`。
+
+### 2026-12-02 同版本号维护重打包与全场景验收（#54 / #55 / #56）
+
+- **构建基线**：源码锁定提交 `f3d7f061f114cbde1e3b65859276d5018112c638`（`f3d7f06`），构建与验收日期 `2026-12-02`。版本号维持 `2.0.2`，`core/migrator.py` 不加迁移跳，封板四文件未动，`update/manifest.json` 未改动（在线更新仍对应 2026-11-30 已发布构建）。
+- **现行产物与哈希**（已取代 2026-12-01 旧包 `5158603d…` / `afc7c5ff…`）：
+
+| 产物 | 字节数 | SHA-256 |
+| --- | --- | --- |
+| `dist/transcript-lens.exe` | 168,450,711 | `8ca3f09c4f658123cd61f7e3dae029212005c99eeed90c58c00abc887f4a6dd2` |
+| `release/朝夕工作台-2.0.2.exe` | 168,450,711 | `8ca3f09c4f658123cd61f7e3dae029212005c99eeed90c58c00abc887f4a6dd2` |
+| `release/朝夕工作台-2.0.2-安装向导.exe` | 169,296,299 | `1c9ce98f19f4a752e93c06106872f0da0045a71b3fd223c89b76a0def120f2de` |
+
+- **安装矩阵与前端验收**：
+  - 阶段 B1（#54）：11 项全场景安装矩阵实测全绿（干净安装、静默升级、同版覆盖、静默降级中止、交互降级二次确认、交互取消退出、卸载器目录不一致阻断、卸载器缺失阻断、旧程序运行中阻断、先卸载再全新安装、自定义路径安装 + 卸载清理宿主机 HKCU 零残留）；隔离 `SGMS` 的 `users.json` 与 `u_00aef139/grades.enc` 逐字节零损毁；`dist/`、`release/` 与安装后 `transcript-lens.exe` 三处逐字节一致，冻结 exe `--selfcheck` / `--bootcheck` 退出码均为 0。
+  - 阶段 B2（#55）：冻结包 `ui/styles.qss` 与 11 个 UI 核心模块字节码 100% 吻合 `f3d7f06`；45 项前端守卫及 `test_v202_materials.py` + `test_party_page.py`（41 项）全通过；150% DPI 真机常规与最大化抽检全过（行首品牌蓝对勾、多选蓝呼吸描边、阶段列红底金字未回退 D1、确立日期日历无裁切、悬停与切页零抖动/零空白残留）。
+  - 阶段 C（#56）：全量 pytest 分批回归 **1254 passed / 0 failed**（`tests/` 1210 + `tools/` 44）；源码 `main.py --selfcheck` = `RESULT: ALL OK`（`docs/` 白名单 6 文件、封板四文件 sha256 吻合、凭据反扫 0 命中）；三方哈希（`dist` / `release` / `.sha256` / 5 处文档）完全一致。
