@@ -93,6 +93,11 @@ class StudentOverviewPage(QWidget):
         self._party_badge = PartyStageBadge()
         self._party_badge.setVisible(False)
         identity_row.addWidget(self._party_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        # 学年度与正式确立时间（标记身份时必须记录，见黑板 v18 §1.2）
+        self._party_meta = QLabel("")
+        self._party_meta.setObjectName("ProfileMeta")
+        self._party_meta.setVisible(False)
+        identity_row.addWidget(self._party_meta, 0, Qt.AlignmentFlag.AlignVCenter)
         hero_box.addLayout(identity_row)
         layout.addWidget(hero)
 
@@ -191,9 +196,19 @@ class StudentOverviewPage(QWidget):
         ]
         self._manual_review = ""
         self._identity.setText("  ·  ".join(part for part in identity if part))
-        stage = str(record.get("party_stage") or "")
+        stage = str(record.get("party_stage") or "").strip()
+        year = str(record.get("party_year") or "").strip()
+        since = str(record.get("party_since") or "").strip()
         self._party_badge.set_stage(stage)
         self._party_badge.setVisible(bool(stage))
+        meta_parts = []
+        if year:
+            meta_parts.append(f"学年度 {year}")
+        if since:
+            meta_parts.append(f"确立 {since}")
+        self._party_meta.setText(" · ".join(meta_parts))
+        self._party_meta.setVisible(bool(stage and meta_parts))
+        self._party_badge.setToolTip(" · ".join([stage, *meta_parts]) if stage else "")
         rows = course_rows_from_archive(student)
         if rows:
             effective = replace(student, records=student.calculation_records)

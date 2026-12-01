@@ -1,15 +1,14 @@
 """成长档案内的学生资料和谈话时间线。"""
 
 import base64
-import re
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import QDateTime, QSignalBlocker, QTimer, Qt, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import QDate, QDateTime, QSignalBlocker, QTimer, Qt, Signal
+from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDateTimeEdit, QDialog, QFileDialog, QFormLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
     QGridLayout, QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
     QPlainTextEdit, QSpinBox, QSplitter, QVBoxLayout, QWidget,
 )
@@ -26,6 +25,8 @@ from core.student_notes import (
 from ui.intentions import student_key
 from ui.materials import BreathingIndicator, make_glass_card, make_page_hero
 from ui.psych_counseling_dialog import PsychCounselingDialog, format_psych_timestamp
+from ui.widgets.date_input import ThemedDateEdit, ThemedDateTimeEdit
+from ui.widgets.date_input import style_calendar_popup as _style_calendar_popup
 from ui.workbench_widgets import TaskDialog, button, fields, label, unlock
 
 
@@ -44,6 +45,11 @@ def _age_text(value) -> str:
     if value is None:
         return ""
     return str(value).strip()
+
+
+#: 出生日期控件用最小日期当「未填写」哨兵：与年龄 -1 的做法同一道理，
+#: 真实日期不可能是 1900-01-01，不会和已填值混淆。
+BIRTH_EMPTY_DATE = QDate(1900, 1, 1)
 
 
 def _format_timestamp(stamp: str) -> str:
@@ -67,9 +73,10 @@ def edit_interview(parent, vault, sid: str, entry=None) -> bool:
     dialog.resize(620, 560)
     form = QFormLayout()
 
-    date_edit = QDateTimeEdit()
+    date_edit = ThemedDateTimeEdit()
     date_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
     date_edit.setCalendarPopup(True)
+    _style_calendar_popup(date_edit)
     now_dt = datetime.now()
     max_dt = now_dt + timedelta(minutes=5)
     date_edit.setMaximumDateTime(QDateTime(max_dt.year, max_dt.month, max_dt.day, max_dt.hour, max_dt.minute, 59))
@@ -170,7 +177,8 @@ class StudentProfileEditor(QDialog):
       （改学号必须走全量迁移，见 core.database.migrate_student_id）。
     ★ 姓名必填；性别允许留空（老档常见空性别，不能因此挡住只改姓名），
       已有但不在「男 / 女」里的特殊值原样保留。
-    ★ 出生日期 ``YYYY-MM-DD`` 可空，但不能晚于今天。
+    ★ 出生日期走 ``QDateEdit`` 下拉日历（``yyyy-MM-dd``），可留空，但不能晚于今天；
+      控件最小日期 1900-01-01 是「未填写」哨兵，保存时映射回空串。
     """
 
     def __init__(self, parent, row: dict):
@@ -185,7 +193,7 @@ class StudentProfileEditor(QDialog):
         box.setSpacing(12)
         box.addWidget(label("编辑基本资料", "H2"))
         note = label(
-            "姓名必填；性别、出生日期可留空（出生日期格式 YYYY-MM-DD）。"
+            "姓名必填；性别、出生日期可留空。出生日期点击右侧日历选择，可留空。"
             "资料只保存在本机加密主档，不会上传。",
             "Muted",
         )
@@ -215,11 +223,30 @@ class StudentProfileEditor(QDialog):
         self.gender_combo.setMinimumHeight(32)
         form.addRow("性别", self.gender_combo)
 
-        self.birth_edit = QLineEdit(str(row.get("birth_date") or ""))
-        self.birth_edit.setPlaceholderText("YYYY-MM-DD（可留空）")
-        self.birth_edit.setMaxLength(10)
+        self.birth_edit = ThemedDateEdit()
+        self.birth_edit.setCalendarPopup(True)
+        self.birth_edit.setDisplayFormat("yyyy-MM-dd")
+        self.birth_edit.setMinimumDate(BIRTH_EMPTY_DATE)
+        self.birth_edit.setMaximumDate(QDate.currentDate())
+        self.birth_edit.setSpecialValueText("未填写")
         self.birth_edit.setMinimumHeight(32)
-        form.addRow("出生日期", self.birth_edit)
+        initial_birth = QDate.fromString(str(row.get("birth_date") or "").strip(), "yyyy-MM-dd")
+        if not initial_birth.isValid():
+            initial_birth = BIRTH_EMPTY_DATE
+        elif initial_birth > QDate.currentDate():
+            # 老数据里的未来日期先夹到今天；保存时由 _validated_values 再拒绝一次。
+            initial_birth = QDate.currentDate()
+        self.birth_edit.setDate(initial_birth)
+        _style_calendar_popup(self.birth_edit)
+        birth_row = QWidget()
+        birth_box = QHBoxLayout(birth_row)
+        birth_box.setContentsMargins(0, 0, 0, 0)
+        birth_box.setSpacing(8)
+        birth_box.addWidget(self.birth_edit, 1)
+        birth_clear = button("清除", lambda: self.birth_edit.setDate(BIRTH_EMPTY_DATE))
+        birth_clear.setMinimumHeight(32)
+        birth_box.addWidget(birth_clear)
+        form.addRow("出生日期", birth_row)
 
         self.age_spin = QSpinBox()
         # ★ 用 -1 当「未填」哨兵：0 是合法的已填年龄，不能和空值共用一个值。
@@ -255,22 +282,14 @@ class StudentProfileEditor(QDialog):
             return None
         # ★ 性别可留空：老档没有性别时，用户应当能只改姓名（#386 返工项）。
         gender = str(self.gender_combo.currentData() or "").strip()
-        birth = self.birth_edit.text().strip()
-        if birth:
-            parsed = None
-            if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", birth):
-                try:
-                    parsed = date.fromisoformat(birth)
-                except ValueError:
-                    parsed = None
-            if parsed is None:
-                QMessageBox.warning(
-                    self, "出生日期格式不对", "出生日期格式应为 YYYY-MM-DD，或留空。"
-                )
-                return None
-            if parsed > date.today():
+        chosen_birth = self.birth_edit.date()
+        if chosen_birth == BIRTH_EMPTY_DATE:
+            birth = ""
+        else:
+            if chosen_birth > QDate.currentDate():  # 控件已限上限，这里仍是防线
                 QMessageBox.warning(self, "出生日期不对", "出生日期不能晚于今天。")
                 return None
+            birth = chosen_birth.toString("yyyy-MM-dd")
         age = int(self.age_spin.value())
         return {
             "name": name,

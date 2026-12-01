@@ -74,6 +74,7 @@ from ui.pages.profile_page import (  # noqa: E402
     ProfilePage,
     build_chat_system_prompt,
     build_student_json,
+    chat_history_file,
     moral_text,
     read_side_text,
     store_archive,
@@ -113,6 +114,8 @@ class _FakeEngine:
         self.error = error
         self.loaded = False
         self.seen_prompt = ""
+        self.seen_args: tuple[Any, ...] = ()
+        self.seen_kwargs: dict[str, Any] = {}
 
     def load(self) -> bool:
         self.loaded = True
@@ -120,6 +123,8 @@ class _FakeEngine:
 
     def stream(self, prompt: str, *args: Any, **kwargs: Any):
         self.seen_prompt = str(prompt)
+        self.seen_args = tuple(args)
+        self.seen_kwargs = dict(kwargs)
         if self.error is not None:
             raise self.error
         for piece in self.chunks:
@@ -461,7 +466,15 @@ def test_system_prompt_keeps_the_template_wording_verbatim() -> None:
     )
     assert prompt.startswith("当前任务是协助辅导员与一名学生进行谈话。我是朝夕助手")
     assert "只回答最后一条辅导员消息，禁止复述对话记录或用户问题" in prompt
-    assert prompt.endswith("请根据这些数据提供谈话建议、侧写分析或评语润色。")
+    assert "请根据这些数据提供谈话建议、侧写分析或评语润色。" in prompt
+    # P：五段式「具体建议」要求（黑板 v18 §7.1/§7.2）
+    assert "先用一句话给出结论或判断" in prompt
+    assert "3 到 5 条可执行步骤" in prompt
+    assert "谁来做" in prompt and "时间节点" in prompt
+    assert "1 到 2 段可直接使用的沟通话术" in prompt
+    assert "列出需要核实的材料或数据" in prompt
+    assert "说明风险与注意事项" in prompt
+    assert "点名上面的具体课程、成绩或缺口" in prompt    # 依据真实数据点名，不许笼统
     assert "**" not in prompt and "`" not in prompt        # §24：界面文案零 Markdown
 
 
@@ -535,6 +548,57 @@ def test_streaming_chunks_are_appended_in_order(
     assert "你：" + "".join(ANSWER_CHUNKS) in shown
     assert engine.loaded is True
     assert "最近成绩怎么样？" in engine.seen_prompt
+
+
+def test_policy_context_is_retrieved_lexically_at_send_time(
+    page: ProfilePage, vault: CryptoStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P：主线程链路用 semantic=False 取制度目录 + 摘录，且 max_tokens=768。"""
+    archive = _seed(vault)
+    engine = _FakeEngine()
+    _plug_engine(page, engine, monkeypatch)
+    _show(page, archive)
+    calls: list[dict[str, Any]] = []
+
+    def fake_policy(_store, username, query, *, limit=4, semantic=True):
+        calls.append({
+            "username": username, "query": query,
+            "limit": limit, "semantic": semantic,
+        })
+        return (
+            "【本机制度库目录】\n"
+            "《学业预警管理办法》（教务处 · 2025-2026）每学期复核。\n"
+            "【与问题相关的制度摘录】\n"
+            "[1] 《学业预警管理办法》第 3 条\n每学期复核一次。\n"
+            "【使用要求】\n摘录仅作内部依据。"
+        )
+
+    monkeypatch.setattr("ui.pages.profile_page.build_policy_prompt", fake_policy)
+    assert page.send_chat("学业预警怎么处理？") is True
+    assert calls == [{
+        "username": USER, "query": "学业预警怎么处理？",
+        "limit": 4, "semantic": False,
+    }]
+    assert "【本机制度库目录】" in engine.seen_prompt
+    assert "【与问题相关的制度摘录】" in engine.seen_prompt
+    assert "《学业预警管理办法》" in engine.seen_prompt
+    # 学生真实成绩事实与五段式要求都在提示词里
+    assert MATH[0] in engine.seen_prompt
+    assert "3 到 5 条可执行步骤" in engine.seen_prompt
+    # _PageChatWorker 以位置参数传 (max_tokens, temperature)
+    assert engine.seen_args[0] == 768
+    assert engine.seen_args[1] == 0.7
+
+
+def test_chat_history_path_is_shared_with_grounded_dialog(
+    page: ProfilePage, vault: CryptoStore
+) -> None:
+    """档案页与学生详情「AI 学业辅导」必须拼出同一个加密文件路径。"""
+    archive = _seed(vault)
+    _show(page, archive)
+    expected = chat_history_file(STUDENT_ID, KEY)
+    assert page._chat_file(KEY) == expected
+    assert expected == f"{CHAT_HISTORY_DIR}{CHAT_HISTORY_PREFIX}{STUDENT_ID}{CHAT_HISTORY_SUFFIX}"
 
 
 def test_a_finished_turn_is_written_to_the_encrypted_history(

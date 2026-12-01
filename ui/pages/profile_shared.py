@@ -120,11 +120,26 @@ DELETE_TERM_PROMPT_TEXT = "该学期已无成绩，是否同时删除学期记�
 NO_MORAL_TEXT = "未录入"
 
 #: AI 辅导页的任务说明模板。``{学生JSON}`` 由
-#: :func:`build_student_json` 的结果逐字替换进去 —— **一个字都不许改**。
+#: :func:`build_student_json` 的结果逐字替换进去。
+#: ★ 五段式「具体建议」要求与 :mod:`ui.grounded_chat_dialog` 共用同一套口径：
+#:   结论 → 3-5 条可执行步骤（做什么 / 谁来做 / 时间节点）→ 1-2 段沟通话术 →
+#:   待核实材料 → 风险与注意事项；必须引用制度标题，不得照抄原文，未命中先说明依据不足。
 CHAT_SYSTEM_PROMPT_TEMPLATE = (
     f"当前任务是协助辅导员与一名学生进行谈话。{IDENTITY_PROMPT}"
     "以下是该学生的数据：{学生JSON}。"
     "请根据这些数据提供谈话建议、侧写分析或评语润色。"
+    "\n\n作答要求（必须逐条满足）：\n"
+    "1. 先用一句话给出结论或判断。\n"
+    "2. 给出 3 到 5 条可执行步骤，每条写清做什么、谁来做、时间节点。\n"
+    "3. 给出 1 到 2 段可直接使用的沟通话术。\n"
+    "4. 列出需要核实的材料或数据。\n"
+    "5. 说明风险与注意事项。\n"
+    "必须引用本机制度标题（例如“依据《XX管理办法》”），但不要照搬、摘抄或直接罗列制度原文条目；"
+    "本机制度库未检索到直接条款时，先明确说明依据不足，再给常规做法。\n"
+    "涉及学业分析时，必须点名上面的具体课程、成绩或缺口（例如“高等数学 72 分”），"
+    "不得只写“成绩不理想”这类笼统说法；"
+    "禁止空泛套话（例如“加强沟通”“继续努力”单独成条），"
+    "不得臆测未提供的成绩、日期、联系人或条款；不要输出 Markdown 记号。"
 )
 
 #: 谈话记录落在用户目录下的哪个子目录（任务书 2 指定的
@@ -150,6 +165,12 @@ CHAT_CONTEXT_TURNS = 12
 
 #: 提示词的字符上限（双保险：一轮很长时按字符再裁一次）。
 CHAT_MAX_PROMPT_CHARS = 4000
+
+#: 谈话记录最多保留的轮数（用户与助手各算一条，超出从最旧的丢）。
+CHAT_HISTORY_MAX_TURNS = 400
+
+#: 拼进系统提示词的制度文本字符上限 —— **先裁制度、再裁历史**。
+CHAT_POLICY_MAX_CHARS = 2400
 
 #: 生成时的停止串：模型一旦开始"扮演辅导员"就停。
 CHAT_STOP_WORDS = STOP_WORDS
@@ -208,9 +229,17 @@ def build_student_json(student_id: Any, name: Any, class_name: Any, grades: Any,
     return json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
 
-def build_chat_system_prompt(student_json: str) -> str:
-    """把学生 JSON 逐字塞进系统提示词模板。"""
-    return CHAT_SYSTEM_PROMPT_TEMPLATE.replace("{学生JSON}", student_json)
+def build_chat_system_prompt(student_json: str, policy_text: str = "") -> str:
+    """把学生 JSON 逐字塞进系统提示词模板，可选追加本机制度上下文。
+
+    ``policy_text`` 来自 :func:`core.knowledge.build_policy_prompt`（主线程链路
+    必须传 ``semantic=False``，零 ONNX）；为空时保持模板原文，不改变既有调用。
+    """
+    prompt = CHAT_SYSTEM_PROMPT_TEMPLATE.replace("{学生JSON}", student_json)
+    extra = str(policy_text or "").strip()
+    if extra:
+        prompt = f"{prompt}\n\n{extra}"
+    return prompt
 
 
 def store_archive(store: Any, username: str, archive: Any) -> bool:
@@ -258,6 +287,96 @@ def build_chat_prompt(system_prompt: str, turns: Any) -> str:
     lines.append("请用中文、分点回答，不要输出 Markdown 记号。")
     lines.append("你：")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 谈话记录：档案页「AI 辅导」与学生详情「AI 学业辅导」**共用同一份**
+# ---------------------------------------------------------------------------
+
+def clock_now() -> str:
+    """谈话记录上那个时间戳（只要「几点几分」，记录本身按天开）。"""
+    from datetime import datetime
+
+    return datetime.now().strftime("%H:%M")
+
+
+def chat_history_file(student_id: str, key: str = "") -> str:
+    """``cache/chat_history_<学号>.json.enc``（没有学号才退回归档键）。
+
+    ★ 两个入口必须拼出**同一个路径**，否则"学生在档案页说过的话，详情页看不到"。
+    """
+    name = str(student_id or "").strip() or str(key or "").strip()
+    return f"{CHAT_HISTORY_DIR}{CHAT_HISTORY_PREFIX}{safe_student_file(name)}{CHAT_HISTORY_SUFFIX}"
+
+
+def normalize_chat_turns(payload: Any) -> list[dict[str, str]]:
+    """把磁盘载荷里的 ``turns`` 收成 ``{role, text, time}`` 列表（坏行直接跳过）。"""
+    if not isinstance(payload, dict):
+        return []
+    turns = payload.get("turns")
+    if not isinstance(turns, list):
+        return []
+    cleaned: list[dict[str, str]] = []
+    for turn in turns:
+        if not isinstance(turn, dict):
+            continue
+        text = str(turn.get("text") or "").strip()
+        if not text:
+            continue
+        role = (CHAT_ROLE_ASSISTANT if str(turn.get("role") or "") == CHAT_ROLE_ASSISTANT
+                else CHAT_ROLE_USER)
+        cleaned.append({
+            "role": role,
+            "text": text,
+            "time": str(turn.get("time") or ""),
+        })
+    return cleaned
+
+
+def load_chat_history(store: Any, username: str, student_id: str,
+                      key: str = "") -> list[dict[str, str]]:
+    """从加密库读回这名学生的谈话记录；读不到就是空表，**绝不打断对话**。"""
+    if not username or not (student_id or key):
+        return []
+    try:
+        payload = load_user_json(
+            store, username, chat_history_file(student_id, key), None
+        )
+    except Exception:  # noqa: BLE001 - 便利数据，读不出来就当没有
+        logger.exception("读谈话记录失败（%s）", student_id or key)
+        return []
+    return normalize_chat_turns(payload)
+
+
+def save_chat_history(store: Any, username: str, student_id: str,
+                      turns: Iterable[dict[str, Any]], key: str = "") -> bool:
+    """把谈话记录加密落盘；返回"真的写下去了没有"。"""
+    if not username or not (student_id or key):
+        return False
+    rows = [dict(turn) for turn in (turns or ()) if isinstance(turn, dict)]
+    try:
+        save_user_json(
+            store, username, chat_history_file(student_id, key),
+            {"schema": CHAT_HISTORY_SCHEMA, "turns": rows[-CHAT_HISTORY_MAX_TURNS:]},
+        )
+    except Exception:  # noqa: BLE001 - 存不下不该打断谈话
+        logger.exception("写谈话记录失败（%s）", student_id or key)
+        return False
+    return True
+
+
+def append_chat_turn(turns: list[dict[str, str]], role: str, text: str,
+                     *, limit: int = CHAT_HISTORY_MAX_TURNS) -> dict[str, str]:
+    """追加一条谈话记录并裁到 ``limit`` 条；返回刚追加的那条。"""
+    turn = {
+        "role": CHAT_ROLE_ASSISTANT if str(role) == CHAT_ROLE_ASSISTANT else CHAT_ROLE_USER,
+        "text": str(text or ""),
+        "time": clock_now(),
+    }
+    turns.append(turn)
+    if limit > 0 and len(turns) > limit:
+        del turns[:-limit]
+    return turn
 
 
 def format_score(score: Any) -> str:

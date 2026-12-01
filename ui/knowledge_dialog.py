@@ -5,7 +5,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import (
-    QComboBox, QDateEdit, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLineEdit,
+    QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLineEdit,
     QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QSplitter, QVBoxLayout, QWidget,
 )
 
@@ -14,6 +14,7 @@ from core.knowledge import (
     KnowledgeLibrary, policy_context, validate_metadata, validate_scope,
 )
 from core.workbench_models import installed
+from ui.widgets.date_input import ThemedDateEdit
 from ui.workbench_widgets import TaskDialog, button, fields, label
 
 
@@ -24,7 +25,7 @@ class _OptionalDate(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         self.mode = QComboBox()
         self.mode.addItems((empty, "指定日期"))
-        self.calendar = QDateEdit(QDate.currentDate())
+        self.calendar = ThemedDateEdit(QDate.currentDate())
         self.calendar.setCalendarPopup(True)
         self.calendar.setDisplayFormat("yyyy-MM-dd")
         self.calendar.lineEdit().setReadOnly(True)

@@ -1,13 +1,15 @@
-"""任务 F · 党员发展页真实名单、阶段维护与学生列表标识回归测试。
+"""任务 L · 党员发展页：阶段分页导航、班级分组批量表格与光晕徽章回归测试。
 
 覆盖：
-* 五阶段统计卡顺序 = ``core.party.PARTY_STAGES``，人数来自学生主档；
-* 点击统计卡筛选名单，再点恢复全部；
-* 选中学生设置 / 清除阶段写回主档，并发出 ``roster_changed``；
-* 成长档案名单的党员阶段标识（红底金字）与共享呼吸时钟接线；
-* 界面不含 Markdown 记号 / emoji / 「激活」，不挂 QGraphicsOpacityEffect；
-* 阶段名单只经 ``core.party`` 读写；学生主档仅经 ``StudentStore`` 取候选，
-  未标记学生可由下拉纳入阶段，且改阶段不清空已有阶段备注。
+* 六个导航 Tab（``全部名册`` + 五阶段）顺序、人数徽标与分页切换；
+* 全部名册包含未标记学生；阶段页只显示该阶段学生，空阶段给中文空状态；
+* 表格按班级分组、分组头行不可选且不参与批量；
+* 批量保存 / 批量清除写回学生主档，发出 ``roster_changed``，计数刷新；
+* 未选学生 / 未选学年 / 非团员未选日期 / 未来日期四道界面校验；
+* 单行选中回填批量栏，改阶段不清空已有备注；
+* 阶段列红底金字徽章（真实 QSS 像素级对照）、共享低频时钟、零 QGraphicsOpacityEffect；
+* 界面文案无 Markdown / emoji /「激活」；``party_page.py`` 不硬编码色值、不直连存储实现；
+* 主窗切页 / 最大化 / 悬停零抖动。
 
 ★ 全部 offscreen 运行，临时加密库只落在 ``tmp_path``；所有模态框被桩掉。
 """
@@ -23,12 +25,11 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QDate, QPoint, Qt
+from PySide6.QtGui import QColor, QFontMetrics
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import (
     QApplication,
-    QComboBox,
     QGraphicsOpacityEffect,
     QLabel,
     QMessageBox,
@@ -59,8 +60,17 @@ from ui.main_window import (
 from ui.materials import RevealHighlightFilter
 from ui.pages import PartyPage
 from ui.pages import party_page as party_module
-from ui.pages.party_page import PARTY_EMPTY_HINT
+from ui.pages.party_page import (
+    ALL_STAGE_KEY,
+    ALL_STAGE_LABEL,
+    COLUMN_TITLES,
+    PARTY_EMPTY_HINT,
+    PARTY_STAGE_EMPTY_HINT,
+    STAGE_COLUMN,
+    _PartyStageCellDelegate,
+)
 from ui.tokens import COLOR_PARTY_BADGE_BG, COLOR_PARTY_BADGE_TEXT
+from ui.widgets.date_input import ThemedDateEdit
 
 USER = "合成党员账号"
 PASSWORD = "Synthetic-party-ui-202!"
@@ -112,6 +122,28 @@ def _seed_roster(store: CryptoStore) -> StudentStore:
     set_party_stage(store, USER, "30002", "入党积极分子")
     set_party_stage(store, USER, "30003", "中共党员")
     return roster
+
+
+def _open_page(qapp, store, size=(1180, 900)) -> PartyPage:
+    page = PartyPage(store)
+    page.resize(*size)
+    page.show()
+    page.set_user(USER)
+    qapp.processEvents()
+    return page
+
+
+def _data_row_index(page: PartyPage, page_index: int, sid: str) -> int:
+    table = page.stage_pages[page_index].table
+    roster = page.stage_pages[page_index]
+    for row in range(table.rowCount()):
+        if roster.row_sid(row) == sid:
+            return row
+    raise AssertionError(f"第 {page_index} 页表格里没有学号 {sid}")
+
+
+def _data_rows(roster) -> int:
+    return sum(1 for row in range(roster.table.rowCount()) if roster.row_sid(row))
 
 
 def _count_near_colors(
@@ -167,22 +199,9 @@ def _count_color_in_image(image, hex_color: str, *, tolerance: int = 18) -> int:
     return hits
 
 
-def _prepare_styled_party_page(qapp, store) -> tuple[PartyPage, QTableWidget]:
-    """真实套用 ui/styles.qss 的党员发展页 —— D1 只在 QSS 生效时复现。"""
-    qss_path = Path("ui/styles.qss")
-    qapp.setStyleSheet(qss_path.read_text(encoding="utf-8"))
-    page = PartyPage(store)
-    page.resize(1180, 1200)
-    page.show()
-    page.set_user(USER)
-    qapp.processEvents()
-    table = page.findChild(QTableWidget, "PartyRosterTable")
-    assert table is not None
-    table.scrollToItem(table.item(0, 3))
-    qapp.processEvents()
-    return page, table
-
-
+# --------------------------------------------------------------------------- #
+# 基础导航与分页
+# --------------------------------------------------------------------------- #
 def test_nav_items_party_position_symbol_and_derived_indices():
     keys = [key for key, _label in NAV_ITEMS]
     assert keys.index("party") == keys.index("archive") + 1
@@ -202,69 +221,344 @@ def test_nav_items_party_position_symbol_and_derived_indices():
     assert ACCOUNT_PAGE_INDEX == keys.index("account")
 
 
-def test_party_page_uses_core_roster_and_filters(qapp, store):
+def test_party_page_stage_tabs_pages_and_counts(qapp, store):
     _seed_roster(store)
-    page = PartyPage(store)
-    page.resize(1040, 760)
-    page.show()
-    page.set_user(USER)
-    qapp.processEvents()
+    page = _open_page(qapp, store)
     try:
-        # 1. 五阶段顺序与 core.party 完全一致
-        assert tuple(card.stage_title for card in page.stage_cards) == PARTY_STAGES
-        assert len(page.stage_cards) == 5
-        assert [card.count for card in page.stage_cards] == [1, 1, 0, 0, 1]
+        # 1. 六个 Tab：全部名册 + 五阶段，顺序与 core.party 一致
+        assert tuple(tab.text() for tab in page.stage_tabs) == (ALL_STAGE_LABEL, *PARTY_STAGES)
+        assert len(page.stage_pages) == 6
+        assert [tab.count for tab in page.stage_tabs] == [4, 1, 1, 0, 0, 1]
+        assert page.active_stage == ALL_STAGE_KEY
+        assert page._stack.currentWidget() is page.stage_pages[0]  # noqa: SLF001
 
-        # 2. 名单只显示已标记学生（3 人）
-        table = page.findChild(QTableWidget, "PartyRosterTable")
-        assert table is not None
-        assert table.columnCount() == 5
-        assert [table.horizontalHeaderItem(i).text() for i in range(5)] == [
-            "学号", "姓名", "班级", "阶段", "更新时间",
-        ]
-        assert table.rowCount() == 3
-        assert page.findChild(QLabel, "PartyEmptyHint").isHidden()
+        # 2. 全部名册：四人都在（含未标记），表格按班级分组
+        all_page = page.stage_pages[0]
+        assert [row.sid for row in all_page.rows] == ["30001", "30002", "30003", "30004"]
+        assert _data_rows(all_page) == 4
+        assert all_page.table.rowCount() == 4 + 2, "两个班级各应有一个分组头行"
+        assert all_page.row_sid(0) is None, "第一行应是分组头"
+        assert all_page.table.item(0, 0).text().endswith("2 人")
+        header_flags = all_page.table.item(0, 0).flags()
+        assert not (header_flags & Qt.ItemFlag.ItemIsSelectable)
+        assert _data_rows(all_page) == len(page.members)
+        assert page._since_edit.minimumWidth() >= 150, (  # noqa: SLF001
+            "确立日期控件太窄会把 2025-04-18 的末位数字压到日历按钮下面"
+        )
+        # 与生日共用同一个主题日期控件（QSS 清空下拉区 + 自绘箭头）
+        assert isinstance(page._since_edit, ThemedDateEdit)  # noqa: SLF001
+        assert page._since_edit.calendarPopup() is True  # noqa: SLF001
 
-        # 3. 阶段列红底金字（颜色全部来自 ui.tokens）
-        stage_cell = table.item(0, 3)
-        assert stage_cell.background().color() == QColor(COLOR_PARTY_BADGE_BG)
-        assert stage_cell.foreground().color() == QColor(COLOR_PARTY_BADGE_TEXT)
-        assert stage_cell.font().bold()
+        # 3. 列头来自唯一真源 COLUMN_TITLES
+        assert [all_page.table.horizontalHeaderItem(i).text() for i in range(len(COLUMN_TITLES))] == list(
+            COLUMN_TITLES
+        )
+        assert all_page.table.verticalHeader().defaultSectionSize() >= 34
+        badge_font = all_page.table.font()
+        badge_font.setBold(True)
+        assert (
+            all_page.table.columnWidth(STAGE_COLUMN)
+            >= QFontMetrics(badge_font).horizontalAdvance("入党积极分子") + 30
+        ), "阶段列宽不足以容纳最长阶段名"
 
-        # 4. 点击「团员」卡筛选，再点一次恢复全部
-        center = page.stage_cards[0].rect().center()
-        QTest.mouseClick(page.stage_cards[0], Qt.MouseButton.LeftButton, pos=center)
+        # 4. 点击「团员」Tab：只显示该阶段学生，独占一页
+        QTest.mouseClick(page.stage_tabs[1], Qt.MouseButton.LeftButton)
         qapp.processEvents()
         assert page.active_stage == "团员"
-        assert page.stage_cards[0].active
-        assert table.rowCount() == 1
-        QTest.mouseClick(page.stage_cards[0], Qt.MouseButton.LeftButton, pos=center)
-        qapp.processEvents()
-        assert page.active_stage == ""
-        assert table.rowCount() == 3
+        assert page.stage_tabs[1].isChecked()
+        assert page._stack.currentWidget() is page.stage_pages[1]  # noqa: SLF001
+        assert [row.sid for row in page.stage_pages[1].rows] == ["30001"]
+        assert _data_rows(page.stage_pages[1]) == 1
 
-        # 5. 选中学生 → 保存阶段写回主档，并发出 roster_changed
+        # 5. 空阶段页：中文空状态，表格隐藏
+        QTest.mouseClick(page.stage_tabs[3], Qt.MouseButton.LeftButton)
+        qapp.processEvents()
+        empty_page = page.stage_pages[3]
+        assert page.active_stage == PARTY_STAGES[2]
+        assert empty_page.empty.isVisible()
+        assert empty_page.table.isHidden()
+        assert PARTY_STAGE_EMPTY_HINT.format(stage=PARTY_STAGES[2]) in empty_page.empty.text()
+
+        # 6. 回到全部名册
+        QTest.mouseClick(page.stage_tabs[0], Qt.MouseButton.LeftButton)
+        qapp.processEvents()
+        assert page.active_stage == ALL_STAGE_KEY
+        assert [row.sid for row in page.members] == ["30001", "30002", "30003", "30004"]
+    finally:
+        page.close()
+        page.deleteLater()
+        qapp.processEvents()
+
+
+def test_party_page_empty_state_and_unauthenticated(qapp, store):
+    page = PartyPage(store)
+    page.resize(900, 700)
+    page.show()
+    qapp.processEvents()
+    try:
+        empty = page.stage_pages[0].empty
+        assert PARTY_EMPTY_HINT in empty.text()
+        assert not empty.isHidden()
+        assert all(tab.count == 0 for tab in page.stage_tabs)
+        assert page.members == ()
+
+        page.set_user("")
+        assert page.members == ()
+        assert page.stage_pages[0].table.rowCount() == 0
+    finally:
+        page.close()
+        page.deleteLater()
+        qapp.processEvents()
+
+
+# --------------------------------------------------------------------------- #
+# 批量选择与写回
+# --------------------------------------------------------------------------- #
+def test_party_page_select_all_skips_group_headers(qapp, store):
+    _seed_roster(store)
+    page = _open_page(qapp, store)
+    try:
+        page._select_all_button.click()  # noqa: SLF001
+        qapp.processEvents()
+        selected = page.stage_pages[0].selected_sids()
+        assert selected == ["30001", "30002", "30003", "30004"]
+        assert page._selection_note.text() == "已选 4 人"  # noqa: SLF001
+
+        page._clear_selection_button.click()  # noqa: SLF001
+        qapp.processEvents()
+        assert page.stage_pages[0].selected_sids() == []
+        assert page._selection_note.text() == "已选 0 人"  # noqa: SLF001
+    finally:
+        page.close()
+        page.deleteLater()
+        qapp.processEvents()
+
+
+def test_party_page_batch_save_writes_stage_year_date(qapp, store):
+    _seed_roster(store)
+    page = _open_page(qapp, store)
+    try:
+        page._select_all_button.click()  # noqa: SLF001
+        qapp.processEvents()
+        year_index = page._year_select.findData("2025-2026")  # noqa: SLF001
+        assert year_index >= 0
+        page._year_select.setCurrentIndex(year_index)  # noqa: SLF001
+        page._stage_select.setCurrentText("预备党员")  # noqa: SLF001
+        page._since_edit.setDate(QDate(2025, 5, 4))  # noqa: SLF001
+        page._note_edit.setText("统一发展")  # noqa: SLF001
+
         spy = QSignalSpy(page.roster_changed)
-        page._select_sid("30001")  # noqa: SLF001 - 验证选中流程
-        assert page._save_button.isEnabled()  # noqa: SLF001
-        combo = page.findChild(QComboBox, "PartyStageSelect")
-        assert combo is not None
-        combo.setCurrentText("发展对象")
         page._save_button.click()  # noqa: SLF001
         qapp.processEvents()
-        assert spy.count() == 1
-        assert StudentStore(store=store, username=USER).get("30001")["party_stage"] == "发展对象"
-        assert [card.count for card in page.stage_cards] == [0, 1, 1, 0, 1]
 
-        # 6. 清除标记：确认后主档空串，名单移除
-        page._select_sid("30003")  # noqa: SLF001
+        assert spy.count() == 1
+        roster = StudentStore(store=store, username=USER)
+        for sid in ("30001", "30002", "30003", "30004"):
+            record = roster.get(sid)
+            assert record["party_stage"] == "预备党员"
+            assert record["party_year"] == "2025-2026"
+            assert record["party_since"] == "2025-05-04"
+            assert record["party_note"] == "统一发展"
+        counts = {tab.text(): tab.count for tab in page.stage_tabs}
+        assert counts["预备党员"] == 4
+        assert counts[ALL_STAGE_LABEL] == 4
+        assert "已保存" in page._status.text()  # noqa: SLF001
+    finally:
+        page.close()
+        page.deleteLater()
+        qapp.processEvents()
+
+
+def test_party_page_batch_validation(qapp, store, message_spy):
+    _seed_roster(store)
+    page = _open_page(qapp, store)
+    roster = StudentStore(store=store, username=USER)
+    try:
+        # 未选学生 → 中文提示，不写库
+        page._save_button.click()  # noqa: SLF001
+        qapp.processEvents()
+        assert any("请先在当前页选中" in text for _title, text in message_spy)
+
+        # 选了学生但没选学年
+        page._select_all_button.click()  # noqa: SLF001
+        qapp.processEvents()
+        page._save_button.click()  # noqa: SLF001
+        qapp.processEvents()
+        assert any("请选择学年度" in text for _title, text in message_spy)
+        assert roster.get("30001")["party_stage"] == "团员"
+
+        # 选了学年，非团员没选日期
+        year_index = page._year_select.findData("2025-2026")  # noqa: SLF001
+        page._year_select.setCurrentIndex(year_index)  # noqa: SLF001
+        page._stage_select.setCurrentText("发展对象")  # noqa: SLF001
+        page._save_button.click()  # noqa: SLF001
+        qapp.processEvents()
+        assert any("请选择正式确立日期" in text for _title, text in message_spy)
+        assert roster.get("30001")["party_stage"] == "团员"
+
+        # 未来日期：控件上限被放宽时，界面防线仍拦住
+        page._since_edit.setMaximumDate(QDate(2100, 1, 1))  # noqa: SLF001
+        page._since_edit.setDate(QDate(2099, 1, 1))  # noqa: SLF001
+        page._save_button.click()  # noqa: SLF001
+        qapp.processEvents()
+        assert any("不能晚于今天" in text for _title, text in message_spy)
+        assert roster.get("30001")["party_stage"] == "团员"
+    finally:
+        page.close()
+        page.deleteLater()
+        qapp.processEvents()
+
+
+def test_party_page_batch_clear(qapp, store):
+    _seed_roster(store)
+    page = _open_page(qapp, store)
+    try:
+        page.stage_pages[0].select_sids({"30003"})
+        qapp.processEvents()
+        spy = QSignalSpy(page.roster_changed)
         page._clear_button.click()  # noqa: SLF001
         qapp.processEvents()
-        assert spy.count() == 2
-        assert StudentStore(store=store, username=USER).get("30003")["party_stage"] == ""
-        assert table.rowCount() == 2
 
-        # 7. 红线文案 / 无 emoji / 无 Markdown
+        assert spy.count() == 1
+        record = StudentStore(store=store, username=USER).get("30003")
+        assert record["party_stage"] == ""
+        assert record["party_year"] == ""
+        assert record["party_since"] == ""
+        assert record["party_note"] == ""
+        counts = {tab.text(): tab.count for tab in page.stage_tabs}
+        assert counts["中共党员"] == 0
+        assert counts[ALL_STAGE_LABEL] == 4
+        assert "已清除" in page._status.text()  # noqa: SLF001
+    finally:
+        page.close()
+        page.deleteLater()
+        qapp.processEvents()
+
+
+def test_party_page_single_row_backfill_keeps_existing_note(qapp, store):
+    """单行选中要把现有阶段信息回填批量栏；改阶段不得静默清空备注 / 学年 / 日期。"""
+    _seed_roster(store)
+    StudentStore(store=store, username=USER).update(
+        "30001", party_note="联系人王老师", party_year="2025-2026", party_since="2025-03-01"
+    )
+    page = _open_page(qapp, store)
+    try:
+        row = _data_row_index(page, 0, "30001")
+        table = page.stage_pages[0].table
+        table.scrollToItem(table.item(row, 0))
+        qapp.processEvents()
+        rect = table.visualItemRect(table.item(row, 0))
+        QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=rect.center())
+        qapp.processEvents()
+
+        assert page.stage_pages[0].selected_sids() == ["30001"]
+        assert page._stage_select.currentText() == "团员"  # noqa: SLF001
+        assert page._year_select.currentData() == "2025-2026"  # noqa: SLF001
+        assert page._since_edit.date() == QDate(2025, 3, 1)  # noqa: SLF001
+        assert page._note_edit.text() == "联系人王老师"  # noqa: SLF001
+
+        page._stage_select.setCurrentText("发展对象")  # noqa: SLF001
+        page._save_button.click()  # noqa: SLF001
+        qapp.processEvents()
+        record = StudentStore(store=store, username=USER).get("30001")
+        assert record["party_stage"] == "发展对象"
+        assert record["party_note"] == "联系人王老师"
+        assert record["party_year"] == "2025-2026"
+        assert record["party_since"] == "2025-03-01"
+
+        # 单页只有 1 人时「全选本页」也要回填，否则空字段会静默覆盖
+        page.stage_tabs[3].click()  # 发展对象
+        qapp.processEvents()
+        page._select_all_button.click()  # noqa: SLF001
+        qapp.processEvents()
+        assert page.stage_pages[3].selected_sids() == ["30001"]
+        assert page._note_edit.text() == "联系人王老师"  # noqa: SLF001
+        assert page._year_select.currentData() == "2025-2026"  # noqa: SLF001
+        assert page._since_edit.date() == QDate(2025, 3, 1)  # noqa: SLF001
+    finally:
+        page.close()
+        page.deleteLater()
+        qapp.processEvents()
+
+
+# --------------------------------------------------------------------------- #
+# 徽章像素与动效
+# --------------------------------------------------------------------------- #
+def test_party_stage_column_paints_red_gold_pixels(qapp, store):
+    """真实 QSS 下阶段列必须是深红底 + 浅金字胶囊徽章（D1 像素级回归）。
+
+    对照组先卸掉本列 delegate —— 那正是 D1 的现场（QSS 的 QTableWidget::item
+    吞掉 item 背景刷子），断言红底像素为 0，证明本用例真的能测到该缺陷。
+    """
+    _seed_roster(store)
+    prev_qss = qapp.styleSheet()
+    qss_path = Path("ui/styles.qss")
+    qapp.setStyleSheet(qss_path.read_text(encoding="utf-8"))
+    page = _open_page(qapp, store, size=(1180, 1000))
+    roster = page.stage_pages[0]
+    table = roster.table
+    try:
+        row = _data_row_index(page, 0, "30003")  # 中共党员
+        table.scrollToItem(table.item(row, STAGE_COLUMN))
+        qapp.processEvents()
+        rect = table.visualItemRect(table.item(row, STAGE_COLUMN))
+        assert rect.width() > 0 and rect.height() > 0
+
+        # delegate 接线 + 共享呼吸时钟已订阅
+        assert isinstance(table.itemDelegateForColumn(STAGE_COLUMN), _PartyStageCellDelegate)
+        assert roster.ticker.bound
+
+        # 1. 对照组：无 delegate → 无红底（D1 复现）
+        table.setItemDelegateForColumn(STAGE_COLUMN, QStyledItemDelegate(table))
+        qapp.processEvents()
+        control = table.viewport().grab().toImage()
+        control_counts, control_total = _count_near_colors(
+            control, rect, {"bg": COLOR_PARTY_BADGE_BG, "white": "#FFFFFF"}
+        )
+        assert control_total > 100
+        assert control_counts["bg"] == 0, (
+            "对照组（无阶段列 delegate）不应出现红底，否则用例测不到 D1"
+        )
+
+        # 2. 恢复 delegate → 红底胶囊 + 金字存在
+        table.setItemDelegateForColumn(STAGE_COLUMN, roster._stage_delegate)  # noqa: SLF001
+        qapp.processEvents()
+        image = table.viewport().grab().toImage()
+        counts, total = _count_near_colors(
+            image,
+            rect,
+            {
+                "bg": COLOR_PARTY_BADGE_BG,
+                "text": COLOR_PARTY_BADGE_TEXT,
+                "white": "#FFFFFF",
+            },
+        )
+        assert total > 100
+        assert counts["bg"] > 150, f"阶段列没有画出红底胶囊：{counts} / {total}"
+        assert counts["bg"] / total > 0.12, f"阶段列红底占比不足：{counts} / {total}"
+        assert counts["text"] > 0, f"阶段列没有浅金字：{counts}"
+        assert counts["white"] / total < 0.9, f"阶段列仍是白底主导：{counts} / {total}"
+
+        # 3. 未标记学生（阶段列为空）不得出现党员红底
+        unmarked_row = _data_row_index(page, 0, "30004")
+        table.scrollToItem(table.item(unmarked_row, STAGE_COLUMN))
+        qapp.processEvents()
+        unmarked_rect = table.visualItemRect(table.item(unmarked_row, STAGE_COLUMN))
+        counts_unmarked, _ = _count_near_colors(
+            table.viewport().grab().toImage(), unmarked_rect, {"bg": COLOR_PARTY_BADGE_BG}
+        )
+        assert counts_unmarked["bg"] == 0
+    finally:
+        page.close()
+        page.deleteLater()
+        qapp.setStyleSheet(prev_qss)
+        qapp.processEvents()
+
+
+def test_party_page_has_no_graphics_effect_and_clean_text(qapp, store):
+    _seed_roster(store)
+    page = _open_page(qapp, store)
+    try:
         texts: list[str] = []
         for widget in [page, *page.findChildren(QWidget)]:
             if isinstance(widget, (QLabel, QPushButton)):
@@ -278,7 +572,6 @@ def test_party_page_uses_core_roster_and_filters(qapp, store):
         assert "**" not in joined and "__" not in joined and "`" not in joined
         assert not _has_emoji(joined)
 
-        # 8. 零 QGraphicsOpacityEffect
         assert all(
             not isinstance(w.graphicsEffect(), QGraphicsOpacityEffect)
             for w in [page, *page.findChildren(QWidget)]
@@ -289,86 +582,9 @@ def test_party_page_uses_core_roster_and_filters(qapp, store):
         qapp.processEvents()
 
 
-def test_party_page_empty_state_and_unauthenticated(qapp, store):
-    page = PartyPage(store)
-    page.resize(900, 700)
-    page.show()
-    qapp.processEvents()
-    try:
-        empty = page.findChild(QLabel, "PartyEmptyHint")
-        assert empty is not None
-        assert PARTY_EMPTY_HINT in empty.text()
-        assert not empty.isHidden()
-        assert all(card.count == 0 for card in page.stage_cards)
-
-        page.set_user("")
-        assert page.members == ()
-        assert page.findChild(QTableWidget, "PartyRosterTable").rowCount() == 0
-    finally:
-        page.close()
-        page.deleteLater()
-        qapp.processEvents()
-
-
-def test_party_page_admits_unmarked_student_from_master(qapp, store):
-    """未标记学生不在名单表里，必须能通过「学生主档」下拉纳入阶段。"""
-    _seed_roster(store)
-    page = PartyPage(store)
-    page.resize(1040, 760)
-    page.show()
-    page.set_user(USER)
-    qapp.processEvents()
-    try:
-        picker = page.findChild(QComboBox, "PartyStudentPicker")
-        assert picker is not None
-        index = picker.findData("30004")
-        assert index >= 0, "学生主档候选里应包含未标记学生"
-        picker.setCurrentIndex(index)
-        qapp.processEvents()
-        assert page._save_button.isEnabled()  # noqa: SLF001
-        assert not page._clear_button.isEnabled()  # noqa: SLF001 - 未标记无从清除
-
-        spy = QSignalSpy(page.roster_changed)
-        page._stage_select.setCurrentText("预备党员")  # noqa: SLF001
-        page._save_button.click()  # noqa: SLF001
-        qapp.processEvents()
-        assert spy.count() == 1
-        assert (
-            StudentStore(store=store, username=USER).get("30004")["party_stage"]
-            == "预备党员"
-        )
-        assert page.findChild(QTableWidget, "PartyRosterTable").rowCount() == 4
-        assert [card.count for card in page.stage_cards] == [1, 1, 0, 1, 1]
-        assert page._clear_button.isEnabled()  # noqa: SLF001 - 已标记可清除
-    finally:
-        page.close()
-        page.deleteLater()
-        qapp.processEvents()
-
-
-def test_party_page_save_keeps_existing_party_note(qapp, store):
-    """改阶段不能把已有的阶段备注静默清空。"""
-    _seed_roster(store)
-    StudentStore(store=store, username=USER).update("30001", party_note="联系人王老师")
-    page = PartyPage(store)
-    page.resize(1040, 760)
-    page.show()
-    page.set_user(USER)
-    qapp.processEvents()
-    try:
-        page._select_sid("30001")  # noqa: SLF001
-        page._stage_select.setCurrentText("发展对象")  # noqa: SLF001
-        page._save_button.click()  # noqa: SLF001
-        qapp.processEvents()
-        record = StudentStore(store=store, username=USER).get("30001")
-        assert record["party_stage"] == "发展对象"
-        assert record["party_note"] == "联系人王老师"
-    finally:
-        page.close()
-        page.deleteLater()
-        qapp.processEvents()
-
-
+# --------------------------------------------------------------------------- #
+# 成长档案名单的党员徽章（真实名单联动）
+# --------------------------------------------------------------------------- #
 def test_archive_roster_marks_party_stage_with_breathing_badge(qapp, store, tmp_path):
     """成长档案名单：名单内学生显示党员阶段徽章并订阅共享呼吸时钟。"""
     from core.archival import Archive, StudentArchive, archive_key
@@ -420,76 +636,12 @@ def test_archive_roster_marks_party_stage_with_breathing_badge(qapp, store, tmp_
         # 量像素：列表 viewport 里必须出现红底金字徽章的红底
         pixmap = page._list.viewport().grab()  # noqa: SLF001
         image = pixmap.toImage()
-        reds = 0
-        for y in range(0, min(image.height(), 240), 2):
-            for x in range(0, image.width(), 2):
-                color = image.pixelColor(x, y)
-                if (
-                    abs(color.red() - int(COLOR_PARTY_BADGE_BG[1:3], 16)) <= 18
-                    and abs(color.green() - int(COLOR_PARTY_BADGE_BG[3:5], 16)) <= 18
-                    and abs(color.blue() - int(COLOR_PARTY_BADGE_BG[5:7], 16)) <= 18
-                ):
-                    reds += 1
-        assert reds > 0, "档案名单没有画出红底金字阶段徽章"
+        assert _count_color_in_image(image, COLOR_PARTY_BADGE_BG) > 0, (
+            "档案名单没有画出红底金字阶段徽章"
+        )
     finally:
         page.close()
         page.deleteLater()
-        qapp.processEvents()
-
-
-def test_party_stage_column_paints_red_gold_pixels(qapp, store):
-    """D1 像素级回归：真实 QSS 下阶段列必须是深红底 + 浅金字。
-
-    对照组先卸掉本列 delegate —— 那正是 D1 的现场（QSS 的 QTableWidget::item
-    吞掉 item 背景刷子），断言红底像素为 0，证明本用例真的能测到该缺陷。
-    """
-    _seed_roster(store)
-    prev_qss = qapp.styleSheet()
-    page, table = _prepare_styled_party_page(qapp, store)
-    try:
-        item = table.item(0, 3)
-        assert item is not None and item.text()
-        rect = table.visualItemRect(item)
-        assert rect.width() > 0 and rect.height() > 0
-
-        # 1. 对照组：无 delegate → 白底（D1 复现）
-        delegate = page._stage_delegate  # noqa: SLF001 - 验证本列 delegate 接线
-        table.setItemDelegateForColumn(3, QStyledItemDelegate(table))
-        qapp.processEvents()
-        control = table.viewport().grab().toImage()
-        control_counts, control_total = _count_near_colors(
-            control, rect, {"bg": COLOR_PARTY_BADGE_BG, "white": "#FFFFFF"}
-        )
-        assert control_total > 100
-        assert control_counts["bg"] == 0, (
-            "对照组（无阶段列 delegate）不应出现红底，否则用例测不到 D1"
-        )
-
-        # 2. 恢复 delegate → 深红底主导、浅金字存在、白底基本消失
-        table.setItemDelegateForColumn(3, delegate)
-        qapp.processEvents()
-        image = table.viewport().grab().toImage()
-        counts, total = _count_near_colors(
-            image,
-            rect,
-            {
-                "bg": COLOR_PARTY_BADGE_BG,
-                "text": COLOR_PARTY_BADGE_TEXT,
-                "white": "#FFFFFF",
-            },
-        )
-        assert total > 100
-        assert counts["bg"] / total > 0.5, f"阶段列红底占比不足：{counts} / {total}"
-        assert counts["text"] > 0, f"阶段列没有浅金字：{counts}"
-        assert counts["white"] / total < 0.05, f"阶段列仍是白底主导：{counts} / {total}"
-
-        # 3. item 的语义角色仍保留（数据侧不回归）
-        assert item.background().color() == QColor(COLOR_PARTY_BADGE_BG)
-        assert item.foreground().color() == QColor(COLOR_PARTY_BADGE_TEXT)
-    finally:
-        page.close()
-        page.deleteLater()
-        qapp.setStyleSheet(prev_qss)
         qapp.processEvents()
 
 
@@ -531,12 +683,15 @@ def test_archive_unmarked_student_has_zero_party_red(qapp, store):
         qapp.processEvents()
 
 
+# --------------------------------------------------------------------------- #
+# 静态规则
+# --------------------------------------------------------------------------- #
 def test_party_page_static_source_rules():
     source = Path(inspect.getsourcefile(party_module)).read_text(encoding="utf-8")
     tree = ast.parse(source)
 
     # 阶段名单只允许经 core.party 读写；学生主档仅可经 core.database.StudentStore
-    # 读取候选（否则未标记学生永远进不了名单）。存储实现 / 网络一律禁止。
+    # 读取（否则未标记学生永远进不了名单）。存储实现 / 网络一律禁止。
     forbidden_prefixes = (
         "core.crypto_store",
         "core.user_store",
@@ -554,11 +709,32 @@ def test_party_page_static_source_rules():
             assert not node.module.startswith(forbidden_prefixes), f"党员发展页禁止导入 {node.module}"
 
     assert "from core.party import" in source
-    assert "load_party_roster" in source and "party_counts" in source
+    for symbol in (
+        "set_party_stage_bulk",
+        "clear_party_stage_bulk",
+        "party_counts",
+        "party_year_options",
+    ):
+        assert symbol in source, f"党员发展页必须复用 core.party 的 {symbol}"
     assert "StudentStore" in source, "未标记学生必须能从学生主档选出来"
+    assert "from ui.widgets.party_badge import" in source
+    assert "PartyGlowTicker" in source
+    # 文档字符串里会提到「不挂 QGraphicsOpacityEffect」是规矩，不算违规；
+    # 这里只看真实代码引用（Name / Attribute），命中即 FAIL。
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == "QGraphicsOpacityEffect":
+            raise AssertionError("党员发展页不许引用 QGraphicsOpacityEffect")
+        if isinstance(node, ast.Attribute) and node.attr in (
+            "graphicsEffect",
+            "setGraphicsEffect",
+        ):
+            raise AssertionError(f"党员发展页不许调用 {node.attr}")
     assert re.findall(r"#[0-9A-Fa-f]{6}\b", source) == [], "party_page.py 不应硬编码色值，请从 ui.tokens 读取"
 
 
+# --------------------------------------------------------------------------- #
+# 主窗联动：切页 / 最大化 / 悬停零抖动
+# --------------------------------------------------------------------------- #
 def test_main_window_nav_party_page_switch_maximize_and_hover_zero_jitter(qapp, tmp_path):
     qss_path = Path("ui/styles.qss")
     prev_qss = qapp.styleSheet()
@@ -614,7 +790,7 @@ def test_main_window_nav_party_page_switch_maximize_and_hover_zero_jitter(qapp, 
                     )
             return snap
 
-        targets: list[QWidget] = [*win._nav_buttons, *win.party_page.stage_cards]
+        targets: list[QWidget] = [*win._nav_buttons, *win.party_page.stage_tabs]
         roster_panel = win.party_page.findChild(QWidget, "PartyRosterPanel")
         if roster_panel is not None:
             targets.append(roster_panel)

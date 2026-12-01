@@ -66,6 +66,7 @@ from core.archival import SEMESTER_ORDER, merge_records, partition, semester_ran
 from core.calculator import CalculationScope, weighted_average
 from core.crypto_store import CryptoError, CryptoStore
 from core.database import GradeHistoryDB, ProfileStore
+from core.knowledge import build_policy_prompt
 from core.student_deletion import purge_student
 from core.scholarship import list_classes, list_moral_scopes, load_moral, save_moral
 from core.user_store import ROSTER_WRITE_LOCK
@@ -89,10 +90,15 @@ from ui.pages.profile_shared import (
     CHAT_HISTORY_SCHEMA,
     CHAT_HISTORY_SUFFIX,
     CHAT_MAX_PROMPT_CHARS,
+    CHAT_POLICY_MAX_CHARS,
     CHAT_ROLE_ASSISTANT,
     CHAT_ROLE_USER,
     CHAT_STOP_WORDS,
     CHAT_SYSTEM_PROMPT_TEMPLATE,
+    append_chat_turn,
+    chat_history_file,
+    load_chat_history,
+    save_chat_history,
     DELETE_CONFIRM_TEXT,
     DELETE_TERM_PROMPT_TEXT,
     GRADE_TREE_COLUMNS,
@@ -459,13 +465,6 @@ def _load_chat_worker() -> Any:
         logger.exception("加载 ui.chat_dialog 失败")
         raise InferenceUnavailable(f"谈话界面模块没装上：{exc}") from exc
     return chat_dialog
-
-
-def _clock_now() -> str:
-    """谈话记录上那个时间戳（只要"几点几分"，不要日期 —— 记录本身按天开）。"""
-    from datetime import datetime
-
-    return datetime.now().strftime("%H:%M")
 
 
 class _SideWorker(QThread):
@@ -3061,65 +3060,27 @@ class ProfilePage(QWidget):
         ★ 文件名用**学号**（AGENTS §9）：``key`` 是 ``sid:<hash>`` 形状的归档键，
           拿它当文件名人类认不出来；没有学号（比如只有姓名的老数据）才退回 key。
         """
-        name = self._chat_student_id or key
-        return (f"{CHAT_HISTORY_DIR}{CHAT_HISTORY_PREFIX}"
-                f"{safe_student_file(name)}{CHAT_HISTORY_SUFFIX}")
+        return chat_history_file(self._chat_student_id, key)
 
     def _load_chat_history(self) -> None:
-        """从加密库读回这名学生的谈话记录（读不到就是空表，不报错）。"""
-        self._chat_history = []
-        if not self._username or not self._chat_key:
-            return
-        try:
-            from core.user_store import load_user_json
+        """从加密库读回这名学生的谈话记录（读不到就是空表，不报错）。
 
-            payload = load_user_json(
-                self._store, self._username, self._chat_file(self._chat_key), None
-            )
-        except Exception:  # noqa: BLE001 - 便利数据，读不出来就当没有
-            logger.exception("读谈话记录失败（%s）", self._chat_key)
-            return
-        if not isinstance(payload, dict):
-            return
-        turns = payload.get("turns")
-        if not isinstance(turns, list):
-            return
-        for turn in turns:
-            if not isinstance(turn, dict):
-                continue
-            text = str(turn.get("text") or "").strip()
-            if not text:
-                continue
-            role = (CHAT_ROLE_ASSISTANT if str(turn.get("role") or "") == CHAT_ROLE_ASSISTANT
-                    else CHAT_ROLE_USER)
-            self._chat_history.append({
-                "role": role,
-                "text": text,
-                "time": str(turn.get("time") or ""),
-            })
+        ★ 读写都走 :mod:`ui.pages.profile_shared` 的共享 helper ——
+          学生详情「AI 学业辅导」用的是同一份文件，两处逻辑不许各写一遍。
+        """
+        self._chat_history = load_chat_history(
+            self._store, self._username, self._chat_student_id, self._chat_key
+        )
 
     def _save_chat_history(self) -> bool:
         """把谈话记录加密落盘。返回"真的写下去了没有"。"""
-        if not self._username or not self._chat_key:
-            return False
-        try:
-            from core.user_store import save_user_json
-
-            save_user_json(
-                self._store, self._username, self._chat_file(self._chat_key),
-                {"schema": CHAT_HISTORY_SCHEMA, "turns": self._chat_history},
-            )
-        except Exception:  # noqa: BLE001 - 存不下不该打断谈话
-            logger.exception("写谈话记录失败（%s）", self._chat_key)
-            return False
-        return True
+        return save_chat_history(
+            self._store, self._username, self._chat_student_id,
+            self._chat_history, self._chat_key,
+        )
 
     def _remember_chat(self, role: str, text: str) -> None:
-        self._chat_history.append({
-            "role": role,
-            "text": text,
-            "time": _clock_now(),
-        })
+        append_chat_turn(self._chat_history, role, text)
 
     def _render_chat_history(self) -> None:
         """把记录画进双边磨砂玻璃气泡区（**纯文本，不带任何 Markdown 记号**）。"""
@@ -3273,8 +3234,21 @@ class ProfilePage(QWidget):
         # ★ 开始生成前立即摆出 AI 气泡 + 头像与「思考中」占位。
         #   说话人沿用原有「你：」前缀，历史序列化格式（toPlainText）保持不变。
         self._chat_view.begin_thinking(speaker="你")
+        system_prompt = self._chat_system_prompt or ""
+        # 制度上下文只在本轮拼装：主线程必须 semantic=False（零 ONNX），
+        # 并先按字符上限裁制度，再由 build_chat_prompt 裁历史。
+        try:
+            policy = build_policy_prompt(
+                self._store, self._username, text, semantic=False, limit=4
+            )
+        except Exception:  # noqa: BLE001 - 制度库坏了也不该挡住谈话
+            logger.exception("检索本机制度库失败")
+            policy = ""
+        policy = str(policy or "").strip()[:CHAT_POLICY_MAX_CHARS]
+        if policy:
+            system_prompt = f"{system_prompt}\n\n{policy}"
         prompt = role_preamble(self._store, self._username) + build_chat_prompt(
-            self._chat_system_prompt or "", self._chat_history
+            system_prompt, self._chat_history
         )
 
         self._chat_answer = ""
@@ -3287,7 +3261,9 @@ class ProfilePage(QWidget):
         self._set_chat_enabled(False)
 
         # ui 层补「\n你：」：提示词以「你：」收尾，模型很容易接着再写一遍
-        worker = _PageChatWorker(engine, prompt, stop=CHAT_STOP_WORDS + ("\n你：", "\n你:"))
+        worker = _PageChatWorker(
+            engine, prompt, max_tokens=768, stop=CHAT_STOP_WORDS + ("\n你：", "\n你:")
+        )
         worker.chunk.connect(self._on_chat_chunk)
         worker.failed.connect(self._on_chat_failed)
         worker.done.connect(self._on_chat_finished)

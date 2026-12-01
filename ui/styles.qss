@@ -335,7 +335,7 @@ QPushButton#RowAction {
 QPushButton#RowAction:hover { background: #DBEAFE; }
 
 /* --------------------------------------------------------------- 输入控件 */
-QLineEdit, QComboBox, QSpinBox {
+QLineEdit, QComboBox, QSpinBox, QDateEdit, QDateTimeEdit {
     background: #FFFFFF;
     border: 1px solid #CBD5E1;
     border-radius: 8px;
@@ -343,38 +343,65 @@ QLineEdit, QComboBox, QSpinBox {
     selection-background-color: #3B82F6;
     selection-color: #FFFFFF;
 }
-QSpinBox {
+QSpinBox, QDateEdit, QDateTimeEdit {
     padding: 5px 24px 5px 10px;
 }
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus {
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDateEdit:focus, QDateTimeEdit:focus {
     border: 1px solid #3B82F6;
 }
-QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {
+QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled,
+QDateEdit:disabled, QDateTimeEdit:disabled {
     background: #F1F5F9;
     color: #94A3B8;
     border: 1px solid #E2E8F0;
 }
-QSpinBox::up-button, QSpinBox::down-button {
+QSpinBox::up-button, QSpinBox::down-button,
+QDateEdit::up-button, QDateEdit::down-button,
+QDateTimeEdit::up-button, QDateTimeEdit::down-button {
     subcontrol-origin: border;
     width: 20px;
     border-left: 1px solid #E2E8F0;
     background: #F8FAFC;
 }
-QSpinBox::up-button {
+QSpinBox::up-button, QDateEdit::up-button, QDateTimeEdit::up-button {
     subcontrol-position: top right;
     border-top-right-radius: 7px;
     border-bottom: 1px solid #E2E8F0;
 }
-QSpinBox::down-button {
+QSpinBox::down-button, QDateEdit::down-button, QDateTimeEdit::down-button {
     subcontrol-position: bottom right;
     border-bottom-right-radius: 7px;
 }
-QSpinBox::up-button:hover, QSpinBox::down-button:hover {
+QSpinBox::up-button:hover, QSpinBox::down-button:hover,
+QDateEdit::up-button:hover, QDateEdit::down-button:hover,
+QDateTimeEdit::up-button:hover, QDateTimeEdit::down-button:hover {
     background: #EFF6FF;
 }
-QSpinBox::up-button:pressed, QSpinBox::down-button:pressed {
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed,
+QDateEdit::up-button:pressed, QDateEdit::down-button:pressed,
+QDateTimeEdit::up-button:pressed, QDateTimeEdit::down-button:pressed {
     background: #DBEAFE;
 }
+/* ★ 日期控件的日历下拉按钮：Qt 原生会画一个带立体边的系统按钮，
+   右边 / 下边多出一圈深灰直角，和晨雾圆角描边打架。这里把下拉区
+   清成透明，箭头由 ui/widgets/date_input.py 的 ThemedDateEdit /
+   ThemedDateTimeEdit 自绘 —— QSS 的 border 三角在日期控件上会渲染成
+   实心方块，不能用（150% DPI 实测）。width 必须与
+   CALENDAR_ARROW_WIDTH 一致。 */
+QDateEdit::drop-down, QDateTimeEdit::drop-down {
+    subcontrol-origin: border;
+    subcontrol-position: center right;
+    width: 24px;
+    border: none;
+    background: transparent;
+}
+QDateEdit::drop-down:hover, QDateTimeEdit::drop-down:hover {
+    background: #EFF6FF;
+    border-top-right-radius: 7px;
+    border-bottom-right-radius: 7px;
+}
+/* ★ 箭头只给 QSpinBox 画：日期控件挂 QSS 三角会渲染成实心方块，
+   箭头改由上面的自绘控件负责。 */
 QSpinBox::up-arrow {
     width: 0;
     height: 0;
@@ -409,9 +436,76 @@ QComboBox::drop-down {
 QComboBox QAbstractItemView {
     background: #FFFFFF;
     border: 1px solid #CBD5E1;
+    border-radius: 8px;
+    padding: 4px;
     selection-background-color: #EFF6FF;
     selection-color: #1D4ED8;
     outline: none;
+}
+QComboBox QAbstractItemView::item {
+    min-height: 24px;
+    padding: 4px 8px;
+    border-radius: 6px;
+}
+
+/* --------------------------------------------------------------- 日期弹出日历 */
+QCalendarWidget {
+    background: #FFFFFF;
+    border: 1px solid #CBD5E1;
+    border-radius: 10px;
+}
+QCalendarWidget QWidget#qt_calendar_navigationbar {
+    background: #EFF6FF;
+    border-top-left-radius: 9px;
+    border-top-right-radius: 9px;
+}
+QCalendarWidget QToolButton {
+    background: transparent;
+    color: #1D4ED8;
+    border: none;
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-weight: 700;
+}
+QCalendarWidget QToolButton:hover {
+    background: #DBEAFE;
+}
+QCalendarWidget QToolButton:pressed {
+    background: #BFDBFE;
+}
+QCalendarWidget QToolButton::menu-indicator {
+    image: none;
+}
+QCalendarWidget QMenu {
+    background: #FFFFFF;
+    border: 1px solid #CBD5E1;
+    border-radius: 8px;
+}
+QCalendarWidget QSpinBox {
+    padding: 2px 20px 2px 6px;
+}
+QCalendarWidget QAbstractItemView:enabled {
+    background: #FFFFFF;
+    color: #334155;
+    selection-background-color: #3B82F6;
+    selection-color: #FFFFFF;
+    outline: none;
+}
+QCalendarWidget QAbstractItemView:disabled {
+    color: #CBD5E1;
+}
+/* ★ 全局表格规则的 6px 单元格内边距会把日历内部表格的行撑高，
+   弹窗只有约 188px 高，星期表头和第一周会被直接挤出可视区
+   （真实 Windows 平台 + 150% DPI 实测整行空白）。日历内部视图必须清零。 */
+QCalendarWidget QTableView {
+    background: #FFFFFF;
+    border: none;
+    border-radius: 0;
+    gridline-color: transparent;
+}
+QCalendarWidget QTableView::item {
+    padding: 0;
+    border: none;
 }
 
 /* 复选框指示器不在此处用无图规则覆写，避免遮蔽对勾；主窗通过
