@@ -126,9 +126,36 @@
 | `release/朝夕工作台-2.0.2.exe` | `0c54b67a0562170af4d2d3cd17b6f70adbe8f2c2fcc699f76c07a7a62be90b95` |
 | `release/朝夕工作台-2.0.2-安装向导.exe` | `c7b97ff8d8fc608ae44d3c9f56a8be2f0448d2a46bfaa3752e346b6bf3b6f730` |
 
+> **时效说明**：本表是 11-30 的 #29 验收包，`0c54b67a…` 与 `c7b97ff8…` 已被 12-01 的重打包取代并**作废**；现行值见下文「2026-12-01 同版本号维护重打包（human #687）」。引用前先确认是哪一次构建，别把两个同号不同字节的包混为一谈。
+
 - `dist/transcript-lens.exe` 与 `release/朝夕工作台-2.0.2.exe` 为**同一字节**，上表与两个 `.sha256` 文件及 `release/release_notes_v2.0.2.md` 的校验表三方一致。
 - 版本仍为 `2.0.2`，`core/migrator.py` 未新增迁移跳；封板四文件 sha256 与 `main.FROZEN_FILE_SHA256` 逐字节吻合。
 - 冻结 exe 启动日志为 `frozen=True · v2.0.2`，`--selfcheck` 与 `--bootcheck` 均通过。
 - D1 阶段列最终像素回归（150% DPI 真窗口，带对照组）：红 2776/3528（78.7%）、金 354、白 2；卸掉 delegate 时红底归零。
 - 安装验证：全新安装、同版覆盖均成功；1.9.9 旧档迁移生成 `backup_v1.9.9_20261130_223017`（含 `app.salt` / `session.enc` / `u_*` / `users.json`），迁移后现库 `__vault_version__="2.0.2"`，成绩与档案密文留存。
 - **2026-11-30 已发布**：源码与在线清单已推送 GitHub / Gitee；GitHub 发行版 `v2.0.2` 的附件 `zhaoxi-workbench-2.0.2.exe` 与 `zhaoxi-workbench-2.0.2-setup.exe` 已上传，公开直链流式下载核对的字节数与 SHA-256 与上表一致。原「本地验收包、未对外发布」口径到此结束。
+
+### 维护迭代（human #602）
+
+版本仍为 2.0.2，未重新上传发行版。2026-12-01 已按 human #687 重新打包并替换本地 `release/` 产物；GitHub 发行版与在线更新清单仍对应 2026-11-30 已发布构建。
+
+- `core/knowledge.py` 与学生 AI 界面先检索本机有效制度，再组织结论、步骤、沟通话术、材料和风险。找不到直接条款时提示依据不足。
+- `ui/grounded_chat_dialog.py` 与 `ui/pages/profile_shared.py` 启用按学号加密留存。重新打开学生资料和成长档案的 AI 界面都可看到该学生的历史。
+- `core/party.py`、`core/database.py` 与 `ui/pages/party_page.py` 支持按班级查看、按阶段分页、批量保存及清除。支持学年度和确立日期，圆角红金徽章带呼吸光晕。
+- `ui/pages/student_details.py`、`ui/widgets/date_input.py`、`ui/styles.qss` 将生日改为可清空的下拉日历，并为共享日期控件使用品牌色箭头与统一的圆角边框。
+- 全量 1251 项分 11 批通过，源码自检与启动检查均通过。150% DPI 核验 8 个导航页、6 个阶段 Tab 和两处 AI 历史入口。294 个鼠标扫描点无几何位移。日期控件修订后 44 项专项通过，源码自检复过。生日和确立日期均未检出深灰系统边框像素，点击箭头可弹出日历。截图和日志见 `%TEMP%/tl_v202_q_task43/`，AI 界面使用合成回复验证。
+
+### 2026-12-01 同版本号维护重打包（human #687）
+
+- **构建**：`build_exe.ps1 -Target release` 源码自检 `RESULT: ALL OK`，打包后 DLL 一致性校验通过；`build_installer.ps1` 用 Inno Setup 编译成功（`Successful compile`）。
+- **exe 验证**：新 `dist/transcript-lens.exe` 直接执行 `--selfcheck` 得 `RESULT: ALL OK`（RC=0），`--bootcheck` 得 `BOOTCHECK: ALL OK`（RC=0，主窗 `isVisible`、`opacity=1.000`）。注：计划任务上下文运行单文件 exe 会以 -1 退出且不写报告，用旧发布包做对照组同样复现，属本机单文件解包上下文限制，与本次构建无关；直接执行正常。
+- **产物与哈希**：
+
+| 产物 | 字节数 | SHA-256 |
+| --- | --- | --- |
+| `dist/transcript-lens.exe` | 168,445,835 | `5158603d0a06438f7979213a8568db694ab61be8c94c9445aa2589ce325276a2` |
+| `release/朝夕工作台-2.0.2.exe` | 168,445,835 | `5158603d0a06438f7979213a8568db694ab61be8c94c9445aa2589ce325276a2` |
+| `release/朝夕工作台-2.0.2-安装向导.exe` | 169,287,852 | `afc7c5ff330da63d6fd09c2a18b58b2d1ef141bf142da371fd0e51f3c9104496` |
+
+- `dist/transcript-lens.exe` 与 `release/朝夕工作台-2.0.2.exe` 逐字节一致；两个 `.sha256` 文件、上表与 `release/release_notes_v2.0.2.md` 校验表三方一致。
+- 已按 §40 清理 `release/` 旧版单文件产物，仅保留当前版本；`update/manifest.json` 未改动，在线更新仍指向 2026-11-30 已发布附件。
