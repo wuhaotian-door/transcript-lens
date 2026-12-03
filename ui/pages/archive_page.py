@@ -318,6 +318,7 @@ class ArchivePage(QWidget):
     interview_requested = Signal(str)
     import_requested = Signal()
     archives_changed = Signal()
+    vault_state_changed = Signal()
 
     def __init__(self, store: CryptoStore | None = None,
                  parent: QWidget | None = None) -> None:
@@ -363,6 +364,7 @@ class ArchivePage(QWidget):
         unlocked = bool(self.vault is not None and self.vault.unlocked)
         if unlocked != self._psych_vault_unlocked:
             self.refresh_psych_states()
+            self.vault_state_changed.emit()
 
     # -- 党员发展阶段（唯一真源：core.party） ------------------------------
     def _party_phase(self) -> float:
@@ -1620,6 +1622,7 @@ class ArchivePage(QWidget):
                     return
                 if not unlock(self, self.vault):
                     return
+                self._check_psych_vault_state()
                 try:
                     self.vault.move_student(old_sid, new_sid)
                 except Exception as error:

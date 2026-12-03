@@ -6,7 +6,9 @@ from typing import Any
 
 from core import applog
 from core.archival import archive_key
-from core.crypto_store import CryptoError, CryptoStore, _atomic_write_bytes, app_salt_path, load_encrypted
+from core.crypto_store import (
+    CryptoError, CryptoStore, _atomic_write_bytes, app_salt_path, load_encrypted, save_encrypted,
+)
 from core.database import (
     ARCHIVE_PAYLOAD_FILE,
     CHAT_CACHE_DIR,
@@ -21,6 +23,7 @@ from core.database import (
     _user_dir,
     safe_student_file,
 )
+from core.lottery import _stage_lottery_purge
 from core.sensitive_vault import sensitive_filename
 from core.user_store import ROSTER_WRITE_LOCK, list_user_json, save_user_json
 
@@ -164,6 +167,8 @@ def _purge_student(
         term_dir = base / "semester_side" / safe_id
         copies = account_directories(store, StudentStore(store=store, username=username).uid)
         for copy in copies:
+            if lottery := _stage_lottery_purge(store, copy, {f"sid:{sid}"}):
+                changes.append(lottery)
             photo_record = copy / sensitive_filename(sid)
             if not photo_record.resolve().is_relative_to(copy.resolve()) or photo_record.is_symlink():
                 raise CryptoError("学生资料路径有重定向。")
@@ -198,8 +203,10 @@ def _commit_deletion(store, username, base, changes, control) -> bool:
         for path, before, payload in changes:
             if payload is None:
                 path.unlink()
-            else:
+            elif path.is_relative_to(base):
                 save_user_json(store, username, path.relative_to(base).as_posix(), payload)
+            else:
+                save_encrypted(payload, path, root=store.root)
             applied.append((path, before))
     except Exception as error:
         rollback_error = None
@@ -304,6 +311,10 @@ def _purge_class(store, username, name, control) -> tuple[bool, tuple[str, ...]]
     retained_members = owned & shared
     keys = purged | {f"sid:{sid}" for sid in purged}
     archive_keys = {archive_key(key) for key in keys} | keys
+    copies = account_directories(store, StudentStore(store=store, username=username).uid)
+    for copy in copies:
+        if lottery := _stage_lottery_purge(store, copy, {f"sid:{sid}" for sid in purged}, class_name=name):
+            changes.append(lottery)
 
     def without_affected_rows(payload):
         rows = payload.get("students", {})
@@ -333,7 +344,6 @@ def _purge_class(store, username, name, control) -> tuple[bool, tuple[str, ...]]
         transform(GradeHistoryDB.filename, without_grades)
         for filename, field in ((ProfileStore.filename, "profiles"), ("intentions.json.enc", "intentions")):
             transform(filename, lambda p: {**p, field: _remove_keys(p.get(field, {}), keys)})
-        copies = account_directories(store, StudentStore(store=store, username=username).uid)
         for sid in purged:
             for copy in copies:
                 path = copy / sensitive_filename(sid)

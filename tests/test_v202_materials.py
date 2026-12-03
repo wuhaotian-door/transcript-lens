@@ -528,6 +528,7 @@ def test_all_workbench_pages_use_premium_materials_and_breathing_indicators(
         ("archive", window.archive_page),
         ("student_overview", window.archive_page._overview_page),  # noqa: SLF001
         ("mentor", window.mentor_page),
+        ("lottery", window.lottery_page),
         ("model_center", window.model_center_page),
         ("settings", window.settings_page),
         ("account", window.account_page),

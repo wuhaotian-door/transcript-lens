@@ -312,6 +312,7 @@ class StudentDetails(QWidget):
     back = Signal()
     model_center = Signal()
     psych_state_changed = Signal(str)
+    vault_state_changed = Signal()
     #: 姓名/性别/出生日期等基本资料保存后发出（带学号），供主窗刷新名单
     profile_changed = Signal(str)
 
@@ -323,6 +324,7 @@ class StudentDetails(QWidget):
         self._student_row: dict = {}
         self._term_count = 0
         self._showing = False
+        self._last_vault_unlocked = False
         self._shown_field = ""
         self._loading_summary = False
         self._last_saved_summary = ""
@@ -528,6 +530,7 @@ class StudentDetails(QWidget):
     def open_student(self, vault, sid: str) -> bool:
         self.forget()
         self.vault = vault
+        self._last_vault_unlocked = bool(vault is not None and vault.unlocked)
         row = StudentStore(store=self.store, username=vault.username).get(sid)
         if row is None:
             return False
@@ -643,16 +646,29 @@ class StudentDetails(QWidget):
         for hint in self.hints.values():
             hint.clear()
 
+    def _sync_vault_signal(self, *, emit_change: bool = True) -> None:
+        unlocked = bool(self.vault is not None and self.vault.unlocked)
+        changed = unlocked != self._last_vault_unlocked
+        self._last_vault_unlocked = unlocked
+        if changed and emit_change:
+            self.vault_state_changed.emit()
+
     def _toggle_lock(self):
         if self.vault and self.vault.unlocked:
             self.vault.lock()
             self._clear_sensitive()
+            self._sync_vault_signal(emit_change=False)
+            self.vault_state_changed.emit()
         elif unlock(self, self.vault):
             self.refresh()
+            self._sync_vault_signal(emit_change=False)
+            self.vault_state_changed.emit()
 
-    def check_lock(self):
-        if self._showing and (self.vault is None or not self.vault.unlocked):
+    def check_lock(self, *, emit_change: bool = True):
+        unlocked = bool(self.vault is not None and self.vault.unlocked)
+        if self._showing and not unlocked:
             self._clear_sensitive()
+        self._sync_vault_signal(emit_change=emit_change)
 
     def refresh(self):
         if not self.sid or not self.vault or not self.vault.unlocked:
@@ -744,6 +760,7 @@ class StudentDetails(QWidget):
     def _save_psych_state(self) -> None:
         if not self.sid or not unlock(self, self.vault):
             return
+        self._sync_vault_signal(emit_change=True)
         status = self._selected_psych_status()
         note = self.psych_note.text().strip()
         try:
@@ -765,6 +782,7 @@ class StudentDetails(QWidget):
         )
         dialog.exec()
         dialog.deleteLater()
+        self._sync_vault_signal(emit_change=True)
         if self.sid and self.vault is not None and self.vault.unlocked:
             self.refresh()
 
@@ -787,6 +805,7 @@ class StudentDetails(QWidget):
     def _show_photo(self):
         if not unlock(self, self.vault):
             return
+        self._sync_vault_signal(emit_change=True)
         photo = self._pixmap(self.vault.student(self.sid).get("photo"))
         if not photo.isNull():
             dialog = TaskDialog(self, "学生照片")
@@ -802,6 +821,7 @@ class StudentDetails(QWidget):
     def _change_photo(self):
         if not unlock(self, self.vault):
             return
+        self._sync_vault_signal(emit_change=True)
         filename, _ = QFileDialog.getOpenFileName(self, "选择学生照片", filter="图片 (*.jpg *.jpeg *.png *.webp *.bmp)")
         if not filename:
             return
@@ -823,6 +843,7 @@ class StudentDetails(QWidget):
         from ui.grounded_chat_dialog import GroundedChatDialog
 
         GroundedChatDialog(self, self.vault, self.sid, open_models=self.model_center.emit).exec()
+        self._sync_vault_signal(emit_change=True)
 
     def _reveal(self, field):
         self.hide_phone()
@@ -918,6 +939,7 @@ class StudentDetails(QWidget):
     def _show_summary_history(self):
         if not self.sid or not unlock(self, self.vault):
             return
+        self._sync_vault_signal(emit_change=True)
         history = list(self.vault.student(self.sid).get("summary_history") or [])
         if not history:
             QMessageBox.information(self, "历史版本", "暂无历史版本记录。")
@@ -1010,7 +1032,9 @@ class StudentDetails(QWidget):
                 return
 
     def _edit_record(self, entry):
-        if edit_interview(self, self.vault, self.sid, entry):
+        edited = edit_interview(self, self.vault, self.sid, entry)
+        self._sync_vault_signal(emit_change=True)
+        if edited:
             self.refresh()
 
     def _remove_interview(self):

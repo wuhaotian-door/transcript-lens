@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.crypto_store import CryptoError, CryptoStore, UnknownUserError
 from core.version import CURRENT_VERSION
 from ui.anim import apply_shadow, window_fade
 from ui.frameless import SHADOW_BLUR, SHADOW_MARGIN, apply_frameless
@@ -111,6 +112,27 @@ def date_text(now: datetime | None = None) -> str:
     )
 
 
+def _resolve_display_name(
+    username: str,
+    *,
+    display_name: str = "",
+    store: CryptoStore | None = None,
+    root: str | None = None,
+) -> str:
+    """解析欢迎页问候使用的展示名；未设置或未知用户时回退登录用户名。"""
+    explicit = (display_name or "").strip()
+    if explicit:
+        return explicit
+    user = (username or "").strip()
+    if not user:
+        return ""
+    try:
+        active_store = store if store is not None else CryptoStore(root)
+        return active_store.get_display_name(user)
+    except (UnknownUserError, CryptoError, OSError):
+        return user
+
+
 class WelcomeWindow(QWidget):
     """欢迎页。
 
@@ -124,6 +146,9 @@ class WelcomeWindow(QWidget):
         self,
         username: str,
         *,
+        display_name: str = "",
+        root: str | None = None,
+        store: CryptoStore | None = None,
         hold_ms: int = HOLD_MS,
         fade_ms: int = FADE_MS,
         now: datetime | None = None,
@@ -131,6 +156,12 @@ class WelcomeWindow(QWidget):
     ) -> None:
         super().__init__()
         self._username = username or ""
+        self._display_name = _resolve_display_name(
+            self._username,
+            display_name=display_name,
+            store=store,
+            root=root,
+        )
         self._hold_ms = hold_ms
         self._fade_ms = fade_ms
         #: 淡入结束、这一页**真的画在屏幕上**之后调一次（只调一次）。
@@ -156,7 +187,7 @@ class WelcomeWindow(QWidget):
         box.setSpacing(0)
 
         moment = now or datetime.now()
-        self._greeting = QLabel(greeting_text(self._username, moment))
+        self._greeting = QLabel(greeting_text(self._display_name, moment))
         self._greeting.setObjectName("WelcomeGreeting")
         self._greeting.setWordWrap(True)
         box.addWidget(self._greeting)
@@ -196,6 +227,17 @@ class WelcomeWindow(QWidget):
         box.addLayout(bottom)
 
     # ------------------------------------------------------------- 对外
+    @property
+    def display_name(self) -> str:
+        """当前欢迎页展示的用户名称。"""
+        return self._display_name
+
+    def set_display_name(self, display_name: str, now: datetime | None = None) -> None:
+        """刷新欢迎页问候语中的展示名称。"""
+        cleaned = (display_name or "").strip() or self._username
+        self._display_name = cleaned
+        self._greeting.setText(greeting_text(self._display_name, now or datetime.now()))
+
     @property
     def greeting(self) -> str:
         """自检用：屏幕上那行问候语。"""

@@ -26,6 +26,8 @@ __all__ = [
     "ExportResult",
     "anonymize_table",
     "export_anonymized_xlsx",
+    "export_deidentified_report",
+    "export_encrypted_archive",
     "export_plain_xlsx",
     "to_dataframe",
 ]
@@ -147,6 +149,21 @@ def export_anonymized_xlsx(
         path=target, rows=len(frame), columns=list(frame.columns),
         anonymized=True, notice=ANONYMIZED_NOTICE,
     )
+
+
+def export_encrypted_archive(destination, *, account_context, account_password, export_passphrase, **kwargs):
+    """设置页「一键导出全部数据」· 全量加密归档。实现见 :mod:`core.full_export`。"""
+    from core.full_export import export_encrypted_archive as run
+
+    return run(destination, account_context=account_context, account_password=account_password,
+               export_passphrase=export_passphrase, **kwargs)
+
+
+def export_deidentified_report(destination, *, account_context, **kwargs):
+    """设置页「一键导出全部数据」· 脱敏汇总报表。实现见 :mod:`core.full_export`。"""
+    from core.full_export import export_deidentified_report as run
+
+    return run(destination, account_context=account_context, **kwargs)
 
 
 def _write_notice_sheet(writer: pd.ExcelWriter, notice: str) -> None:

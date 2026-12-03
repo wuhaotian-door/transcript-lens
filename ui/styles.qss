@@ -335,7 +335,7 @@ QPushButton#RowAction {
 QPushButton#RowAction:hover { background: #DBEAFE; }
 
 /* --------------------------------------------------------------- 输入控件 */
-QLineEdit, QComboBox, QSpinBox, QDateEdit, QDateTimeEdit {
+QLineEdit, QComboBox, QSpinBox, QDateEdit, QTimeEdit, QDateTimeEdit {
     background: #FFFFFF;
     border: 1px solid #CBD5E1;
     border-radius: 8px;
@@ -343,42 +343,45 @@ QLineEdit, QComboBox, QSpinBox, QDateEdit, QDateTimeEdit {
     selection-background-color: #3B82F6;
     selection-color: #FFFFFF;
 }
-QSpinBox, QDateEdit, QDateTimeEdit {
+QSpinBox, QDateEdit, QTimeEdit, QDateTimeEdit {
     padding: 5px 24px 5px 10px;
 }
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDateEdit:focus, QDateTimeEdit:focus {
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDateEdit:focus, QTimeEdit:focus, QDateTimeEdit:focus {
     border: 1px solid #3B82F6;
 }
 QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled,
-QDateEdit:disabled, QDateTimeEdit:disabled {
+QDateEdit:disabled, QTimeEdit:disabled, QDateTimeEdit:disabled {
     background: #F1F5F9;
     color: #94A3B8;
     border: 1px solid #E2E8F0;
 }
 QSpinBox::up-button, QSpinBox::down-button,
 QDateEdit::up-button, QDateEdit::down-button,
+QTimeEdit::up-button, QTimeEdit::down-button,
 QDateTimeEdit::up-button, QDateTimeEdit::down-button {
     subcontrol-origin: border;
     width: 20px;
     border-left: 1px solid #E2E8F0;
     background: #F8FAFC;
 }
-QSpinBox::up-button, QDateEdit::up-button, QDateTimeEdit::up-button {
+QSpinBox::up-button, QDateEdit::up-button, QTimeEdit::up-button, QDateTimeEdit::up-button {
     subcontrol-position: top right;
     border-top-right-radius: 7px;
     border-bottom: 1px solid #E2E8F0;
 }
-QSpinBox::down-button, QDateEdit::down-button, QDateTimeEdit::down-button {
+QSpinBox::down-button, QDateEdit::down-button, QTimeEdit::down-button, QDateTimeEdit::down-button {
     subcontrol-position: bottom right;
     border-bottom-right-radius: 7px;
 }
 QSpinBox::up-button:hover, QSpinBox::down-button:hover,
 QDateEdit::up-button:hover, QDateEdit::down-button:hover,
+QTimeEdit::up-button:hover, QTimeEdit::down-button:hover,
 QDateTimeEdit::up-button:hover, QDateTimeEdit::down-button:hover {
     background: #EFF6FF;
 }
 QSpinBox::up-button:pressed, QSpinBox::down-button:pressed,
 QDateEdit::up-button:pressed, QDateEdit::down-button:pressed,
+QTimeEdit::up-button:pressed, QTimeEdit::down-button:pressed,
 QDateTimeEdit::up-button:pressed, QDateTimeEdit::down-button:pressed {
     background: #DBEAFE;
 }
@@ -402,24 +405,24 @@ QDateEdit::drop-down:hover, QDateTimeEdit::drop-down:hover {
 }
 /* ★ 箭头只给 QSpinBox 画：日期控件挂 QSS 三角会渲染成实心方块，
    箭头改由上面的自绘控件负责。 */
-QSpinBox::up-arrow {
+QSpinBox::up-arrow, QTimeEdit::up-arrow {
     width: 0;
     height: 0;
     border-left: 4px solid transparent;
     border-right: 4px solid transparent;
     border-bottom: 5px solid #475569;
 }
-QSpinBox::down-arrow {
+QSpinBox::down-arrow, QTimeEdit::down-arrow {
     width: 0;
     height: 0;
     border-left: 4px solid transparent;
     border-right: 4px solid transparent;
     border-top: 5px solid #475569;
 }
-QSpinBox::up-arrow:disabled {
+QSpinBox::up-arrow:disabled, QTimeEdit::up-arrow:disabled {
     border-bottom-color: #CBD5E1;
 }
-QSpinBox::down-arrow:disabled {
+QSpinBox::down-arrow:disabled, QTimeEdit::down-arrow:disabled {
     border-top-color: #CBD5E1;
 }
 QLabel#StudentPhotoBox {
@@ -1136,4 +1139,135 @@ QLabel#SidebarFooter {
 
 QPushButton#QuizChoice:checked {
     font-weight: 700;
+}
+
+/* ----------------------------------------------------------- 个人中心悬浮卡片 */
+QFrame#AccountInsetPanel {
+    background: #F8FBFF;
+    border: 1px solid #E2EBF5;
+    border-radius: 10px;
+}
+QFrame#AccountDivider {
+    background: #E2E8F0;
+    border: none;
+}
+QLabel#AccountDisplayName {
+    color: #0F172A;
+    font-size: 20px;
+    font-weight: 700;
+}
+QLabel#AccountStatusPill {
+    color: #15803D;
+    background: #ECFDF5;
+    border: 1px solid #A7F3D0;
+    border-radius: 10px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#AccountStatusPillMuted {
+    color: #64748B;
+    background: #F1F5F9;
+    border: 1px solid #CBD5E1;
+    border-radius: 10px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#AccountMetaKey {
+    color: #64748B;
+    font-size: 13px;
+}
+QLabel#AccountMetaVal {
+    color: #0F172A;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+/* --------------------------------------------------------------- 摇号选人页 */
+QFrame#LotteryInsetPanel {
+    background: #F8FBFF;
+    border: 1px solid #E2EBF5;
+    border-radius: 10px;
+}
+QFrame#LotteryWarningBanner {
+    background: #FFFBEB;
+    border: 1px solid #FDE68A;
+    border-radius: 8px;
+}
+QLabel#LotteryWarningText {
+    color: #92400E;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#LotteryWinnerName {
+    color: #0F172A;
+    font-size: 22px;
+    font-weight: 700;
+}
+QLabel#LotteryRoundPill {
+    color: #1D4ED8;
+    background: #EFF6FF;
+    border: 1px solid #BFDBFE;
+    border-radius: 10px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 700;
+}
+QLabel#LotteryEligiblePill {
+    color: #15803D;
+    background: #ECFDF5;
+    border: 1px solid #A7F3D0;
+    border-radius: 10px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+/* ----------------------------------------------------------- 工作台新布局补充 */
+QFrame#WorkbenchInsetPanel {
+    background: #F8FBFF;
+    border: 1px solid #E2EBF5;
+    border-radius: 10px;
+}
+QFrame#WorkbenchLockedPanel {
+    background: #F8FAFC;
+    border: 1px dashed #CBD5E1;
+    border-radius: 10px;
+}
+QLabel#WorkbenchWinnerName {
+    color: #0F172A;
+    font-size: 18px;
+    font-weight: 700;
+}
+QLabel#WorkbenchStatusPill {
+    color: #1D4ED8;
+    background: #EFF6FF;
+    border: 1px solid #BFDBFE;
+    border-radius: 10px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#WorkbenchAlertPill {
+    color: #B91C1C;
+    background: #FEF2F2;
+    border: 1px solid #FECACA;
+    border-radius: 10px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#WorkbenchLockPill {
+    color: #64748B;
+    background: #F1F5F9;
+    border: 1px solid #CBD5E1;
+    border-radius: 10px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QFrame#PsychAlertPopupPanel {
+    background: transparent;
+    border: none;
 }

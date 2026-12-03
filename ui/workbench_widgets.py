@@ -321,6 +321,32 @@ def _draw_workbench_glyph(painter: QPainter, rect: QRectF, kind: str, color: QCo
             painter.setBrush(color)
             painter.drawEllipse(pt, r * 0.14, r * 0.14)
             painter.setBrush(Qt.BrushStyle.NoBrush)
+    elif kind == "lottery":
+        # 同心双环靶心与选中光点
+        painter.drawEllipse(QPointF(cx, cy), r * 0.72, r * 0.72)
+        painter.drawEllipse(QPointF(cx, cy), r * 0.36, r * 0.36)
+        painter.setBrush(color)
+        painter.drawEllipse(QPointF(cx, cy), r * 0.14, r * 0.14)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+    elif kind == "psych":
+        # 护盾与心电折线
+        shield = QPainterPath()
+        shield.moveTo(cx, cy - r * 0.78)
+        shield.lineTo(cx + r * 0.68, cy - r * 0.44)
+        shield.lineTo(cx + r * 0.54, cy + r * 0.32)
+        shield.quadTo(cx, cy + r * 0.82, cx, cy + r * 0.82)
+        shield.quadTo(cx, cy + r * 0.82, cx - r * 0.54, cy + r * 0.32)
+        shield.lineTo(cx - r * 0.68, cy - r * 0.44)
+        shield.closeSubpath()
+        painter.drawPath(shield)
+        pulse = QPainterPath()
+        pulse.moveTo(cx - r * 0.42, cy)
+        pulse.lineTo(cx - r * 0.16, cy)
+        pulse.lineTo(cx, cy - r * 0.28)
+        pulse.lineTo(cx + r * 0.16, cy + r * 0.26)
+        pulse.lineTo(cx + r * 0.30, cy)
+        pulse.lineTo(cx + r * 0.44, cy)
+        painter.drawPath(pulse)
     else:
         painter.drawRoundedRect(QRectF(cx - r * 0.65, cy - r * 0.65, r * 1.3, r * 1.3), 3.0, 3.0)
 

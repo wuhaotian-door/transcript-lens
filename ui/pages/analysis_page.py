@@ -50,12 +50,14 @@
 from __future__ import annotations
 
 import dataclasses
+import math
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
 import pandas as pd
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -698,6 +700,11 @@ class AnalysisPage(QWidget):
         self._anchor_report: Any = None
         self._source: str = ""
         self._scope: CalculationScope = DEFAULT_FILTER
+        #: 表格视觉行到原始数据源下标的稳定映射（``_view_order[view_row] == orig_idx``）。
+        #: 严禁开启 QTableWidget.setSortingEnabled(True)，所有排序均通过本映射重排视图。
+        self._view_order: list[int] = []
+        self._sort_key: str | None = None
+        self._sort_order: Qt.SortOrder | None = None
         #: ``{学号: "overwrite"|"skip"}`` —— 本次导入问过的同学期覆盖策略。
         #: ★ **只在本次导入内有效**：下一次导入重新问（覆盖是删数据的动作，
         #:   不能因为"上次选过"就默认继承）。
@@ -823,6 +830,7 @@ class AnalysisPage(QWidget):
         table_box.setSpacing(10)
 
         self._table = QTableWidget(0, len(COLUMN_TITLES))
+        self._table.setSortingEnabled(False)
         self._table.setHorizontalHeaderLabels(list(COLUMN_TITLES))
         for col in range(len(COLUMN_TITLES)):
             h_item = self._table.horizontalHeaderItem(col)
@@ -833,6 +841,8 @@ class AnalysisPage(QWidget):
                     h_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 else:
                     h_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if col != ACTION_COLUMN:
+                    h_item.setToolTip("点击表头按该列排序（升序 / 降序 / 默认序）")
         self._table.setAlternatingRowColors(True)          # Spec：斑马纹
         self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -843,8 +853,12 @@ class AnalysisPage(QWidget):
         self._table.verticalHeader().setDefaultSectionSize(_ROW_HEIGHT)
         self._table.setShowGrid(False)
         self._table.doubleClicked.connect(self._on_double_click)
+        self._table.itemSelectionChanged.connect(self._on_selection_changed)
 
         header = self._table.horizontalHeader()
+        header.setSectionsClickable(True)
+        header.setSortIndicatorShown(False)
+        header.sectionClicked.connect(self._on_header_clicked)
         for col in (NAME_COLUMN, ID_COLUMN):
             header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         for col in range(FIRST_SCOPE_COLUMN, ACTION_COLUMN):
@@ -917,10 +931,16 @@ class AnalysisPage(QWidget):
         """切换口径筛选：口径列显隐 + 红标跟着重算。"""
         if scope is self._scope:
             return
+        selected_orig = self._current_index() if self._rows else None
         self._scope = scope
         self._apply_scope()
         if self._rows:
-            self._refresh_flag_column()
+            if self._sort_key in ("score", "flag"):
+                self._rebuild_view_order()
+                self._fill_table(selected_orig=selected_orig)
+            else:
+                self._refresh_flag_column()
+                self._update_sort_headers()
             self._show_detail(self._current_index())
             self._update_status()
             # ★ 名单也要跟着重推一次：侧写页左侧的小红点是按口径判的，
@@ -1171,6 +1191,7 @@ class AnalysisPage(QWidget):
             )
             for i, row in enumerate(parsed.valid_rows)
         ]
+        self._reset_sort_state()
         self._refresh_flags()
         self._fill_table()
         self._update_status()
@@ -1275,6 +1296,7 @@ class AnalysisPage(QWidget):
         self._results = {}
         self._flags = {}
         self._rows = []
+        self._reset_sort_state()
         self._anchor_report = None
         self._source = ""
         self._fill_table()
@@ -1290,6 +1312,7 @@ class AnalysisPage(QWidget):
             self._results = {}
             self._flags = {}
             self._rows = []
+            self._reset_sort_state()
             self._anchor_report = None
             self._source = ""
             self._fill_table()
@@ -1308,6 +1331,9 @@ class AnalysisPage(QWidget):
         positions = [row.index for row in self._rows if row.key != key]
         if len(positions) == len(self._rows):
             return
+        selected_orig = self._current_index() if self._rows else None
+        remap = {old: new for new, old in enumerate(positions)}
+        next_selected = remap.get(selected_orig) if selected_orig is not None else None
         self._rows = [
             dataclasses.replace(self._rows[old], index=new)
             for new, old in enumerate(positions)
@@ -1318,7 +1344,10 @@ class AnalysisPage(QWidget):
         self._flags = {
             scope: [flags[i] for i in positions] for scope, flags in self._flags.items()
         }
-        self._fill_table()
+        self._rebuild_view_order()
+        if not self._rows:
+            self._reset_sort_state()
+        self._fill_table(selected_orig=next_selected)
         if not self._rows:
             self._detail.setText("当前导入结果已没有学生。")
         self._update_status()
@@ -1343,69 +1372,213 @@ class AnalysisPage(QWidget):
                 rows, invalid_rows=invalid_rows, anchor_exceeded=anchor_exceeded
             )
 
-    # ---------------------------------------------------------------- 填表
-    def _fill_table(self) -> None:
-        # ★ 重填前先逐行卸载并销毁旧的操作列控件：Qt6 直接覆盖 setCellWidget 时，
-        #   旧容器可能残留在 viewport 原坐标，窗口最大化/缩放后露出双列「侧写」按钮。
-        for prev_row in range(self._table.rowCount()):
-            old = self._table.cellWidget(prev_row, ACTION_COLUMN)
-            if old is not None:
-                self._table.removeCellWidget(prev_row, ACTION_COLUMN)
-                old.hide()
-                old.setParent(None)
-                old.deleteLater()
-        self._table.setRowCount(0)
-        self._table.setRowCount(len(self._rows))
-        for row in self._rows:
-            i = row.index
+    # ---------------------------------------------------------------- 排序与填表
+    def view_order(self) -> list[int]:
+        """返回当前视觉行到原始行下标的映射列表（``view_order[view_row] == orig_idx``）。"""
+        return list(self._view_order)
 
-            name_cell = QTableWidgetItem(row.student)
-            name_cell.setTextAlignment(
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-            )
-            self._table.setItem(i, NAME_COLUMN, name_cell)
+    def sort_state(self) -> tuple[str | None, Qt.SortOrder | None]:
+        """返回当前排序维度与方向（``(sort_key, sort_order)``），默认序为 ``(None, None)``。"""
+        return (self._sort_key, self._sort_order)
 
-            id_cell = QTableWidgetItem(row.student_id if row.has_id else "—")
-            id_cell.setTextAlignment(
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-            )
-            if not row.has_id:
-                id_cell.setToolTip(
-                    "表里没有这一行的学号。同名学生会共用同一份意愿，"
-                    "建议在成绩表里补上学号列再导入。"
+    def _reset_sort_state(self) -> None:
+        self._sort_key = None
+        self._sort_order = None
+        self._view_order = list(range(len(self._rows)))
+
+    def _scope_column(self) -> int:
+        for offset, (_key, _title, scope) in enumerate(SCOPE_COLUMNS):
+            if scope is self._scope:
+                return FIRST_SCOPE_COLUMN + offset
+        return FIRST_SCOPE_COLUMN
+
+    def _key_for_column(self, column: int) -> str | None:
+        if column == NAME_COLUMN:
+            return "name"
+        if column == ID_COLUMN:
+            return "student_id"
+        if FIRST_SCOPE_COLUMN <= column < FIRST_SCOPE_COLUMN + len(SCOPE_COLUMNS):
+            return "score"
+        if column == FLAG_COLUMN:
+            return "flag"
+        return None
+
+    def _sort_column_for_key(self) -> int | None:
+        if self._sort_key == "name":
+            return NAME_COLUMN
+        if self._sort_key == "student_id":
+            return ID_COLUMN
+        if self._sort_key == "score":
+            return self._scope_column()
+        if self._sort_key == "flag":
+            return FLAG_COLUMN
+        return None
+
+    def _sort_value(self, orig_idx: int) -> Any:
+        row = self._rows[orig_idx]
+        if self._sort_key == "name":
+            text = (row.student or "").strip()
+            return (text.casefold(), text) if text else None
+        if self._sort_key == "student_id":
+            sid = (row.student_id or "").strip()
+            return _natural_sort_key(sid) if sid else None
+        if self._sort_key == "score":
+            result = self._result_at(self._scope, orig_idx)
+            avg = getattr(result, "weighted_average", None) if result is not None else None
+            if avg is None:
+                return None
+            value = float(avg)
+            return value if math.isfinite(value) else None
+        if self._sort_key == "flag":
+            flag = self._flag_at(self._scope, orig_idx)
+            if flag is None or not getattr(flag, "is_flagged", False):
+                return None
+            severity = 2 if flag.level == LEVEL_DANGER else (1 if flag.level == LEVEL_WARNING else 0)
+            return (severity, flag.summary or "")
+        return None
+
+    def _rebuild_view_order(self) -> None:
+        count = len(self._rows)
+        if count == 0:
+            self._view_order = []
+            return
+        if self._sort_key is None or self._sort_order is None:
+            self._view_order = list(range(count))
+            return
+
+        non_empty: list[tuple[Any, int]] = []
+        empty: list[int] = []
+        for orig_idx in range(count):
+            val = self._sort_value(orig_idx)
+            if val is None:
+                empty.append(orig_idx)
+            else:
+                non_empty.append((val, orig_idx))
+
+        # 先按 orig_idx 保持升序稳定，再按排序键值单向排序，使相同值与空值都严格稳定。
+        non_empty.sort(key=lambda item: item[1])
+        non_empty.sort(
+            key=lambda item: item[0],
+            reverse=(self._sort_order == Qt.SortOrder.DescendingOrder),
+        )
+        self._view_order = [orig_idx for _val, orig_idx in non_empty] + empty
+
+    def _sync_view_order(self) -> None:
+        expected = list(range(len(self._rows)))
+        if len(self._view_order) != len(self._rows) or sorted(self._view_order) != expected:
+            self._rebuild_view_order()
+
+    def _on_header_clicked(self, column: int) -> None:
+        sort_key = self._key_for_column(column)
+        if sort_key is None or not self._rows:
+            return
+        selected_orig = self._current_index()
+        if self._sort_key != sort_key:
+            self._sort_key = sort_key
+            self._sort_order = Qt.SortOrder.AscendingOrder
+        elif self._sort_order == Qt.SortOrder.AscendingOrder:
+            self._sort_order = Qt.SortOrder.DescendingOrder
+        else:
+            self._sort_key = None
+            self._sort_order = None
+        self._rebuild_view_order()
+        self._fill_table(selected_orig=selected_orig)
+
+    def _update_sort_headers(self) -> None:
+        header = self._table.horizontalHeader()
+        # ★ 始终关闭 Qt 原生 sort indicator：Windows 样式下 AscendingOrder 会绘制向下的
+        #   ⌄ 符号，与文本箭头「↑」双箭头叠画且方向冲突；统一由表头文本箭头表达排序方向。
+        header.setSortIndicatorShown(False)
+        active_col = self._sort_column_for_key()
+        for col, base in enumerate(COLUMN_TITLES):
+            h_item = self._table.horizontalHeaderItem(col)
+            if h_item is None:
+                continue
+            if col == active_col and self._sort_order is not None:
+                arrow = " ↑" if self._sort_order == Qt.SortOrder.AscendingOrder else " ↓"
+                h_item.setText(f"{base}{arrow}")
+            else:
+                h_item.setText(base)
+
+    def _fill_table(self, *, selected_orig: int | None = None) -> None:
+        self._sync_view_order()
+        blocker = QSignalBlocker(self._table)
+        try:
+            # ★ 重填前先逐行卸载并销毁旧的操作列控件：Qt6 直接覆盖 setCellWidget 时，
+            #   旧容器可能残留在 viewport 原坐标，窗口最大化/缩放后露出双列「侧写」按钮。
+            for prev_row in range(self._table.rowCount()):
+                old = self._table.cellWidget(prev_row, ACTION_COLUMN)
+                if old is not None:
+                    self._table.removeCellWidget(prev_row, ACTION_COLUMN)
+                    old.hide()
+                    old.setParent(None)
+                    old.deleteLater()
+            self._table.setRowCount(0)
+            self._table.setRowCount(len(self._view_order))
+            for view_row, orig_idx in enumerate(self._view_order):
+                row = self._rows[orig_idx]
+
+                name_cell = QTableWidgetItem(row.student)
+                name_cell.setData(Qt.ItemDataRole.UserRole, orig_idx)
+                name_cell.setTextAlignment(
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
                 )
-            self._table.setItem(i, ID_COLUMN, id_cell)
+                self._table.setItem(view_row, NAME_COLUMN, name_cell)
 
-            # 三档口径（列下标紧跟学号，由 COLUMN_TITLES 保证对齐）
-            for offset, (_key, _title, scope) in enumerate(SCOPE_COLUMNS):
-                result = self._result_at(scope, i)
-                cell = QTableWidgetItem(_fmt(result.weighted_average) if result else "—")
-                cell.setTextAlignment(
-                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                id_cell = QTableWidgetItem(row.student_id if row.has_id else "—")
+                id_cell.setTextAlignment(
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
                 )
-                self._table.setItem(i, FIRST_SCOPE_COLUMN + offset, cell)
+                if not row.has_id:
+                    id_cell.setToolTip(
+                        "表里没有这一行的学号。同名学生会共用同一份意愿，"
+                        "建议在成绩表里补上学号列再导入。"
+                    )
+                self._table.setItem(view_row, ID_COLUMN, id_cell)
 
-            self._set_flag_cell(i)
+                # 三档口径（列下标紧跟学号，由 COLUMN_TITLES 保证对齐）
+                for offset, (_key, _title, scope) in enumerate(SCOPE_COLUMNS):
+                    result = self._result_at(scope, orig_idx)
+                    cell = QTableWidgetItem(_fmt(result.weighted_average) if result else "—")
+                    cell.setTextAlignment(
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                    )
+                    self._table.setItem(view_row, FIRST_SCOPE_COLUMN + offset, cell)
 
-            # ★ 这里只发信号，主窗收到 student_selected 后切到成长档案页的二级个人专属侧写
-            button = QPushButton("侧写")
-            button.setObjectName("RowAction")
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.setMinimumHeight(_ROW_BUTTON_HEIGHT)
-            button.setToolTip("在成长档案页查看该生的个人专属侧写")
-            button.clicked.connect(lambda _=False, idx=i: self._emit_student(idx))
-            holder = QWidget()
-            holder_box = QHBoxLayout(holder)
-            holder_box.setContentsMargins(6, 6, 6, 6)
-            holder_box.addWidget(button)
-            self._table.setCellWidget(i, ACTION_COLUMN, holder)
+                self._set_flag_cell(orig_idx, view_row=view_row)
 
-        if self._rows:
-            self._table.selectRow(0)
-            self._show_detail(0)
+                # ★ 这里只发信号，主窗收到 student_selected 后切到成长档案页的二级个人专属侧写
+                button = QPushButton("侧写")
+                button.setObjectName("RowAction")
+                button.setCursor(Qt.CursorShape.PointingHandCursor)
+                button.setMinimumHeight(_ROW_BUTTON_HEIGHT)
+                button.setToolTip("在成长档案页查看该生的个人专属侧写")
+                button.clicked.connect(lambda _=False, idx=orig_idx: self._emit_student(idx))
+                holder = QWidget()
+                holder_box = QHBoxLayout(holder)
+                holder_box.setContentsMargins(6, 6, 6, 6)
+                holder_box.addWidget(button)
+                self._table.setCellWidget(view_row, ACTION_COLUMN, holder)
 
-    def _set_flag_cell(self, index: int) -> None:
+            self._update_sort_headers()
+
+            if self._view_order:
+                target_view_row = 0
+                if selected_orig is not None:
+                    mapped = self.view_row_of(selected_orig)
+                    if mapped is not None:
+                        target_view_row = mapped
+                self._table.selectRow(target_view_row)
+                self._table.setCurrentCell(target_view_row, NAME_COLUMN)
+        finally:
+            blocker.unblock()
+
+        if self._view_order:
+            self._show_detail(self._current_index())
+
+    def _set_flag_cell(self, index: int, *, view_row: int | None = None) -> None:
         """写红标原因那一格。**颜色跟着级别走** —— 叫"红标"就得真是红的。"""
+        target_row = index if view_row is None else view_row
         flag = self._flag_at(self._scope, index)
         text = flag.summary if flag is not None else ""
         cell = QTableWidgetItem(text)
@@ -1415,11 +1588,12 @@ class AnalysisPage(QWidget):
                 cell.setForeground(QColor(_DANGER_COLOR))
             elif flag.level == LEVEL_WARNING:
                 cell.setForeground(QColor(_WARNING_COLOR))
-        self._table.setItem(index, FLAG_COLUMN, cell)
+        self._table.setItem(target_row, FLAG_COLUMN, cell)
 
     def _refresh_flag_column(self) -> None:
-        for row in self._rows:
-            self._set_flag_cell(row.index)
+        self._sync_view_order()
+        for view_row, orig_idx in enumerate(self._view_order):
+            self._set_flag_cell(orig_idx, view_row=view_row)
 
     # ---------------------------------------------------------------- 取值
     def _result_at(self, scope: CalculationScope, index: int) -> Any:
@@ -1430,10 +1604,32 @@ class AnalysisPage(QWidget):
         flags = self._flags.get(scope) or []
         return flags[index] if 0 <= index < len(flags) else None
 
+    def _orig_index(self, view_row: int) -> int | None:
+        if 0 <= view_row < len(self._view_order):
+            return self._view_order[view_row]
+        return None
+
+    def view_row_of(self, orig_idx: int) -> int | None:
+        """按原始行下标查找当前表格中的视觉行号。"""
+        try:
+            return self._view_order.index(orig_idx)
+        except ValueError:
+            return None
+
+    def _selected_view_row(self) -> int:
+        model = self._table.selectionModel()
+        if model is not None:
+            selected = model.selectedRows()
+            if selected:
+                return selected[0].row()
+        return self._table.currentRow()
+
     def _current_index(self) -> int:
-        row = self._table.currentRow()
-        if 0 <= row < len(self._rows):
-            return row
+        orig = self._orig_index(self._selected_view_row())
+        if orig is not None:
+            return orig
+        if self._view_order:
+            return self._view_order[0]
         return 0
 
     def row_of(self, key: str) -> int | None:
@@ -1474,8 +1670,17 @@ class AnalysisPage(QWidget):
         self._repolish(self._detail)
 
     # ---------------------------------------------------------------- 选中
+    def _on_selection_changed(self) -> None:
+        if not self._rows:
+            return
+        orig = self._orig_index(self._selected_view_row())
+        if orig is not None:
+            self._show_detail(orig)
+
     def _on_double_click(self, index) -> None:
-        self._emit_student(index.row())
+        orig = self._orig_index(index.row())
+        if orig is not None:
+            self._emit_student(orig)
 
     def _emit_student(self, index: int) -> None:
         payload = self.payload_at(index)
@@ -1624,3 +1829,19 @@ class AnalysisPage(QWidget):
 
 def _base_name(path: str) -> str:
     return path.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+_NATURAL_TOKEN_RE = re.compile(r"(\d+)")
+
+
+def _natural_sort_key(text: str) -> tuple[tuple[int, int, str], ...]:
+    """把学号拆成数字段与文本段，使 ``2023002 < 2023010``、``CS2 < CS10`` 且前导零可区分。"""
+    parts: list[tuple[int, int, str]] = []
+    for chunk in _NATURAL_TOKEN_RE.split(text.strip()):
+        if not chunk:
+            continue
+        if chunk.isdigit():
+            parts.append((0, int(chunk), chunk))
+        else:
+            parts.append((1, 0, chunk.casefold()))
+    return tuple(parts)

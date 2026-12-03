@@ -61,11 +61,12 @@ pytest 可以直接 import、直接用，不需要 ``QT_QPA_PLATFORM=offscreen``
 from __future__ import annotations
 
 from datetime import date
+from functools import wraps
 import logging
 import re
 from typing import Any, Callable, Iterable
 
-from core.crypto_store import CryptoError, CryptoStore, StoreCorruptError
+from core.crypto_store import CryptoError, CryptoStore, StoreCorruptError, _atomic_write_bytes, save_encrypted
 from core.archival import semester_rank
 from core.user_store import ROSTER_WRITE_LOCK, list_user_json, load_user_json, save_user_json, user_file
 
@@ -1598,6 +1599,15 @@ def _student_optional_value(field: str, value: Any) -> str:
     return _clean_text(value)
 
 
+def _locked_roster_write(method):
+    """和抽签共用主档读改写临界区。"""
+    @wraps(method)
+    def locked(*args, **kwargs):
+        with ROSTER_WRITE_LOCK:
+            return method(*args, **kwargs)
+    return locked
+
+
 class StudentStore:
     """``students`` 表：**学生主档**（v1.9.2）。
     落盘位置：``<user_dir>/students.json.enc``（应用级加密）。
@@ -1639,13 +1649,14 @@ class StudentStore:
         return self._uid
 
     # -- 读 -----------------------------------------------------------------
-    def all_rows(self) -> list[dict[str, Any]]:
+    def all_rows(self, *, strict: bool = False, recover: bool = True) -> list[dict[str, Any]]:
         """整张表（**含归档**），按学号排序。"""
-        rows = [_student_row_for_read(row) for row in self._load().values()]
+        rows = [_student_row_for_read(row) for row in self._load(strict=strict, recover=recover).values()]
         rows.sort(key=lambda row: (str(row.get("student_id") or ""), str(row.get("name") or "")))
         return rows
 
-    def rows(self, *, include_archived: bool = True) -> list[dict[str, Any]]:
+    def rows(self, *, include_archived: bool = True, strict: bool = False,
+             recover: bool = True) -> list[dict[str, Any]]:
         """学生列表，按 ``(archived, class_name, student_id)`` 排好。
 
         Args:
@@ -1655,7 +1666,7 @@ class StudentStore:
         Returns:
             行副本列表：在册的在前，归档的排最后、同班的排在一起。
         """
-        rows = self.all_rows()
+        rows = self.all_rows(strict=strict, recover=recover)
         rows.sort(key=lambda row: (bool(row.get("archived")),
                                    str(row.get("class_name") or ""),
                                    str(row.get("student_id") or "")))
@@ -1663,10 +1674,11 @@ class StudentStore:
             return rows
         return [row for row in rows if not row.get("archived")]
 
-    def get(self, student_id: str) -> dict[str, Any] | None:
+    def get(self, student_id: str, *, strict: bool = False,
+            recover: bool = True) -> dict[str, Any] | None:
         """按学号取一行（**找得到就返回副本**，改它不影响库里的内容）。"""
         key = _student_id_of(student_id)
-        row = self._load().get(key)
+        row = self._load(strict=strict, recover=recover).get(key)
         return None if row is None else _student_row_for_read(row)
 
     def has(self, student_id: str) -> bool:
@@ -1730,6 +1742,7 @@ class StudentStore:
             found = found[:max(0, int(limit))]
         return found
 
+    @_locked_roster_write
     def add(self, student_id: str = "", name: str = "", class_name: str = "",
             note: str = "", *, gender: str = "", source: str = "manual",
             archived: bool = False, birth_date: str = "", id_number: str = "",
@@ -1879,6 +1892,7 @@ class StudentStore:
         """
         return self.upsert_import_many([(student_id, name)], class_name, source=source)[0]
 
+    @_locked_roster_write
     def upsert_import_many(
         self, students: list[tuple[str, str]], class_name: str = "", *, source: str = "import"
     ) -> list[dict[str, Any]]:
@@ -1946,28 +1960,55 @@ class StudentStore:
         return self.archive(student_id, archived=False)
 
     def rename(self, old_id: str, new_id: str, *, name: str | None = None) -> dict[str, Any]:
-        """改主档里的学号（**只动主档这一行**；关联数据见 :func:`migrate_student_id`）。"""
+        """更改主档学号并联动摇号引用。其余历史见 :func:`migrate_student_id`。"""
         old = _student_id_of(old_id)
         new = _student_id_of(new_id)
         if not new:
             raise ValueError("新学号不能为空")
-        rows = self._load()
-        row = rows.get(old)
-        if row is None:
-            raise KeyError(f"主档里没有学号 {old}")
-        if new != old and new in rows:
-            raise DuplicateStudentError(f"学号 {_bare_student_id(new) or new} 已经存在")
-        updated = dict(row)
-        updated["student_id"] = new
-        if name is not None and _clean_text(name):
-            updated["name"] = _clean_text(name)
-        updated["updated_at"] = _now()
-        if new != old:
-            rows.pop(old, None)
-        rows[new] = updated
-        self._write(rows)
-        return _student_row_for_read(updated)
+        with ROSTER_WRITE_LOCK:
+            rows = self._load(strict=True)
+            row = rows.get(old)
+            if row is None:
+                raise KeyError(f"主档里没有学号 {old}")
+            if new != old and new in rows:
+                raise DuplicateStudentError(f"学号 {_bare_student_id(new) or new} 已经存在")
+            updated = dict(row)
+            updated["student_id"] = new
+            if name is not None and _clean_text(name):
+                updated["name"] = _clean_text(name)
+            updated["updated_at"] = _now()
+            if new != old:
+                del rows[old]
+            rows[new] = updated
+            if new != old and _bare_student_id(old) and _bare_student_id(new):
+                self._write_rekeyed_roster(rows, old, new)
+            else:
+                self._write(rows)
+            return _student_row_for_read(updated)
 
+    def _write_rekeyed_roster(self, rows: dict[str, dict[str, Any]], old: str, new: str) -> None:
+        from core.lottery import _stage_lottery_rekey
+
+        original = None
+        try:
+            base = _user_dir(self._store, self._username)
+            if base is None:
+                raise CryptoError("当前账户不存在。")
+            change = _stage_lottery_rekey(self._store, base, old, new)
+            if change is not None:
+                path, before, payload = change
+                save_encrypted(payload, path, root=self._store.root)
+                original = path, before
+            self._write(rows)
+        except (CryptoError, OSError, ValueError) as exc:
+            try:
+                if original is not None:
+                    _atomic_write_bytes(*original)
+            except OSError as rollback_error:
+                raise _LotteryRosterWriteError("学号修改未完成，摇号数据回滚失败。") from rollback_error
+            raise _LotteryRosterWriteError("学号修改未完成，无法同步主档和摇号数据。") from exc
+
+    @_locked_roster_write
     def remove(self, student_id: str) -> bool:
         """从主档里删掉一行（**只删这一行**）。
 
@@ -1983,6 +2024,7 @@ class StudentStore:
         self._audit(OP_STUDENT_DELETE, key, f"删除学生 {row.get('name') or ''}".strip())
         return True
 
+    @_locked_roster_write
     def clear(self) -> int:
         """清空主档（**只在"删库"这类用户明确点过的场景用**）。"""
         rows = self._load()
@@ -2001,11 +2043,16 @@ class StudentStore:
             _LOGGER.warning("学生主档审计日志没写进去（已忽略）：%s: %s",
                             type(exc).__name__, exc)
 
-    def _load(self, *, strict: bool = False) -> dict[str, dict[str, Any]]:
+    def _load(self, *, strict: bool = False, recover: bool = True) -> dict[str, dict[str, Any]]:
         # 导入事务和改学号直接序列化这里的行，默认值留在公开读取接口。
-        from core.workbench_journal import recover_import
+        from core.workbench_journal import JOURNAL, recover_import
 
-        recover_import(self._store, self._username)
+        if recover:
+            recover_import(self._store, self._username)
+        else:
+            journal = user_file(self._store, self._username, JOURNAL)
+            if journal is not None and journal.exists():
+                raise CryptoError("学生主档正在等待恢复，请恢复后重试预览。")
         payload = load_user_json(self._store, self._username, self.filename, None, strict=strict)
         if not isinstance(payload, dict):
             return {}
@@ -2021,6 +2068,8 @@ class StudentStore:
                     if key:
                         out[key] = dict(row)
             return out
+        if strict:
+            raise StoreCorruptError("学生主档行结构无法识别。")
         return {}
 
     def _write(self, rows: dict[str, dict[str, Any]]) -> None:
@@ -2029,6 +2078,10 @@ class StudentStore:
             "version": 1,
             "rows": rows,
         })
+
+
+class _LotteryRosterWriteError(CryptoError):
+    """主档与摇号的联动改号未完成。"""
 
 
 class StudentMigrationReport:
@@ -2161,13 +2214,16 @@ def migrate_student_id(old_id: str, new_id: str, *, store: CryptoStore | None = 
 
     # 1) 学生主档（旧档不存在就跳过；新档已存在则保留新的，不动）
     try:
-        students = StudentStore(username=user, uid=uid, store=vault)
-        if students.has(report.old_id) and not students.has(report.new_id):
-            students.rename(report.old_id, report.new_id)
-            report.student = 1
-        elif students.has(report.new_id):
-            _LOGGER.warning("改学号：主档里已经有 %s，旧档 %s 不合并",
-                            report.new_id, report.old_id)
+        with ROSTER_WRITE_LOCK:
+            students = StudentStore(username=user, uid=uid, store=vault)
+            if students.has(report.old_id) and not students.has(report.new_id):
+                students.rename(report.old_id, report.new_id)
+                report.student = 1
+            elif students.has(report.new_id):
+                _LOGGER.warning("改学号：主档里已经有 %s，旧档 %s 不合并",
+                                report.new_id, report.old_id)
+    except _LotteryRosterWriteError:
+        raise  # 主档和摇号须先落位，再迁移其他历史。
     except Exception as exc:  # noqa: BLE001 - 一步失败不中断后面的步骤
         _LOGGER.warning("改学号：学生主档没迁成（继续）：%s: %s", type(exc).__name__, exc)
 

@@ -2351,6 +2351,7 @@ class AppFlow:
 
         self.welcome = WelcomeWindow(
             username,
+            root=self.root,
             on_shown=lambda: self._prewarm_main(username),
         )
         self.welcome.finished.connect(

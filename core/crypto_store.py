@@ -115,10 +115,12 @@ from core.version import (
 
 __all__ = [
     "APP_DIR_NAME",
+    "DISPLAY_NAME_MAX_LEN",
     "ENC_SUFFIX",
     "CryptoError",
     "CryptoStore",
     "FILE_GRADES",
+    "FILE_PROFILE",
     "FILE_SESSIONS",
     "FILE_TAGS",
     "PAYLOAD_FILES",
@@ -174,6 +176,8 @@ _DERIVED_BYTES = 64
 FILE_GRADES = "grades.enc"
 FILE_TAGS = "tags.json.enc"
 FILE_SESSIONS = "sessions.json.enc"
+FILE_PROFILE = "profile.json.enc"
+DISPLAY_NAME_MAX_LEN = 32
 PAYLOAD_FILES: tuple[str, ...] = (FILE_GRADES, FILE_TAGS, FILE_SESSIONS)
 
 #: 索引文件的结构版本，将来改格式时用来迁移
@@ -580,6 +584,10 @@ class CryptoStore:
         self._check_filename(filename)
         return self.user_dir(uid) / filename
 
+    def profile_path(self, uid: str) -> Path:
+        """用户加密个人资料路径（``u_<uid>/profile.json.enc``）。"""
+        return self.user_dir(uid) / FILE_PROFILE
+
     @staticmethod
     def _check_filename(filename: str) -> None:
         if filename not in PAYLOAD_FILES:
@@ -771,6 +779,50 @@ class CryptoStore:
         record = replace(session.record, username=name)
         self.save_users(index.with_user(record))
         return UserSession(record=record, key=session.key)
+
+    def get_display_name(self, username: str) -> str:
+        """读取指定账号的展示名；未设置时自动回退为登录用户名。
+
+        展示名单独加密保存在 ``u_<uid>/profile.json.enc``（应用级加密），
+        与登录用户名、自动登录令牌及找回码完全解耦，重启或自动登录后可直接读取。
+        """
+        record = self.load_users().find(username)
+        if record is None:
+            raise UnknownUserError(f"没有这个用户名：{(username or '').strip()}")
+        profile = load_encrypted(self.profile_path(record.uid), root=self._root)
+        raw = profile.get("display_name")
+        if isinstance(raw, str):
+            cleaned = raw.strip()
+            if cleaned:
+                return cleaned
+        return record.username
+
+    def set_display_name(self, username: str, display_name: str) -> str:
+        """设置指定账号的展示名（不修改登录用户名、会话令牌与找回码）。
+
+        规则：去除首尾空白，拒绝空串、控制字符/换行及超过 32 个字符的名称。
+        返回规范化后的展示名。
+        """
+        if not isinstance(display_name, str):
+            raise TypeError("展示名必须是字符串")
+        cleaned = display_name.strip()
+        if not cleaned:
+            raise ValueError("展示名不能为空")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("展示名不能包含换行或控制字符")
+        if len(cleaned) > DISPLAY_NAME_MAX_LEN:
+            raise ValueError(f"展示名长度不能超过 {DISPLAY_NAME_MAX_LEN} 个字符")
+
+        record = self.load_users().find(username)
+        if record is None:
+            raise UnknownUserError(f"没有这个用户名：{(username or '').strip()}")
+
+        path = self.profile_path(record.uid)
+        profile = load_encrypted(path, root=self._root)
+        profile["display_name"] = cleaned
+        profile["updated_at"] = _now()
+        save_encrypted(profile, path, root=self._root)
+        return cleaned
 
     # -- 载荷读写 -----------------------------------------------------------
     def has(self, uid: str, filename: str) -> bool:

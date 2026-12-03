@@ -61,7 +61,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.crypto_store import CryptoStore
+from core.crypto_store import CryptoError, CryptoStore, UnknownUserError
 from core.version import APP_NAME, CURRENT_VERSION
 from ui.anim import StackSwitcher, window_fade_in
 from ui.frameless import (
@@ -92,6 +92,7 @@ from ui.pages import (
 
 from core.sensitive_vault import SensitiveVault
 from ui.data_bus import DataBus
+from ui.pages.lottery_page import LotteryPage
 from ui.pages.mentor_page import MentorPage
 from ui.pages.workbench_page import WorkbenchPage
 from ui.pages.student_details import StudentDetails, edit_interview
@@ -103,6 +104,7 @@ __all__ = [
     "ARCHIVE_PAGE_INDEX",
     "DEFAULT_PAGE",
     "GRADES_PAGE_INDEX",
+    "LOTTERY_PAGE_INDEX",
     "MainWindow",
     "NAV_ITEMS",
     "PARTY_PAGE_INDEX",
@@ -136,6 +138,7 @@ NAV_ITEMS: tuple[tuple[str, str], ...] = (
     ("archive", "📈  成长档案"),
     ("party", "☆  党员发展"),
     ("mentor", "📷  导师自核"),
+    ("lottery", "◎  摇号选人"),
     ("models", "🧩  模型中心"),
     ("settings", "⚙️  设置"),
     ("account", "👤  个人中心"),
@@ -158,6 +161,7 @@ ARCHIVE_PAGE_INDEX = _nav_index("archive")
 #: 党员发展页在 ``NAV_ITEMS`` 里的下标
 PARTY_PAGE_INDEX = _nav_index("party")
 MENTOR_PAGE_INDEX = _nav_index("mentor")
+LOTTERY_PAGE_INDEX = _nav_index("lottery")
 MODELS_PAGE_INDEX = _nav_index("models")
 SETTINGS_PAGE_INDEX = _nav_index("settings")
 ACCOUNT_PAGE_INDEX = _nav_index("account")
@@ -310,6 +314,7 @@ class MainWindow(QMainWindow):
         self.model_center_page = ModelCenterPage(self._store)
         self.settings_page = SettingsPage(self._store, self._data_root)
         self.mentor_page = MentorPage()
+        self.lottery_page = LotteryPage(self._store)
         self.student_details = StudentDetails(self._store)
         self.account_page = AccountPage(self._store, self._data_root)
         self.profile_page = None
@@ -320,6 +325,7 @@ class MainWindow(QMainWindow):
             self.archive_page,
             self.party_page,
             self.mentor_page,
+            self.lottery_page,
             self.model_center_page,
             self.settings_page,
             self.account_page,
@@ -504,11 +510,13 @@ class MainWindow(QMainWindow):
         self.analysis_page.student_selected.connect(self._open_archive_profile)
         # 分析页的名单也给旧侧写入口使用。
         self.analysis_page.roster_changed.connect(self._on_roster_changed)
-        # 个人中心「切换账号」
+        # 个人中心「切换账号」与展示名变更联动
         self.account_page.switch_account.connect(self._switch_account)
+        self.account_page.display_name_changed.connect(self._on_display_name_changed)
         self.account_page.archives_changed.connect(self._on_archive_restored)
         self.archive_page.archives_changed.connect(self.account_page.refresh_archives)
         self.archive_page.archives_changed.connect(self.mentor_page.reload)
+        self.archive_page.archives_changed.connect(self.lottery_page.reload)
         self.archive_page.archives_changed.connect(self.workbench_page.refresh)
         self.archive_page.details_requested.connect(self._open_student_details)
         self.archive_page.interview_requested.connect(self._open_interview)
@@ -518,6 +526,16 @@ class MainWindow(QMainWindow):
         self.workbench_page.grades_requested.connect(lambda: self.goto(GRADES_PAGE_INDEX))
         self.workbench_page.models_requested.connect(self._go_model_center)
         self.workbench_page.knowledge_requested.connect(self._open_workbench_knowledge)
+        self.workbench_page.lottery_requested.connect(lambda: self.goto(LOTTERY_PAGE_INDEX))
+        self.workbench_page.student_details_requested.connect(self._open_student_details)
+        self.workbench_page.lottery_changed.connect(self.lottery_page.reload)
+        self.lottery_page.lottery_changed.connect(self.workbench_page.refresh_lottery)
+        self.settings_page.vault_state_changed.connect(self._on_vault_state_changed)
+        self.mentor_page.vault_state_changed.connect(self._on_vault_state_changed)
+        self.student_details.vault_state_changed.connect(self._on_vault_state_changed)
+        self.archive_page.vault_state_changed.connect(self._on_vault_state_changed)
+        self.workbench_page.vault_state_changed.connect(self._on_vault_state_changed)
+        self.student_details.psych_state_changed.connect(self._on_psych_state_changed)
         self.mentor_page.open_student.connect(self._open_student_details)
         self.mentor_page.model_center.connect(self._go_model_center)
         self.student_details.back.connect(self._return_from_details)
@@ -554,12 +572,14 @@ class MainWindow(QMainWindow):
         self.mentor_page.set_vault(self.vault)
         self.settings_page.vault = self.vault
         self.archive_page.vault = self.vault
+        self.workbench_page.set_vault(self.vault)
         self.workbench_page.set_user(self._username)
         self._status_indicator.set_tone("success" if self._username else "muted")
-        self._user_label.setText(self._username or "（未登录）")
+        self._refresh_topbar_user_label()
         self.analysis_page.set_user(self._username)
         self.archive_page.set_user(self._username)
         self.party_page.set_user(self._username)
+        self.lottery_page.set_user(self._username)
         self.scholarship_page.set_user(self._username)
         self.model_center_page.set_user(self._username)
         self.settings_page.set_user(self._username)
@@ -567,6 +587,47 @@ class MainWindow(QMainWindow):
         self.account_page.set_user(self._username)
         if self.profile_page is not None:
             self.profile_page.set_user(self._username)
+
+    def _resolve_display_name(self, username: str) -> str:
+        user = (username or "").strip()
+        if not user:
+            return ""
+        try:
+            resolved = self._store.get_display_name(user)
+            return resolved.strip() if isinstance(resolved, str) and resolved.strip() else user
+        except (UnknownUserError, CryptoError, OSError):
+            return user
+
+    def _refresh_topbar_user_label(self, display_name: str = "") -> None:
+        if not self._username:
+            self._user_label.setText("（未登录）")
+            self._user_label.setToolTip("")
+            return
+        shown = (display_name or "").strip() or self._resolve_display_name(self._username)
+        self._user_label.setText(shown)
+        if shown != self._username:
+            self._user_label.setToolTip(f"登录账号：{self._username}")
+        else:
+            self._user_label.setToolTip("")
+
+    def _on_display_name_changed(self, display_name: str) -> None:
+        self._refresh_topbar_user_label(display_name)
+        self.workbench_page.refresh_display_name(display_name)
+
+    def _on_vault_state_changed(self) -> None:
+        """任何页面或定时器触发敏感库锁态变化时，立即全工作台同步清理或刷新。"""
+        self.workbench_page.sync_vault_state()
+        self.archive_page.refresh_psych_states()
+        self.student_details.check_lock(emit_change=False)
+        self.mentor_page.sync_vault_state()
+        self.settings_page.sync_vault_state()
+
+    def _on_psych_state_changed(self, _sid: str = "") -> None:
+        self.archive_page.refresh_psych_states()
+        if self.workbench_page.isVisible():
+            self.workbench_page.refresh_psych()
+        else:
+            self.workbench_page.invalidate_psych_cache()
 
     def _refresh_gpa_scheme(self, _scheme_id: str = "") -> None:
         try:
@@ -593,6 +654,7 @@ class MainWindow(QMainWindow):
         for page, callback in (
             (self.archive_page, self.archive_page.reload),
             (self.mentor_page, self.mentor_page.reload),
+            (self.lottery_page, self.lottery_page.reload),
             (self.workbench_page, self.workbench_page.refresh),
         ):
             if current is page:
@@ -619,19 +681,24 @@ class MainWindow(QMainWindow):
 
     def _on_class_deleted(self, class_name: str, removed: tuple[str, ...]) -> None:
         self.mentor_page.reload()
+        self.lottery_page.reload()
         self.analysis_page.forget_class(class_name, removed)
         self.scholarship_page.reload_classes()
+        self.workbench_page.refresh()
 
     def _on_archive_restored(self):
         self.archive_page.reset_view()
         self.archive_page.reload()
         self.mentor_page.reload()
+        self.lottery_page.reload()
         self.workbench_page.refresh()
 
     def _on_student_deleted(self, sid: str, name: str) -> None:
         self.mentor_page.reload()
+        self.lottery_page.reload()
         self.analysis_page.forget_student(sid, name)
         self.scholarship_page.reload_classes(select=self.scholarship_page.current_class)
+        self.workbench_page.refresh()
 
     def _on_library_cleared(self, grade_rows: int, profile_rows: int, files: int) -> None:
         """设置页「删除成绩库」之后的广播（接 ``SettingsPage.library_cleared``）。
@@ -659,7 +726,9 @@ class MainWindow(QMainWindow):
         for target, method in (
             # 这两个是"重新从库里读一遍"，清库之后读出来自然是空的
             (self.archive_page, "reload"),
+            (self.lottery_page, "reload"),
             (self.scholarship_page, "reload_classes"),
+            (self.workbench_page, "refresh"),
         ):
             refresh = getattr(target, method, None)
             if not callable(refresh):
@@ -753,6 +822,7 @@ class MainWindow(QMainWindow):
         if self.vault is not None:
             self.vault.lock()
         self.student_details.forget()
+        self.workbench_page.set_vault(None)
         self.workbench_page.set_user("")
         self.switch_account.emit()
 
@@ -790,6 +860,7 @@ class MainWindow(QMainWindow):
         if sid:
             self.archive_page._select_student_by_id(sid)
         self.mentor_page.reload()
+        self.lottery_page.reload()
         self.scholarship_page.reload_classes(select=self.scholarship_page.current_class)
         self.analysis_page._archive = None
 
@@ -805,6 +876,7 @@ class MainWindow(QMainWindow):
         for target, method in (
             (self.archive_page, "reload"),
             (self.mentor_page, "reload"),
+            (self.lottery_page, "reload"),
             (self.workbench_page, "refresh"),
         ):
             callback = getattr(target, method, None)
@@ -829,8 +901,12 @@ class MainWindow(QMainWindow):
         self.archive_page.reset_view()
         self.archive_page.reload()
         self.mentor_page.set_vault(self.vault)
+        self.lottery_page.reload()
         self.analysis_page.reset_import_view()
         self.scholarship_page.reload_classes()
+        self.workbench_page.sync_vault_state()
+        self.workbench_page.refresh()
+        self._on_vault_state_changed()
 
     def _open_archive_profile(self, payload: dict) -> None:
         """从智育分析页跳成长档案页的个人侧写二级页面。

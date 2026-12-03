@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 from typing import Any, Callable
 
@@ -49,7 +50,25 @@ from core.ai.model_downloader import model_dir
 from core.crypto_store import CryptoError, CryptoStore
 from core.database import clear_library, library_inventory
 from core.sensitive_vault import LOCK_CHOICES
-from core.exporter import export_anonymized_xlsx, export_plain_xlsx
+from core.exporter import (
+    export_anonymized_xlsx,
+    export_deidentified_report,
+    export_encrypted_archive,
+    export_plain_xlsx,
+)
+from core.full_export import (
+    ARCHIVE_SUFFIX,
+    ExportAccount,
+    ExportResult as FullExportResult,
+    MODE_ENCRYPTED,
+    PASSPHRASE_MIN_LEN,
+    REPORT_SUFFIX,
+    STATUS_EMPTY,
+    STATUS_FAILED,
+    STATUS_LOCKED,
+    STATUS_OK,
+    validate_export_destination,
+)
 from core import update_apply
 from core.gpa import (
     DEFAULT_SCHEME, MAX_CUSTOM_SCHEMES, SchemeError, custom_id, grade_point,
@@ -76,8 +95,44 @@ from ui.update_dialog import (
     plan_from_release,
 )
 from ui.workers import run_async
+from ui.workbench_widgets import TaskDialog
 
-__all__ = ["SettingsPage", "clear_confirm_text", "clear_summary_text"]
+__all__ = [
+    "FullExportArchiveDialog",
+    "SettingsPage",
+    "clear_confirm_text",
+    "clear_summary_text",
+    "format_full_export_manifest",
+]
+
+_EXPORT_STATUS_LABELS: dict[str, str] = {
+    STATUS_OK: "已导出",
+    STATUS_EMPTY: "无数据",
+    STATUS_LOCKED: "敏感库未解锁（已跳过）",
+    STATUS_FAILED: "读取失败",
+}
+
+
+def format_full_export_manifest(result: FullExportResult) -> str:
+    """将全量导出的逐域清单整理为纯文本摘要（供界面状态与回执弹窗展示）。"""
+    lines: list[str] = [
+        f"导出文件：{result.path}",
+        f"导出时间：{result.exported_at}",
+        f"覆盖在册/归档学生：{result.students} 人",
+    ]
+    if result.mode != MODE_ENCRYPTED:
+        lines.append("已按单次随机代号完成脱敏处理，不含姓名、学号、联系方式与自由文本。")
+    elif result.redacted_keys:
+        lines.append(f"已自动剔除 {result.redacted_keys} 项凭据与密钥字段。")
+    lines.append("")
+    lines.append("逐域清单：")
+    for item in result.domains:
+        state = _EXPORT_STATUS_LABELS.get(item.status, item.status)
+        if item.status == STATUS_OK:
+            lines.append(f"· {item.label}：{state}（{item.files} 个文件，{item.records} 条记录）")
+        else:
+            lines.append(f"· {item.label}：{state}")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -138,6 +193,46 @@ def clear_summary_text(report: dict[str, Any]) -> str:
     if failed:
         text += "\n没删掉的：" + "；".join(failed)
     return text
+
+
+def _normalize_export_target(raw_path: str, suffix: str) -> Path:
+    target = Path(raw_path.strip())
+    if target.suffix.lower() != suffix:
+        target = target.with_suffix(suffix)
+    return target
+
+
+def _prepare_export_destination(
+    parent: QWidget,
+    raw_path: str,
+    suffix: str,
+    *,
+    store: CryptoStore,
+    on_invalid: Callable[[str], None] | None = None,
+) -> tuple[Path, bool] | None:
+    text = (raw_path or "").strip()
+    if not text:
+        return None
+    target = _normalize_export_target(text, suffix)
+    try:
+        target = validate_export_destination(target, suffix, store=store)
+    except ValueError as exc:
+        if on_invalid is not None:
+            on_invalid(str(exc))
+        return None
+    allow_overwrite = False
+    if target.exists():
+        answer = QMessageBox.question(
+            parent,
+            "确认覆盖文件",
+            f"目标文件已存在：\n{target}\n\n是否确认覆盖该文件？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return None
+        allow_overwrite = True
+    return target, allow_overwrite
 
 
 class GpaSchemeDialog(QDialog):
@@ -301,6 +396,176 @@ class GpaSchemeDialog(QDialog):
         if self._validated() is not None:
             super().accept()
 
+class FullExportArchiveDialog(TaskDialog):
+    """全量加密归档导出对话框：二次鉴权登录密码 + 敏感库同步校验 + 独立导出口令。"""
+
+    def __init__(
+        self,
+        parent: QWidget,
+        store: CryptoStore,
+        username: str,
+        vault: Any,
+        *,
+        choose_destination: Callable[[], str] | None = None,
+    ) -> None:
+        super().__init__(parent, "全量加密归档导出")
+        self._store = store
+        self._username = username
+        self._vault = vault
+        self._choose_destination = choose_destination or self._default_destination
+        self.result: FullExportResult | None = None
+        self.unlocked_vault = False
+        self.resize(520, 410)
+
+        vault_locked = not bool(vault is not None and getattr(vault, "unlocked", False))
+        intro_text = (
+            "导出当前账户的全部业务数据为独立加密归档（不含登录凭据、会话令牌、找回材料与 API 密钥）。"
+        )
+        if vault_locked:
+            intro_text += "\n当前学生敏感资料库已锁定，校验登录密码后将同步完成敏感库校验。"
+        intro = QLabel(intro_text)
+        intro.setObjectName("Muted")
+        intro.setWordWrap(True)
+        intro.setTextFormat(Qt.TextFormat.PlainText)
+        self.body.addWidget(intro)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+        self.account_password = QLineEdit()
+        self.account_password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.account_password.setPlaceholderText("输入当前登录密码以完成二次鉴权")
+        form.addRow("当前登录密码", self.account_password)
+
+        self.export_passphrase = QLineEdit()
+        self.export_passphrase.setEchoMode(QLineEdit.EchoMode.Password)
+        self.export_passphrase.setPlaceholderText(f"至少 {PASSPHRASE_MIN_LEN} 位，首尾无空格，不能与登录密码相同")
+        form.addRow("独立导出口令", self.export_passphrase)
+
+        self.confirm_passphrase = QLineEdit()
+        self.confirm_passphrase.setEchoMode(QLineEdit.EchoMode.Password)
+        self.confirm_passphrase.setPlaceholderText("再次输入独立导出口令")
+        form.addRow("确认导出口令", self.confirm_passphrase)
+        self.body.addLayout(form)
+
+        self.validation_label = QLabel("")
+        self.validation_label.setObjectName("Danger")
+        self.validation_label.setWordWrap(True)
+        self.validation_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.validation_label.hide()
+        self.body.addWidget(self.validation_label)
+        self.body.addWidget(self.status)
+
+        actions = QHBoxLayout()
+        actions.addStretch(1)
+        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn.setObjectName("Ghost")
+        self.cancel_btn.setMinimumHeight(36)
+        self.cancel_btn.clicked.connect(self.reject)
+        actions.addWidget(self.cancel_btn)
+
+        self.export_btn = QPushButton("选择位置并导出")
+        self.export_btn.setObjectName("Primary")
+        self.export_btn.setMinimumHeight(36)
+        self.export_btn.clicked.connect(self._on_submit)
+        actions.addWidget(self.export_btn)
+        self.body.addLayout(actions)
+
+        for field in (self.account_password, self.export_passphrase, self.confirm_passphrase):
+            field.textChanged.connect(self._clear_validation)
+
+    def _clear_validation(self) -> None:
+        self.validation_label.hide()
+        self.validation_label.setText("")
+
+    def _show_error(self, message: str) -> None:
+        self.validation_label.setText(message)
+        self.validation_label.show()
+
+    def _default_destination(self) -> str:
+        default_name = f"朝夕工作台_全量归档_{date.today().isoformat()}.enc"
+        path, _filter = QFileDialog.getSaveFileName(
+            self,
+            "导出全量加密归档",
+            default_name,
+            "全量加密归档 (*.enc)",
+            "",
+            QFileDialog.Option.DontConfirmOverwrite,
+        )
+        return path
+
+    def _validate_inputs(self) -> tuple[str, str] | None:
+        pwd = self.account_password.text()
+        phrase = self.export_passphrase.text()
+        confirm = self.confirm_passphrase.text()
+        if not pwd:
+            self._show_error("请输入当前账户登录密码。")
+            return None
+        if len(phrase) < PASSPHRASE_MIN_LEN:
+            self._show_error(f"独立导出口令至少需要 {PASSPHRASE_MIN_LEN} 个字符。")
+            return None
+        if phrase.strip() != phrase:
+            self._show_error("独立导出口令首尾不能有空格。")
+            return None
+        if phrase == pwd:
+            self._show_error("独立导出口令不能与当前登录密码相同。")
+            return None
+        if phrase != confirm:
+            self._show_error("两次输入的独立导出口令不一致。")
+            return None
+        return pwd, phrase
+
+    def _on_submit(self) -> None:
+        validated = self._validate_inputs()
+        if validated is None:
+            return
+        pwd, phrase = validated
+        raw_path = (self._choose_destination() or "").strip()
+        if not raw_path:
+            return
+        prepared = _prepare_export_destination(
+            self,
+            raw_path,
+            ARCHIVE_SUFFIX,
+            store=self._store,
+            on_invalid=self._show_error,
+        )
+        if prepared is None:
+            return
+        dest, allow_overwrite = prepared
+
+        def work() -> tuple[FullExportResult, bool]:
+            did_unlock = False
+            if self._vault is not None and not getattr(self._vault, "unlocked", False):
+                self._vault.unlock(pwd)
+                did_unlock = True
+            account = ExportAccount(store=self._store, username=self._username, vault=self._vault)
+            exported = export_encrypted_archive(
+                dest,
+                account_context=account,
+                account_password=pwd,
+                export_passphrase=phrase,
+                allow_overwrite=allow_overwrite,
+            )
+            return exported, did_unlock
+
+        def done(payload: tuple[FullExportResult, bool]) -> None:
+            exported, did_unlock = payload
+            self.result = exported
+            self.unlocked_vault = did_unlock
+            self.accept()
+
+        def failed(exc: BaseException) -> None:
+            self._show_error(str(exc))
+
+        self.execute(
+            work,
+            done,
+            "正在完成二次鉴权并加密导出全部业务数据…",
+            controls=(self.account_password, self.export_passphrase, self.confirm_passphrase),
+            on_error=failed,
+        )
+
+
 class SettingsPage(QWidget):
     """设置页。
 
@@ -316,6 +581,7 @@ class SettingsPage(QWidget):
     library_cleared = Signal(int, int, int)
     student_data_cleared = Signal()
     gpa_scheme_changed = Signal(str)
+    vault_state_changed = Signal()
 
     def __init__(
         self,
@@ -328,6 +594,7 @@ class SettingsPage(QWidget):
         self._store = store if store is not None else CryptoStore(root)
         self._username = ""
         self.vault = None
+        self._last_vault_unlocked = False
         self.data_bus = None
         self._gpa_settings = load_settings()
         #: 由主窗口注入：返回当前要导出的记录列表（可能为空）
@@ -342,6 +609,11 @@ class SettingsPage(QWidget):
         self._gpa_settings = load_settings(self._store, self._username)
         self._sync_gpa_card()
         self._sync_privacy_card()
+        logged_in = bool(self._username)
+        if hasattr(self, "_full_archive_btn"):
+            self._full_archive_btn.setEnabled(logged_in)
+        if hasattr(self, "_full_report_btn"):
+            self._full_report_btn.setEnabled(logged_in)
 
     def set_export_provider(self, provider: Callable[[], list[dict[str, Any]]]) -> None:
         self._export_provider = provider
@@ -397,10 +669,48 @@ class SettingsPage(QWidget):
         exp_card = make_glass_card(object_name="GlassCard", reveal=True, tone="primary")
         exp = QVBoxLayout(exp_card)
         exp.setContentsMargins(24, 20, 24, 20)
-        exp.setSpacing(10)
+        exp.setSpacing(12)
 
-        exp_title = QLabel("导出")
-        exp_title.setObjectName("H2")
+        full_row = QHBoxLayout()
+        full_text = QVBoxLayout()
+        full_text.setSpacing(4)
+        full_title = QLabel("一键导出全部数据")
+        full_title.setObjectName("H2")
+        full_text.addWidget(full_title)
+        full_note = QLabel(
+            "直接读取当前账户学生名册、历学期成绩、学年奖学金、侧写意愿、心理谈话及课表抽签历史，"
+            "提供独立口令加密归档（.enc）与随机代号脱敏汇总报表（.xlsx）。"
+        )
+        full_note.setObjectName("Muted")
+        full_note.setWordWrap(True)
+        full_note.setTextFormat(Qt.TextFormat.PlainText)
+        full_text.addWidget(full_note)
+        full_row.addLayout(full_text, 1)
+
+        self._full_archive_btn = QPushButton("全量加密归档")
+        self._full_archive_btn.setObjectName("Primary")
+        self._full_archive_btn.setAccessibleName("全量加密归档导出")
+        self._full_archive_btn.setToolTip("二次鉴权后使用独立导出口令打包加密全部业务数据（不含账号凭据与密钥）")
+        self._full_archive_btn.setMinimumHeight(38)
+        self._full_archive_btn.clicked.connect(self._do_full_encrypted_export)
+        full_row.addWidget(self._full_archive_btn)
+
+        self._full_report_btn = QPushButton("脱敏汇总报表")
+        self._full_report_btn.setObjectName("Ghost")
+        self._full_report_btn.setAccessibleName("脱敏汇总报表导出")
+        self._full_report_btn.setToolTip("生成按单次随机代号脱敏的多表汇总 Excel，不含姓名、学号与自由文本")
+        self._full_report_btn.setMinimumHeight(38)
+        self._full_report_btn.clicked.connect(self._do_full_deidentified_export)
+        full_row.addWidget(self._full_report_btn)
+        exp.addLayout(full_row)
+
+        exp_sep = QFrame()
+        exp_sep.setFixedHeight(1)
+        exp_sep.setObjectName("AccountDivider")
+        exp.addWidget(exp_sep)
+
+        exp_title = QLabel("当前智育分析表导出")
+        exp_title.setObjectName("H3")
         exp_row = QHBoxLayout()
         exp_text = QVBoxLayout()
         exp_text.setSpacing(4)
@@ -428,6 +738,7 @@ class SettingsPage(QWidget):
         self._exp_status = QLabel("")
         self._exp_status.setObjectName("Muted")
         self._exp_status.setWordWrap(True)
+        self._exp_status.setTextFormat(Qt.TextFormat.PlainText)
         self._exp_status.hide()
         exp.addWidget(self._exp_status)
         box.addWidget(exp_card)
@@ -632,28 +943,39 @@ class SettingsPage(QWidget):
         if not hasattr(self, "_lock_minutes_box"):
             return
         self._set_privacy_status("")
+        self._last_vault_unlocked = bool(self.vault is not None and self.vault.unlocked)
         if self.vault is not None:
             idx = self._lock_minutes_box.findData(self.vault.lock_minutes)
             if idx >= 0:
                 with QSignalBlocker(self._lock_minutes_box):
                     self._lock_minutes_box.setCurrentIndex(idx)
-        self._refresh_privacy_status()
+        self._refresh_privacy_status(emit_change=False)
 
-    def _refresh_privacy_status(self) -> None:
+    def sync_vault_state(self) -> None:
+        """供主窗统一联动调用的锁态刷新，不重复广播信号。"""
+        self._refresh_privacy_status(emit_change=False)
+
+    def _refresh_privacy_status(self, *, emit_change: bool = True) -> None:
         if not hasattr(self, "_lock_state_label"):
             return
         unlocked = bool(self.vault is not None and self.vault.unlocked)
+        changed = unlocked != self._last_vault_unlocked
+        self._last_vault_unlocked = unlocked
         self._lock_state_label.setText(
             "学生敏感资料：已解锁" if unlocked else "学生敏感资料：已锁定"
         )
         if hasattr(self, "_privacy_dot"):
             self._privacy_dot.set_tone("success" if unlocked else "muted")
         self._lock_now_btn.setEnabled(unlocked)
+        if changed and emit_change:
+            self.vault_state_changed.emit()
 
     def _lock_vault_now(self) -> None:
         if self.vault is not None:
             self.vault.lock()
-        self._refresh_privacy_status()
+        self._last_vault_unlocked = False
+        self._refresh_privacy_status(emit_change=False)
+        self.vault_state_changed.emit()
 
     def _on_lock_minutes_changed(self) -> None:
         if self.vault is None or not self._username:
@@ -992,6 +1314,93 @@ class SettingsPage(QWidget):
             self._set_update_status(f"v{plan.version} 已下载。")
 
     # ---------------------------------------------------------------- 导出
+    def _do_full_encrypted_export(self) -> None:
+        if not self._username:
+            QMessageBox.warning(self, "还不知道是谁", "请先登录后再导出全量数据。")
+            return
+        if self.vault is None:
+            QMessageBox.warning(self, "无法导出", "当前会话未挂载敏感资料库，请重新登录后再试。")
+            return
+        dialog = FullExportArchiveDialog(self, self._store, self._username, self.vault)
+        accepted = bool(dialog.exec())
+        result = dialog.result
+        did_unlock = dialog.unlocked_vault
+        dialog.deleteLater()
+        if did_unlock:
+            self._refresh_privacy_status()
+            self.vault_state_changed.emit()
+        if not accepted or result is None:
+            return
+        manifest = format_full_export_manifest(result)
+        self._exp_status.setText(f"已导出全量加密归档 → {result.path}（覆盖 {result.students} 名学生）")
+        self._exp_status.show()
+        QMessageBox.information(self, "全量加密归档导出完成", manifest)
+
+    def _do_full_deidentified_export(self) -> None:
+        if not self._username:
+            QMessageBox.warning(self, "还不知道是谁", "请先登录后再导出汇总报表。")
+            return
+        default_name = f"朝夕工作台_脱敏汇总_{date.today().isoformat()}.xlsx"
+        raw_path, _filter = QFileDialog.getSaveFileName(
+            self,
+            "导出脱敏汇总报表",
+            default_name,
+            "Excel 工作簿 (*.xlsx)",
+            "",
+            QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if not raw_path:
+            return
+
+        def invalid(message: str) -> None:
+            self._exp_status.setText(f"无法导出脱敏汇总报表：{message}")
+            self._exp_status.show()
+            QMessageBox.warning(self, "导出目标无效", message)
+
+        prepared = _prepare_export_destination(
+            self,
+            raw_path,
+            REPORT_SUFFIX,
+            store=self._store,
+            on_invalid=invalid,
+        )
+        if prepared is None:
+            return
+        target, allow_overwrite = prepared
+
+        self._full_report_btn.setEnabled(False)
+        self._full_report_btn.setText("正在导出…")
+        self._exp_status.setText("正在生成脱敏汇总报表…")
+        self._exp_status.show()
+
+        account = ExportAccount(store=self._store, username=self._username, vault=self.vault)
+
+        def done(result: FullExportResult) -> None:
+            self._full_report_btn.setEnabled(bool(self._username))
+            self._full_report_btn.setText("脱敏汇总报表")
+            manifest = format_full_export_manifest(result)
+            self._exp_status.setText(f"已导出脱敏汇总报表 → {result.path}（生成 {result.students} 个随机代号）")
+            self._exp_status.show()
+            QMessageBox.information(self, "脱敏汇总报表导出完成", manifest)
+
+        def failed(exc: BaseException) -> None:
+            self._full_report_btn.setEnabled(bool(self._username))
+            self._full_report_btn.setText("脱敏汇总报表")
+            self._exp_status.setText(f"脱敏汇总报表导出失败：{exc}")
+            self._exp_status.show()
+            QMessageBox.critical(self, "导出失败", str(exc))
+
+        run_async(
+            self,
+            lambda: export_deidentified_report(
+                target,
+                account_context=account,
+                allow_overwrite=allow_overwrite,
+            ),
+            on_done=done,
+            on_error=failed,
+        )
+
     def _do_export(self, *, anonymized: bool) -> None:
         records: list[dict[str, Any]] = []
         if self._export_provider is not None:
@@ -1047,6 +1456,7 @@ class SettingsPage(QWidget):
 
         if not unlock(self, self.vault, force=True):
             return
+        self._refresh_privacy_status(emit_change=True)
         dialog = TaskDialog(self, "清除当前账户学生数据")
         dialog.setMinimumWidth(550)
         info = label("")

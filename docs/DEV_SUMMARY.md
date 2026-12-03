@@ -11,8 +11,8 @@
 > `SGMS_v1.7_Dev_Charter.md`、`SGMS_v1.8_Dev_Charter.md`、
 > `ACTIVATION_REMOVAL.md`。文末第 20 节有旧引用对照表。
 >
-> 对应版本：**v2.0.2**（`core/version.py` 的 `CURRENT_VERSION`）
-> 最后更新：2026-12-02
+> 对应版本：**v2.1.0**（`core/version.py` 的 `CURRENT_VERSION`）
+> 最后更新：2026-12-03
 
 ---
 
@@ -2897,3 +2897,25 @@ v1.9.2 发出去之后，现场报回来四个症状。四个都不是"功能没
 - **阶段 B1（#54 · 安装矩阵与冻结 exe 自检）**：`dist/`、`release/` 单文件包与安装后 `transcript-lens.exe` 三处逐字节一致；冻结 exe `--selfcheck` = `RESULT: ALL OK`（RC=0），`--bootcheck` = `BOOTCHECK: ALL OK`（RC=0）。隔离宿主机矩阵完成 11 项全场景测试（干净安装、静默升级、同版覆盖、静默降级中止、交互降级二次确认、交互取消退出、卸载器目录不一致阻断、卸载器缺失阻断、旧程序运行中阻断、先卸载再全新安装、自定义路径安装 + 装后自检 + 卸载清理宿主机 HKCU 零残留），隔离 `SGMS` 的 `users.json` 与 `u_00aef139/grades.enc` 逐字节零损毁。
 - **阶段 B2（#55 · 冻结包前端 150% DPI 抽检）**：冻结包 `ui/styles.qss` 与 11 个 UI 核心模块字节码 100% 吻合 `f3d7f06`；45 项前端守卫及 `test_v202_materials.py` + `test_party_page.py`（41 项）全通过；150% DPI 真机常规与最大化（`tlMaximized="true"`）抽检通过（行首品牌蓝对勾、多选蓝呼吸描边、阶段列红底金字胶囊未回退 D1、确立日期日历星期头无裁切、主窗切页与悬停零抖动/零空白残留，残留进程为 0）。
 - **阶段 C（#56 · 产物替换、三方一致与全量回归）**：本地 `dist/` 与 `release/` 已替换为上述现行产物并清理混淆旧包；`dist/transcript-lens.exe.sha256`、`release/*.sha256`、`CHANGELOG_v2.0.2.md`、`docs/DEV_SUMMARY.md`、`docs/DISTRIBUTION.md`、`README.md` / `README.en.md`、`release/release_notes_v2.0.2.md` 三方哈希一致；全量 pytest 分批回归 **1254 passed / 0 failed**（`tests/` 1210 + `tools/` 44）；`main.py --selfcheck` = `RESULT: ALL OK`（`docs/` 白名单 6 文件通过）。
+
+---
+
+### 32.8 v2.1.0 迭代（个人中心重构、摇号课表、分析排序、全量导出与仪表盘重布局）
+
+本轮将 `core/version.py` 的 `CURRENT_VERSION` 升格为 **`2.1.0`**，并在 `core/migrator.py` 补齐 `2.0.2 -> 2.1.0` 迁移跳（新数据载荷按需懒创建，零破坏旧库）。封板四文件（`core/calculator.py`、`core/parser.py`、`core/validator.py`、`tests/test_calc.py`）零改动。
+
+#### 五项核心能力落地位置
+
+| 项 | 核心实现 | 测试覆盖 |
+|---|---|---|
+| 1. 个人中心展示名解耦与悬浮大块卡片重构 | `core/crypto_store.py`、`ui/pages/account_page.py`、`ui/main_window.py`、`ui/welcome.py`、`ui/pages/workbench_page.py` | `tests/test_display_name.py`、`tests/test_account_page.py` |
+| 2. 摇号选人关联课表（`.enc` 加密与统一抽签接口） | `core/lottery.py`、`core/database.py`、`core/student_deletion.py`、`ui/pages/lottery_page.py` | `tests/test_lottery.py`、`tests/test_lottery_page.py` |
+| 3. 智育分析页表头一键点击排序（禁用 `setSortingEnabled`，`_view_order` 稳定重排） | `ui/pages/analysis_page.py` | `tests/test_analysis_sort.py` |
+| 4. 程序设置页一键导出全部数据（加密归档 / 脱敏汇总报表 + 原子防覆盖提交） | `core/full_export.py`、`core/exporter.py`、`ui/pages/settings_page.py` | `tests/test_full_export.py` |
+| 5. 仪表盘重布局（一键选人 / 今日待办 / 心灵预警圆环图 + 锁库即时清空） | `ui/pages/workbench_page.py`、`ui/widgets/workbench_ring.py`、`ui/workbench_widgets.py`、`core/workbench_cleanup.py` | `tests/test_workbench_dashboard.py` |
+
+#### 阶段 4A 源码基线验收（Commit 1 预检）
+
+- **全量回归**：`pytest` 分 5 批执行（清 `PYTHONHOME` + `PYTHONPATH=.deps\v200`，offscreen），总计 **1330 passed / 0 failed**（`tests/` 1286 项 + `tools/` 44 项）；`tests/test_v202_materials.py` 已将 `lottery_page` 纳入全页高级材质、呼吸动效与零 `QGraphicsOpacityEffect` 守卫（25 passed）。
+- **源码自检与真机启动**：`main.py --selfcheck` = `RESULT: ALL OK`（封板四文件 SHA-256 全部吻合、凭据反扫 0 命中、`docs/` 严格 6 文件白名单通过、无死链接、`ui/` 0 处版本号字面量）；`main.py --bootcheck` = `BOOTCHECK: ALL OK`（主窗 `isVisible()`、`opacity=1.000`）。
+- **待办（阶段 4B / 4C）**：单文件 / 安装向导重打包、11 项安装矩阵、150% DPI 冻结包像素抽检及新包字节数 / SHA-256 回填，待后续打包验收完成后补充（本节暂不预填产物哈希）。

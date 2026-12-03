@@ -104,10 +104,12 @@ def _tile(icon, title, summary, callback, tone):
 class MentorPage(QWidget):
     open_student = Signal(str)
     model_center = Signal()
+    vault_state_changed = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.vault = None
+        self._last_unlocked = False
         surface = QWidget()
         box = QVBoxLayout(surface)
         box.setContentsMargins(24, 20, 24, 20)
@@ -199,9 +201,14 @@ class MentorPage(QWidget):
 
     def set_vault(self, vault):
         self.vault = vault
+        self._last_unlocked = bool(self.vault and self.vault.unlocked)
         self._set_status("")
         self.reload()
-        self._poll()
+        self._poll(emit_change=False)
+
+    def sync_vault_state(self) -> None:
+        """供主窗统一联动调用的锁态刷新，不重复广播信号。"""
+        self._poll(emit_change=False)
 
     def reload(self):
         previous = self.classes.currentText()
@@ -214,8 +221,10 @@ class MentorPage(QWidget):
         if index >= 0:
             self.classes.setCurrentIndex(index)
 
-    def _poll(self):
+    def _poll(self, *, emit_change: bool = True):
         state = bool(self.vault and self.vault.unlocked)
+        changed = state != self._last_unlocked
+        self._last_unlocked = state
         self.access.setText("锁定资料" if state else "解锁练习")
         self.access.setEnabled(bool(self.vault and self.vault.username))
         if hasattr(self, "_lock_dot"):
@@ -224,13 +233,21 @@ class MentorPage(QWidget):
             tile.setEnabled(state)
         if not state:
             self._set_status("")
+        if changed and emit_change:
+            self.vault_state_changed.emit()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._poll(emit_change=False)
 
     def _toggle(self):
         if self.vault and self.vault.unlocked:
             self.vault.lock()
-        else:
-            unlock(self, self.vault)
-        self._poll()
+            self._poll(emit_change=False)
+            self.vault_state_changed.emit()
+        elif unlock(self, self.vault):
+            self._poll(emit_change=False)
+            self.vault_state_changed.emit()
 
     def _rows(self):
         rows = StudentStore(store=self.vault.store, username=self.vault.username).rows(include_archived=False)
@@ -292,6 +309,7 @@ class MentorPage(QWidget):
     def _configure(self):
         if not unlock(self, self.vault, force=True):
             return
+        self._poll(emit_change=True)
         form = fields(self, "学校授权与 1:N 校准", [
             ("reference", "部署授权和校准报告编号", ""),
             ("threshold", "报告中的候选阈值", ""),

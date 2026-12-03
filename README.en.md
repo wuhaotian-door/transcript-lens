@@ -25,9 +25,12 @@ data directory.
 ## Features
 
 ### Workbench
-- Home page after login: class size, semester grade records, regulation overview, today's to-dos,
-  and quick actions
-- Metric cards and progress ring animate in and stop when the page is hidden
+- Home page after login: one-click student picker card, standalone today's to-dos card,
+  mental-health alert ring chart, and quick actions
+- The mental-health ring shows a locked placeholder while the sensitive vault is locked (and
+  clears immediately on lock, sign-out, or account switch); once unlocked, hovering or clicking
+  an alert sector lists the matching students and jumps straight to their detail page by ID
+- Metric cards and charts animate in and stop when the page is hidden
 
 ### Academic analysis
 - Reads `.xlsx` / `.xls`; the engine is picked from the file's magic bytes, so "fake xlsx"
@@ -35,6 +38,8 @@ data directory.
 - Semester selector (freshman fall → senior spring); imports are appended to the growth archive
 - Three-step manual confirmation (category, credits, anchor check) before anything is written
 - Three weighting scopes at any time: required only / required + limited-elective / all
+- Click column headers to toggle ascending / descending / default order stably (without
+  changing export order), keeping empty values at the bottom
 - Per-row warnings: failed courses, absences, out-of-range scores, credit anomalies, with
   one-click drill-down into that student's profile
 
@@ -112,9 +117,21 @@ data directory.
 - The inference backend can be installed into the app-private directory; on failure the full
   command is shown for manual retry
 
+### Schedule-aware student picker
+- Reads directly from the student master record (`sid:` key); period tables, class/personal
+  schedules, student exceptions, pause pools, and draw history are all encrypted as `.enc`
+- Imports `.xls` / `.xlsx` / `.csv` schedules with merge/replace preview, filters busy students by
+  "student exception → personal schedule → class schedule" priority, and supports undo, new
+  rounds, and force draw
+
 ### Diagnostics
 - Every critical error dialog has a **Copy error info** button that puts the full
   traceback, log path, and log tail on the clipboard
+- **Account center**: floating card grid with an editable display name decoupled from the
+  login username, session tokens, and recovery code
+- **One-click full export**: Settings supports both encrypted full archive (re-authenticated,
+  separate passphrase, excluding credentials/tokens/recovery secrets) and redacted summary
+  workbook with atomic overwrite protection
 - Tiered encrypted local storage (grades / app data / sensitive records), bulk moral-score import, grade-store deletion with
   inventory and double confirmation, grade-change audit log, configurable GPA, appearance and
   animation toggles, online update with split publishing
@@ -190,18 +207,19 @@ does not move the unpack location.
    and counseling
 5. **Party development** → select students and bulk-mark stage, academic year, and confirmation date
 6. **Mentor self-check** → after importing photos and rosters, run photo/name and mistake drills
-7. **Scholarships** → import moral scores (bulk supported) → quotas → results
-8. **Settings** → regulation library, updates, GPA scheme, privacy and security, appearance,
-   delete the grade store
+7. **Student picker** → import class/personal schedules and period times, then draw available students
+8. **Scholarships** → import moral scores (bulk supported) → quotas → results
+9. **Settings** → regulation library, full data export, updates, GPA scheme, privacy and security,
+   appearance, delete the grade store
 
 ## Layout
 
 ```
-core/        parsing, validation, weighting, encrypted storage, sensitive vault, policy search,
-             photo matching, updater, local inference
+core/        parsing, validation, weighting, encrypted storage, sensitive vault, schedule lottery,
+             full export, policy search, photo matching, updater, local inference
 ui/          PySide6 interface (frameless windows, pages, dialogs, mist materials, stylesheet)
 ai/          local templates (cloud adapter is an inert placeholder)
-tests/       unit tests and fake fixtures (1254 cases, including 44 under tools/)
+tests/       unit tests and fake fixtures (1330 cases, including 44 under tools/)
 tools/       release helpers (part splitting)
 update/      version manifest (GitHub raw first, Gitee fallback) and model manifest (Gitee raw)
 docs/        developer handbook, 2.0 contract, update guide, distribution and release SOP

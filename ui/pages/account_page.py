@@ -1,55 +1,59 @@
-"""👤 个人中心页（Spec 七）。
+"""个人中心页（Spec 七）。
 
-当前账号名 + 找回邮箱 + [重新生成找回码] + [切换账号] + [修改密码] + 关于信息。
+当前账号展示名与登录账号、找回邮箱、[重新生成找回码]、[切换账号]、[修改密码]、归档管理与版本信息。
 
 ★ 改名说明：Spec 六 把「侧写辅导」定名为 ``profile_page.py``，
   所以"个人中心"落在本模块，别走错。
 
+★ 展示名与登录账号解耦（v2.1.0）：
+--------------------------------
+展示名 ``display_name`` 保存在 ``u_<uid>/profile.json.enc`` 中，通过
+``CryptoStore.get_display_name`` / ``CryptoStore.set_display_name`` 读写，
+仅用于个人中心、顶栏、工作台与欢迎页问候展示，不影响登录账号、会话令牌与找回码。
+
 ★ 为什么「重新生成找回码」要再问一次密码
 ----------------------------------------
-
 生成找回码 = 用一把新的钥匙把**库密钥**重新包一遍 —— 所以手里必须有库密钥。
 而库密钥只有输过密码才拿得到（自动登录的令牌里刻意不放它，见
 ``core/session_token.py``）。所以这一步会弹一个小框让你输密码，
 输对了才发新码。
 
-这不是多此一举：它顺带挡住了"别人趁你没锁屏，偷偷把找回码换成他自己的邮箱"。
-
 ★ 「修改密码」怎么做的
 --------------------
-
 改密码**不是**把整个成绩库重新加密一遍 —— 库密钥不随密码变，只是换一把
-钥匙去包它（``CryptoStore.change_password`` 就是干这个的）。所以：
-
-* 快；也不存在"改一半失败、半个库是新钥匙半个库是旧钥匙"的风险；
-* **找回码不受影响** —— 它包的是同一把库密钥；
-* 但**已经泄漏出去的那把库密钥不会失效**（这个取舍写在 ``crypto_store`` 开头）。
-
-改完顺手把「7 天自动登录」的令牌清掉：改密码的动机通常就是"把别人挡在外面"，
-而令牌是免密码入口，留着它等于门没锁。
+钥匙去包它（``CryptoStore.change_password`` 就是干这个的），并清除旧自动登录令牌。
 """
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
-from shiboken6 import isValid
+from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
+from shiboken6 import isValid
 
-from core.crypto_store import CryptoError, CryptoStore, WrongPasswordError
+from core.crypto_store import (
+    DISPLAY_NAME_MAX_LEN,
+    CryptoError,
+    CryptoStore,
+    UnknownUserError,
+    WrongPasswordError,
+)
 from core.database import StudentStore
 from core.email_recovery import mail_configured, try_send_recovery_mail
 from core.recovery import RecoveryError, enable_recovery, recovery_info
@@ -58,24 +62,26 @@ from core.user_store import ROSTER_WRITE_LOCK
 from core.version import CURRENT_VERSION
 from ui.materials import BreathingIndicator, make_glass_card, make_page_hero
 from ui.recovery_code_dialog import show_recovery_code
+from ui.widgets.profile_reading import profile_scroll
 from ui.workbench_widgets import TaskDialog, button, label, review_table
 from ui.workers import run_async
-from ui.widgets.profile_reading import profile_scroll
 
 __all__ = ["AccountPage"]
 
 #: 新密码最短长度。必须和 ui/login_window.MIN_PASSWORD_LENGTH 一致 ——
 #: 注册时要求 8 位、改密码却允许 4 位的话，等于给自己开了个后门。
-#: 那边 import 本模块会成环（login_window ← account_page），所以这里
+#: 那边 import 本模块会成环（login_window <- account_page），所以这里
 #: 不去 import 它，而是用一条自检把两个数字钉在一起
 #: （见文件末尾的 :func:`password_length_consistent`）。
 MIN_PASSWORD_LENGTH = 8
 
 _ABOUT = (
     ("程序", "朝夕工作台"),
-    # ★ v1.8 修正：这里原来硬编码 "v1.0"（charter v1.8 第五节点名的旧 bug）。
+    # ★ v1.8 修正：这里原来硬编码了旧版本号字面量，现统一从 core.version 读取。
     ("版本", f"v{CURRENT_VERSION}"),
 )
+
+_DEFAULT_NAME_HINT = f"输入 1 至 {DISPLAY_NAME_MAX_LEN} 个字符，保存后顶栏与工作台即时同步。"
 
 
 def _mask_email(address: str) -> str:
@@ -87,15 +93,100 @@ def _mask_email(address: str) -> str:
     return f"{head}***@{domain}"
 
 
+def _wrap_label(widget: QLabel) -> QLabel:
+    """配置自动换行与最小宽度约束，防止窄屏下把网格列撑宽。"""
+    widget.setTextFormat(Qt.TextFormat.PlainText)
+    widget.setWordWrap(True)
+    widget.setMinimumWidth(0)
+    widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+    return widget
+
+
+class _FloatingCardHost(QWidget):
+    """纯 QPainter 悬浮投影外壳，内部承载单层晨雾玻璃卡片（零 graphicsEffect）。"""
+
+    def __init__(self, card: QWidget, *, radius: float = 12.0, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._card = card
+        self._radius = float(radius)
+        self.setObjectName("AccountFloatingHost")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        layout = QVBoxLayout(self)
+        # 留出四周微弱投影空间，卡片在网格中呈悬浮漂浮质感
+        layout.setContentsMargins(4, 3, 4, 7)
+        layout.setSpacing(0)
+        layout.addWidget(card)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802 - Qt API
+        card_geo = self._card.geometry()
+        if card_geo.width() <= 4 or card_geo.height() <= 4:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        base = QRectF(card_geo)
+        for spread, dy, alpha in ((3.0, 4.0, 8), (2.0, 2.5, 11), (1.0, 1.5, 14)):
+            shadow_rect = base.adjusted(-spread, -spread + dy, spread, spread + dy)
+            painter.setBrush(QColor(15, 23, 42, alpha))
+            painter.drawRoundedRect(shadow_rect, self._radius + spread, self._radius + spread)
+
+
+class _AccountAvatarBadge(QWidget):
+    """纯矢量人物首字徽章，无任何图片资源或 emoji 依赖。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._initial = "未"
+        self._active = False
+        self.setFixedSize(54, 54)
+
+    def set_identity(self, display_name: str, *, active: bool) -> None:
+        text = (display_name or "").strip()
+        self._initial = text[0].upper() if text else "未"
+        self._active = bool(active and text)
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802 - Qt API
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+
+        grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        if self._active:
+            grad.setColorAt(0.0, QColor("#3B82F6"))
+            grad.setColorAt(1.0, QColor("#1D4ED8"))
+            border_color = QColor(191, 219, 254, 210)
+        else:
+            grad.setColorAt(0.0, QColor("#94A3B8"))
+            grad.setColorAt(1.0, QColor("#64748B"))
+            border_color = QColor(203, 213, 225, 210)
+
+        path = QPainterPath()
+        path.addEllipse(rect)
+        painter.fillPath(path, grad)
+        painter.setPen(QPen(border_color, 1.4))
+        painter.drawEllipse(rect)
+
+        font = QFont(self.font())
+        font.setPixelSize(22)
+        font.setWeight(QFont.Weight.Bold)
+        painter.setFont(font)
+        painter.setPen(QColor("#FFFFFF"))
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._initial)
+
+
 class AccountPage(QWidget):
     """个人中心。
 
     Signals:
         switch_account(): 用户点了「切换账号」，主窗口负责回到登录窗。
+        archives_changed(): 归档学生恢复后通知关联页面刷新名册。
+        display_name_changed(str): 个人展示名更新后通知顶栏与工作台即时同步。
     """
 
     switch_account = Signal()
     archives_changed = Signal()
+    display_name_changed = Signal(str)
 
     def __init__(
         self,
@@ -109,20 +200,61 @@ class AccountPage(QWidget):
         #: v1.9.8：没有发信配置时，新找回码直接显示，不寄邮件。
         self._mail_ready = mail_configured(root)
         self._username = ""
+        self._display_name = ""
         self._archive_revision = 0
         self._build()
 
+    @property
+    def display_name(self) -> str:
+        """当前账户生效的展示名。"""
+        return self._display_name
+
+    def _resolve_display_name(self, username: str) -> str:
+        user = (username or "").strip()
+        if not user:
+            return ""
+        getter = getattr(self._store, "get_display_name", None)
+        if not callable(getter):
+            return user
+        try:
+            resolved = getter(user)
+            return resolved.strip() if isinstance(resolved, str) and resolved.strip() else user
+        except (UnknownUserError, CryptoError, OSError):
+            return user
+
     def set_user(self, username: str) -> None:
         self._username = username or ""
-        self._user_label.setText(self._username or "未登录")
+        self._display_name = self._resolve_display_name(self._username)
+        logged_in = bool(self._username)
+
+        self._user_label.setText(self._display_name or "未登录")
+        self._login_name_label.setText(
+            f"登录账号：{self._username}" if logged_in else "请先登录辅导员账号"
+        )
+        self._avatar_badge.set_identity(self._display_name, active=logged_in)
+        self._update_login_pill(logged_in)
+
+        self._name_input.setText(self._display_name if logged_in else "")
+        self._name_input.setEnabled(logged_in)
+        self._rename_btn.setEnabled(logged_in)
+        self._set_name_status(
+            _DEFAULT_NAME_HINT if logged_in else "登录后可自定义工作台与问候语显示名称。"
+        )
+
+        self._pwd_btn.setEnabled(logged_in)
+        self._set_pwd_status("")
+        self._set_regen("")
+
         if hasattr(self, "_account_dot"):
-            self._account_dot.set_tone("success" if self._username else "muted")
+            self._account_dot.set_tone("success" if logged_in else "muted")
         self._refresh_recovery()
-        self._archive_count.setText("")
-        self._manage_archive_button.setEnabled(bool(self._username))
+        self._archive_count.setText(
+            "点击右侧按钮可检索并恢复已归档学生" if logged_in else "登录后查看归档名册"
+        )
+        self._manage_archive_button.setEnabled(logged_in)
         self.refresh_archives()
 
-    def showEvent(self, event):
+    def showEvent(self, event):  # noqa: N802 - Qt API
         super().showEvent(event)
         self.refresh_archives()
 
@@ -130,10 +262,12 @@ class AccountPage(QWidget):
     def _build(self) -> None:
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
+
         body = QWidget()
+        body.setObjectName("AccountSurface")
         box = QVBoxLayout(body)
-        box.setContentsMargins(24, 20, 24, 20)
-        box.setSpacing(15)
+        box.setContentsMargins(24, 20, 24, 24)
+        box.setSpacing(14)
 
         hero = make_page_hero()
         hero_row = QHBoxLayout(hero)
@@ -147,117 +281,369 @@ class AccountPage(QWidget):
         hero_title_row.addWidget(self._account_dot)
         title = QLabel("个人中心")
         title.setObjectName("PageHeroTitle")
+        title.setTextFormat(Qt.TextFormat.PlainText)
         hero_title_row.addWidget(title)
         hero_title_row.addStretch(1)
         hero_col.addLayout(hero_title_row)
-        hero_sub = QLabel("管理当前辅导员账号身份、登录安全、找回码与学生归档记录")
+        hero_sub = _wrap_label(
+            QLabel("管理个人展示名称、登录安全凭据、找回码与学生归档记录")
+        )
         hero_sub.setObjectName("PageHeroSub")
-        hero_sub.setWordWrap(True)
         hero_col.addWidget(hero_sub)
         hero_row.addLayout(hero_col, 1)
+
+        hero_badge = QLabel("本地加密账户")
+        hero_badge.setObjectName("HeroBadge")
+        hero_badge.setTextFormat(Qt.TextFormat.PlainText)
+        hero_row.addWidget(hero_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         box.addWidget(hero)
 
-        account = make_glass_card(object_name="GlassCard", reveal=True, tone="primary")
-        account_row = QHBoxLayout(account)
-        account_row.setContentsMargins(22, 18, 22, 18)
-        identity = QVBoxLayout()
-        identity.setSpacing(4)
-        current = QLabel("当前账号")
-        current.setObjectName("ProfileMeta")
-        identity.addWidget(current)
-        self._user_label = QLabel("未登录")
-        self._user_label.setObjectName("H2")
-        self._user_label.setWordWrap(True)
-        identity.addWidget(self._user_label)
-        account_row.addLayout(identity, 1)
+        # 7:5 非对称悬浮大块卡片网格（仅每张主卡挂载 reveal=True，内部无嵌套 reveal）
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(12)
+        grid.setColumnStretch(0, 7)
+        grid.setColumnStretch(1, 5)
+        self._grid = grid
 
-        switch = QPushButton("切换账号")
-        switch.setObjectName("Ghost")
-        switch.setMinimumHeight(36)
-        switch.clicked.connect(self._do_switch)
-        account_row.addWidget(switch)
-        box.addWidget(account)
+        profile_host, profile_card = self._build_profile_card()
+        ops_host, ops_card = self._build_operations_card()
+        security_host, security_card = self._build_security_card()
+        about_host, about_card = self._build_about_card()
 
-        security = make_glass_card(object_name="GlassCard", reveal=True, tone="verification")
-        security_box = QVBoxLayout(security)
-        security_box.setContentsMargins(22, 16, 22, 16)
-        security_box.setSpacing(12)
-        security_box.addWidget(self._section("账号安全"))
+        self._profile_card = profile_card
+        self._ops_card = ops_card
+        self._security_card = security_card
+        self._about_card = about_card
 
-        self._pwd_btn = QPushButton("修改密码")
-        self._pwd_btn.clicked.connect(self._do_change_password)
-        self._pwd_status = QLabel()
-        security_box.addLayout(self._action_row("登录密码", self._pwd_btn, self._pwd_status))
+        grid.addWidget(profile_host, 0, 0)
+        grid.addWidget(ops_host, 0, 1)
+        grid.addWidget(security_host, 1, 0)
+        grid.addWidget(about_host, 1, 1)
 
-        divider = QFrame()
-        divider.setFixedHeight(1)
-        divider.setStyleSheet("background: #E2E8F0; border: none;")
-        security_box.addWidget(divider)
-
-        self._regen_btn = QPushButton("生成找回码")
-        self._regen_btn.clicked.connect(self._do_regen)
-        self._regen_status = QLabel()
-        self._recovery_note = QLabel()
-        self._recovery_note.setObjectName("Muted")
-        self._recovery_note.setWordWrap(True)
-        security_box.addLayout(self._action_row(
-            "密码找回", self._regen_btn, self._regen_status, self._recovery_note,
-        ))
-        box.addWidget(security)
-
-        archive = make_glass_card(object_name="GlassCard", reveal=True, tone="amber")
-        archive_row = QHBoxLayout(archive)
-        archive_row.setContentsMargins(22, 16, 22, 16)
-        archive_text = QVBoxLayout()
-        archive_text.addWidget(self._section("归档管理"))
-        self._archive_count = label("", "Muted")
-        archive_text.addWidget(self._archive_count)
-        archive_row.addLayout(archive_text, 1)
-        self._manage_archive_button = button("管理归档", self._open_archives)
-        self._manage_archive_button.setEnabled(False)
-        archive_row.addWidget(self._manage_archive_button)
-        box.addWidget(archive)
-
-        about = make_glass_card(object_name="GlassCard", reveal=False)
-        about_row = QHBoxLayout(about)
-        about_row.setContentsMargins(22, 14, 22, 14)
-        about_row.addWidget(self._section("关于"))
-        version = QLabel("  ·  ".join(value for _, value in _ABOUT))
-        version.setObjectName("Muted")
-        version.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        version.setWordWrap(True)
-        about_row.addWidget(version, 1)
-        box.addWidget(about)
-        box.addStretch()
+        box.addLayout(grid)
+        box.addStretch(1)
         outer.addWidget(profile_scroll(body))
+
+    def _build_profile_card(self) -> tuple[_FloatingCardHost, QWidget]:
+        card = make_glass_card(object_name="GlassCard", reveal=True, tone="primary", radius=12.0)
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(14)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        head.addWidget(self._section("个人资料"), 1)
+        self._login_pill = QLabel("未登录")
+        self._login_pill.setTextFormat(Qt.TextFormat.PlainText)
+        self._login_pill.setObjectName("AccountStatusPillMuted")
+        head.addWidget(self._login_pill, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        layout.addLayout(head)
+
+        identity_panel = QFrame()
+        identity_panel.setObjectName("AccountInsetPanel")
+        id_row = QHBoxLayout(identity_panel)
+        id_row.setContentsMargins(16, 14, 16, 14)
+        id_row.setSpacing(14)
+        self._avatar_badge = _AccountAvatarBadge()
+        id_row.addWidget(self._avatar_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        id_col = QVBoxLayout()
+        id_col.setSpacing(4)
+        self._user_label = _wrap_label(QLabel("未登录"))
+        self._user_label.setObjectName("AccountDisplayName")
+        id_col.addWidget(self._user_label)
+
+        self._login_name_label = _wrap_label(QLabel("请先登录辅导员账号"))
+        self._login_name_label.setObjectName("ProfileMeta")
+        id_col.addWidget(self._login_name_label)
+        id_row.addLayout(id_col, 1)
+        layout.addWidget(identity_panel)
+
+        rename_title = QLabel("修改显示名称")
+        rename_title.setObjectName("H3")
+        rename_title.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(rename_title)
+
+        rename_desc = _wrap_label(
+            QLabel("仅用于个人中心、顶栏、工作台与欢迎页问候展示，不改动登录用户名与找回码。")
+        )
+        rename_desc.setObjectName("Muted")
+        layout.addWidget(rename_desc)
+
+        input_row = QHBoxLayout()
+        input_row.setSpacing(10)
+        self._name_input = QLineEdit()
+        self._name_input.setObjectName("AccountDisplayNameInput")
+        self._name_input.setAccessibleName("个人显示名称")
+        self._name_input.setPlaceholderText(f"输入显示名称（1~{DISPLAY_NAME_MAX_LEN} 字）")
+        self._name_input.setClearButtonEnabled(True)
+        self._name_input.setMinimumHeight(38)
+        self._name_input.setMinimumWidth(140)
+        self._name_input.setEnabled(False)
+        self._name_input.returnPressed.connect(self._do_rename_display_name)
+        input_row.addWidget(self._name_input, 1)
+
+        self._rename_btn = QPushButton("修改名称")
+        self._rename_btn.setObjectName("Primary")
+        self._rename_btn.setMinimumSize(104, 38)
+        self._rename_btn.setEnabled(False)
+        self._rename_btn.clicked.connect(self._do_rename_display_name)
+        input_row.addWidget(self._rename_btn, 0)
+        layout.addLayout(input_row)
+
+        self._name_status = _wrap_label(QLabel("登录后可自定义工作台与问候语显示名称。"))
+        self._name_status.setObjectName("Muted")
+        self._name_status.setMinimumHeight(20)
+        layout.addWidget(self._name_status)
+        layout.addStretch(1)
+
+        return _FloatingCardHost(card, radius=12.0), card
+
+    def _build_operations_card(self) -> tuple[_FloatingCardHost, QWidget]:
+        card = make_glass_card(object_name="GlassCard", reveal=True, tone="amber", radius=12.0)
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        head.addWidget(self._section("账号操作与归档"), 1)
+        head.addWidget(BreathingIndicator("amber", size=10))
+        layout.addLayout(head)
+
+        switch_panel = QFrame()
+        switch_panel.setObjectName("AccountInsetPanel")
+        switch_box = QVBoxLayout(switch_panel)
+        switch_box.setContentsMargins(15, 13, 15, 13)
+        switch_box.setSpacing(8)
+        switch_title = QLabel("切换账号")
+        switch_title.setObjectName("H3")
+        switch_title.setTextFormat(Qt.TextFormat.PlainText)
+        switch_box.addWidget(switch_title)
+        switch_desc = _wrap_label(
+            QLabel("退出当前账户并返回登录界面，本地加密成绩库与档案不受影响。")
+        )
+        switch_desc.setObjectName("Muted")
+        switch_box.addWidget(switch_desc)
+        switch_actions = QHBoxLayout()
+        switch_actions.addStretch(1)
+        self._switch_btn = QPushButton("切换账号")
+        self._switch_btn.setObjectName("Ghost")
+        self._switch_btn.setMinimumSize(108, 36)
+        self._switch_btn.clicked.connect(self._do_switch)
+        switch_actions.addWidget(self._switch_btn)
+        switch_box.addLayout(switch_actions)
+        layout.addWidget(switch_panel)
+
+        archive_panel = QFrame()
+        archive_panel.setObjectName("AccountInsetPanel")
+        archive_box = QVBoxLayout(archive_panel)
+        archive_box.setContentsMargins(15, 13, 15, 13)
+        archive_box.setSpacing(8)
+        archive_title = QLabel("归档管理")
+        archive_title.setObjectName("H3")
+        archive_title.setTextFormat(Qt.TextFormat.PlainText)
+        archive_box.addWidget(archive_title)
+        self._archive_count = _wrap_label(label("登录后查看归档名册", "Muted"))
+        archive_box.addWidget(self._archive_count)
+        archive_actions = QHBoxLayout()
+        archive_actions.addStretch(1)
+        self._manage_archive_button = button("管理归档", self._open_archives)
+        self._manage_archive_button.setMinimumSize(108, 36)
+        self._manage_archive_button.setEnabled(False)
+        archive_actions.addWidget(self._manage_archive_button)
+        archive_box.addLayout(archive_actions)
+        layout.addWidget(archive_panel)
+        layout.addStretch(1)
+
+        return _FloatingCardHost(card, radius=12.0), card
+
+    def _build_security_card(self) -> tuple[_FloatingCardHost, QWidget]:
+        card = make_glass_card(object_name="GlassCard", reveal=True, tone="verification", radius=12.0)
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        head.addWidget(self._section("账号安全与找回码"), 1)
+        sec_badge = QLabel("本地密钥封装")
+        sec_badge.setObjectName("HeroBadge")
+        sec_badge.setTextFormat(Qt.TextFormat.PlainText)
+        head.addWidget(sec_badge, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        layout.addLayout(head)
+
+        pwd_panel = QFrame()
+        pwd_panel.setObjectName("AccountInsetPanel")
+        pwd_box = QVBoxLayout(pwd_panel)
+        pwd_box.setContentsMargins(15, 13, 15, 13)
+        pwd_box.setSpacing(6)
+        self._pwd_btn = QPushButton("修改密码")
+        self._pwd_btn.setEnabled(False)
+        self._pwd_btn.clicked.connect(self._do_change_password)
+        self._pwd_status = _wrap_label(QLabel())
+        pwd_note = _wrap_label(QLabel("更换密码会自动清除旧的自动登录凭证，成绩库无需重加密。"))
+        pwd_note.setObjectName("Muted")
+        pwd_box.addLayout(self._action_row("登录密码", self._pwd_btn, self._pwd_status, pwd_note))
+        layout.addWidget(pwd_panel)
+
+        regen_panel = QFrame()
+        regen_panel.setObjectName("AccountInsetPanel")
+        regen_box = QVBoxLayout(regen_panel)
+        regen_box.setContentsMargins(15, 13, 15, 13)
+        regen_box.setSpacing(6)
+        self._regen_btn = QPushButton("生成找回码")
+        self._regen_btn.setEnabled(False)
+        self._regen_btn.clicked.connect(self._do_regen)
+        self._regen_status = _wrap_label(QLabel())
+        self._recovery_note = _wrap_label(QLabel())
+        self._recovery_note.setObjectName("Muted")
+        regen_box.addLayout(
+            self._action_row("密码找回", self._regen_btn, self._regen_status, self._recovery_note)
+        )
+        layout.addWidget(regen_panel)
+        layout.addStretch(1)
+
+        return _FloatingCardHost(card, radius=12.0), card
+
+    def _build_about_card(self) -> tuple[_FloatingCardHost, QWidget]:
+        card = make_glass_card(object_name="GlassCard", reveal=True, tone="primary", radius=12.0)
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
+
+        layout.addWidget(self._section("安全守护与版本"))
+
+        info_panel = QFrame()
+        info_panel.setObjectName("AccountInsetPanel")
+        info_box = QVBoxLayout(info_panel)
+        info_box.setContentsMargins(15, 12, 15, 12)
+        info_box.setSpacing(9)
+
+        about_map = dict(_ABOUT)
+        rows = (
+            ("程序名称", about_map.get("程序", "朝夕工作台")),
+            ("当前版本", about_map.get("版本", f"v{CURRENT_VERSION}")),
+            ("存储方式", "本地加密密文落盘"),
+            ("展示名称", "独立保存，不影响找回码"),
+        )
+        for idx, (k, v) in enumerate(rows):
+            if idx:
+                line = QFrame()
+                line.setObjectName("AccountDivider")
+                line.setFixedHeight(1)
+                info_box.addWidget(line)
+            row = QHBoxLayout()
+            row.setSpacing(10)
+            key_lbl = QLabel(k)
+            key_lbl.setObjectName("AccountMetaKey")
+            key_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            val_lbl = _wrap_label(QLabel(v))
+            val_lbl.setObjectName("AccountMetaVal")
+            val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            row.addWidget(key_lbl, 0)
+            row.addWidget(val_lbl, 1)
+            info_box.addLayout(row)
+
+        layout.addWidget(info_panel)
+
+        tip = _wrap_label(
+            QLabel("找回码是忘记密码时恢复本地加密库的唯一第二把钥匙，重新生成后旧找回码立即失效。")
+        )
+        tip.setObjectName("Muted")
+        layout.addWidget(tip)
+        layout.addStretch(1)
+
+        return _FloatingCardHost(card, radius=12.0), card
 
     @staticmethod
     def _action_row(
-        text: str, button: QPushButton, status: QLabel, detail: QLabel | None = None,
+        text: str, action_btn: QPushButton, status: QLabel, detail: QLabel | None = None,
     ) -> QHBoxLayout:
         row = QHBoxLayout()
+        row.setSpacing(12)
         content = QVBoxLayout()
         content.setSpacing(4)
         title = QLabel(text)
         title.setObjectName("H3")
+        title.setTextFormat(Qt.TextFormat.PlainText)
         content.addWidget(title)
         if detail is not None:
+            _wrap_label(detail)
             content.addWidget(detail)
+        _wrap_label(status)
         status.setObjectName("Muted")
-        status.setWordWrap(True)
         status.hide()
         content.addWidget(status)
         row.addLayout(content, 1)
-        button.setObjectName("Ghost")
-        button.setMinimumSize(128, 36)
-        row.addWidget(button)
+        action_btn.setObjectName("Ghost")
+        action_btn.setMinimumSize(116, 36)
+        row.addWidget(action_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         return row
 
     @staticmethod
     def _section(text: str) -> QLabel:
-        label = QLabel(text)
-        label.setObjectName("H2")
-        return label
+        heading = QLabel(text)
+        heading.setObjectName("H2")
+        heading.setTextFormat(Qt.TextFormat.PlainText)
+        return heading
+
+    def _update_login_pill(self, logged_in: bool) -> None:
+        self._login_pill.setText("已登录" if logged_in else "未登录")
+        self._login_pill.setObjectName(
+            "AccountStatusPill" if logged_in else "AccountStatusPillMuted"
+        )
+        self._login_pill.style().unpolish(self._login_pill)
+        self._login_pill.style().polish(self._login_pill)
+
+    def _set_name_status(self, text: str, *, tone: str = "muted") -> None:
+        obj_name = {"error": "Danger", "success": "Success"}.get(tone, "Muted")
+        self._name_status.setObjectName(obj_name)
+        self._name_status.setText(text)
+        self._name_status.style().unpolish(self._name_status)
+        self._name_status.style().polish(self._name_status)
+
+    def _do_rename_display_name(self) -> None:
+        if not self._username:
+            QMessageBox.warning(self, "还没有登录", "请先登录。")
+            return
+        raw = self._name_input.text()
+        cleaned = raw.strip()
+        if not cleaned:
+            self._set_name_status("展示名不能为空，请输入 1 至 32 个有效字符。", tone="error")
+            self._name_input.setFocus()
+            return
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            self._set_name_status("展示名不能包含换行或控制字符。", tone="error")
+            self._name_input.setFocus()
+            return
+        if len(cleaned) > DISPLAY_NAME_MAX_LEN:
+            self._set_name_status(
+                f"展示名长度不能超过 {DISPLAY_NAME_MAX_LEN} 个字符（当前 {len(cleaned)} 字）。",
+                tone="error",
+            )
+            self._name_input.setFocus()
+            return
+        if cleaned == self._display_name:
+            self._name_input.setText(cleaned)
+            self._set_name_status("当前展示名未发生变化。", tone="muted")
+            return
+
+        try:
+            saved = self._store.set_display_name(self._username, raw)
+        except (ValueError, TypeError, CryptoError, OSError) as exc:
+            self._set_name_status(f"保存失败：{exc}", tone="error")
+            self._name_input.setFocus()
+            return
+
+        self._display_name = saved
+        self._user_label.setText(saved)
+        self._name_input.setText(saved)
+        self._avatar_badge.set_identity(saved, active=True)
+        self._set_name_status(f"已将展示名更新为「{saved}」，顶栏与工作台已即时同步。", tone="success")
+        self.display_name_changed.emit(saved)
 
     def refresh_archives(self):
         self._archive_revision += 1
@@ -321,7 +707,12 @@ class AccountPage(QWidget):
             QMessageBox.warning(self, "还没有登录", "请先登录。")
             return
 
-        dialog = _PasswordDialog(self._username, ask_email=self._mail_ready, parent=self)
+        dialog = _PasswordDialog(
+            self._username,
+            ask_email=self._mail_ready,
+            display_name=self._display_name,
+            parent=self,
+        )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         password = dialog.password
@@ -393,8 +784,12 @@ class AccountPage(QWidget):
             return
 
         username = self._username
+        shown_name = self._display_name or username
         dialog = _ChangePasswordDialog(
-            username, parent=self, can_use_recovery=recovery_info(self._store, username)["enabled"]
+            username,
+            parent=self,
+            can_use_recovery=recovery_info(self._store, username)["enabled"],
+            display_name=shown_name,
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -403,7 +798,7 @@ class AccountPage(QWidget):
 
             recovery = RecoverDialog(self._store, self._data_root, parent=self, username=username)
             if recovery.exec() == QDialog.DialogCode.Accepted:
-                self._set_pwd_status(f"「{username}」的密码已更新。")
+                self._set_pwd_status(f"「{shown_name}」的密码已更新。")
             return
         old_password = dialog.old_password
         new_password = dialog.new_password
@@ -432,11 +827,12 @@ class AccountPage(QWidget):
                     token_note = "「自动登录」凭证已一并清除，下次启动需要重新输密码。"
             except Exception:  # noqa: BLE001 - 清不掉也要能继续用
                 token_note = ""
-            self._set_pwd_status(f"「{name}」的密码已更新。{token_note}")
+            display_label = self._display_name or name
+            self._set_pwd_status(f"「{display_label}」的密码已更新。{token_note}")
             QMessageBox.information(
                 self,
                 "密码已修改",
-                f"账户「{name}」的密码已经改好。\n\n"
+                f"账户「{display_label}」的密码已经改好。\n\n"
                 "请使用新密码登录。此前保存的找回码仍可使用。\n"
                 + (f"· {token_note}\n" if token_note else ""),
             )
@@ -542,14 +938,21 @@ class _ArchiveManagementDialog(TaskDialog):
 
         self.execute(restore, done, "正在恢复…", controls=(self._search, self._table))
 
+
 class _ChangePasswordDialog(QDialog):
     """改密码的小框：旧密码 / 新密码 / 确认新密码。
 
     密码只在内存里待一会儿：不落盘、不打日志、不进异常信息。
     """
 
-    def __init__(self, username: str, parent: QWidget | None = None,
-                 *, can_use_recovery: bool = False) -> None:
+    def __init__(
+        self,
+        username: str,
+        parent: QWidget | None = None,
+        *,
+        can_use_recovery: bool = False,
+        display_name: str = "",
+    ) -> None:
         super().__init__(parent)
         self.use_recovery = False
         self.old_password = ""
@@ -562,8 +965,10 @@ class _ChangePasswordDialog(QDialog):
         box.setContentsMargins(22, 18, 22, 18)
         box.setSpacing(10)
 
-        title = QLabel(f"修改「{username}」的密码")
+        shown = (display_name or "").strip() or username
+        title = QLabel(f"修改「{shown}」的密码")
         title.setObjectName("H2")
+        title.setTextFormat(Qt.TextFormat.PlainText)
         box.addWidget(title)
 
         box.addWidget(QLabel("旧密码"))
@@ -641,6 +1046,7 @@ class _PasswordDialog(QDialog):
         username: str,
         *,
         ask_email: bool = True,
+        display_name: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -655,8 +1061,10 @@ class _PasswordDialog(QDialog):
         box.setContentsMargins(22, 18, 22, 18)
         box.setSpacing(10)
 
-        title = QLabel(f"确认是本人：{username}")
+        shown = (display_name or "").strip() or username
+        title = QLabel(f"确认是本人：{shown}")
         title.setObjectName("H2")
+        title.setTextFormat(Qt.TextFormat.PlainText)
         box.addWidget(title)
 
         if self._ask_email:

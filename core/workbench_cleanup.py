@@ -6,6 +6,7 @@ from pathlib import Path
 
 from core.crypto_store import CryptoError, CryptoStore, app_salt_path
 from core.database import GradeAuditLog, GradeHistoryDB, ProfileStore, StudentStore
+from core.lottery import LOTTERY_FILE
 from core.migrator import _backup_parents
 from core.sensitive_vault import AUDIT_FILE
 from core.user_store import ROSTER_WRITE_LOCK, save_user_json
@@ -13,7 +14,7 @@ from core.workbench_journal import JOURNAL, recover_import
 
 STUDENT_FILES = {
     StudentStore.filename, GradeHistoryDB.filename, ProfileStore.filename, "archive.json.enc",
-    "intentions.json.enc", "grades.enc", "tags.json.enc", "student_imports.json.enc", JOURNAL,
+    "intentions.json.enc", "grades.enc", "tags.json.enc", "student_imports.json.enc", JOURNAL, LOTTERY_FILE,
 }
 STUDENT_DIRS = {"semester_side", "vector", "sensitive"}
 CLASS = re.compile(r"class_.+\.json\.enc\Z")
@@ -78,7 +79,7 @@ def clear_inventory(store, username: str, vault=None) -> dict:
             "学生": roster.count(), "成绩": GradeHistoryDB(store=store, username=username).count(),
             "学业画像": ProfileStore(store=store, username=username).count(), "照片": 0,
             "联系方式": 0, "谈话": 0, "人工总结": 0, "照片特征": 0, "练习记录": 0,
-            "AI 聊天": 0, "德育分表": 0, "班级快照": 0, "奖学金名额表": 0,
+            "AI 聊天": 0, "德育分表": 0, "班级快照": 0, "奖学金名额表": 0, "摇号课表与历史": 0,
             "本机备份": sum(bool(_files(base, quotas=False)) for base in bases[1:]),
         }
         for path in _files(bases[0], quotas=True):
@@ -90,6 +91,8 @@ def clear_inventory(store, username: str, vault=None) -> dict:
                 counts["班级快照"] += 1
             elif path.name.startswith("chat_history_"):
                 counts["AI 聊天"] += 1
+            elif path.name == LOTTERY_FILE:
+                counts["摇号课表与历史"] += 1
         if vault is not None:
             counts["练习记录"] = sum(len(round_["answers"]) for round_ in vault.practice_rounds())
             for row in roster.rows():
