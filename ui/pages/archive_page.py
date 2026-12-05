@@ -925,7 +925,7 @@ class ArchivePage(QWidget):
         self._delta_tag.setObjectName("TagGray")
         top.addWidget(self._delta_tag)
 
-        self._profile_btn = QPushButton("🎯  个人专属侧写")
+        self._profile_btn = QPushButton("个人专属侧写")
         self._profile_btn.setObjectName("Ghost")
         self._profile_btn.setMinimumHeight(32)
         self._profile_btn.setToolTip("查看全部已导入学期的总览")
@@ -1078,19 +1078,19 @@ class ArchivePage(QWidget):
             if self._show_archived:
                 self._note.setText("没有已归档的学生。")
             else:
-                self._note.setText("还没有档案。先在「📊 智育分析」导入成绩表或新建学生。")
+                self._note.setText("还没有档案。先在「智育分析」导入成绩表或新建学生。")
             self._body.hide()
             self._empty.show()
             self._empty.setText(
                 "还没有可看的档案。\n\n"
-                "去「📊 智育分析」导入一份成绩表，或点击下方「新建」添加学生。"
+                "去「智育分析」导入一份成绩表，或点击下方「新建」添加学生。"
             )
         else:
             terms = len(self.all_terms())
             self._note.setText(f"共 {count} 人　·　{terms} 个学期标签")
             if self._current is None:
                 self._empty.setText(
-                    "👈  在左边点一名学生，这里显示他的学期时间轴和趋势。"
+                    "在左边点一名学生，这里显示他的学期时间轴和趋势。"
                 )
         self._filter_list(search_text)
         self._sync_buttons()
@@ -1391,7 +1391,7 @@ class ArchivePage(QWidget):
             self._rescue.setText(f"缺考（还能安排）：{shown}")
         else:
             self._rescue.setText(
-                "可抢救项：没有缺考记录。具体哪几门能拉分，看「🎯 侧写辅导」的可抢救项。"
+                "可抢救项：没有缺考记录。具体哪几门能拉分，看「侧写辅导」的可抢救项。"
             )
 
         if not remaining:
