@@ -131,17 +131,17 @@ WINDOW_FADE_IN_MS = 200
 #: 比动画（200ms）长 4 倍多，正常路径永远碰不到它。
 FADE_IN_FAILSAFE_MS = 900
 
-#: 导航项：``(键, 图标+文字)``。顺序即侧栏顺序。
+#: 导航项：``(键, 图标+文字)``。顺序即侧栏顺序；前缀一律使用单色几何符号，禁止 emoji。
 NAV_ITEMS: tuple[tuple[str, str], ...] = (
     ("workbench", "▦  工作台"),
-    ("analysis", "📊  成绩透析"),
-    ("archive", "📈  成长档案"),
+    ("analysis", "◧  成绩透析"),
+    ("archive", "◳  成长档案"),
     ("party", "☆  党员发展"),
-    ("mentor", "📷  导师自核"),
+    ("mentor", "▣  导师自核"),
     ("lottery", "◎  摇号选人"),
-    ("models", "🧩  模型中心"),
-    ("settings", "⚙️  设置"),
-    ("account", "👤  个人中心"),
+    ("models", "◈  模型中心"),
+    ("settings", "◐  设置"),
+    ("account", "◇  个人中心"),
 )
 
 

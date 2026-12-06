@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
-from PySide6.QtGui import QEnterEvent, QHoverEvent
+from PySide6.QtGui import QEnterEvent, QFontMetrics, QHoverEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QStackedWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -56,6 +57,23 @@ from ui.widgets.workbench_ring import WorkbenchRingChart
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _MARKDOWN_PATTERNS = ("**", "__", "`")
 _VERSION_LITERAL_RE = re.compile(r"^v?\d+\.\d+(\.\d+)*$")
+_ALLOWED_CHROME_SYMBOLS = frozenset({"✕", "❐", "☆", "✓", "★"})
+
+
+def _find_disallowed_emoji(
+    text: str,
+    *,
+    allowed_bmp: frozenset[str] = frozenset(),
+) -> list[str]:
+    """检查字符串中是否包含彩色 emoji、变体选择符或未授权杂项符号。"""
+    hits: list[str] = []
+    for ch in text:
+        if ch in allowed_bmp:
+            continue
+        code = ord(ch)
+        if code >= 0x1F000 or code in (0xFE0F, 0x200D) or (0x2600 <= code <= 0x27BF):
+            hits.append(f"{ch!r}(U+{code:04X})")
+    return hits
 
 
 @pytest.fixture(scope="module")
@@ -79,7 +97,7 @@ def clean_materials_state(tmp_path, monkeypatch):
 def _collect_ui_texts(root: QWidget) -> list[str]:
     texts: list[str] = []
     for widget in [root, *root.findChildren(QWidget)]:
-        if isinstance(widget, (QLabel, QPushButton, QCheckBox)):
+        if isinstance(widget, (QLabel, QPushButton, QCheckBox, QToolButton)):
             if widget.text():
                 texts.append(widget.text())
         tip = widget.toolTip()
@@ -278,17 +296,97 @@ def test_main_login_settings_integration_and_redlines(qt_app, tmp_path, clean_ma
     assert load_appearance_prefs() == AppearancePrefs(ambient_materials=True, breathing_motion=False)
     assert appearance_prefs() == AppearancePrefs(ambient_materials=True, breathing_motion=False)
 
-    # 文案红线：零 Markdown 记号，零「激活」字样
+    # 文案红线：零 Markdown 记号，零「激活」字样，零 emoji
     for host in (login, window, settings):
         for text in _collect_ui_texts(host):
             for bad in _MARKDOWN_PATTERNS:
                 assert bad not in text, f"界面文案包含 Markdown 符号 {bad!r}: {text!r}"
             assert "激活" not in text, f"界面文案包含禁用词「激活」: {text!r}"
+            bad_emoji = _find_disallowed_emoji(text, allowed_bmp=_ALLOWED_CHROME_SYMBOLS)
+            assert not bad_emoji, f"界面文案包含未授权 emoji/符号 {bad_emoji}: {text!r}"
 
     for host in (login, window):
         host.close()
         host.deleteLater()
     qt_app.processEvents()
+
+
+def test_main_window_shared_sidebar_and_topbar_redlines(qt_app, tmp_path, clean_materials_state):
+    """共享侧栏与顶栏守卫：零 emoji、字体可渲染、不截断、零透明度效果且切页标题同步。"""
+    from ui.main_window import NAV_ITEMS, SIDEBAR_WIDTH
+
+    qss = (REPO_ROOT / "ui" / "styles.qss").read_text(encoding="utf-8")
+    prev_qss = qt_app.styleSheet()
+    qt_app.setStyleSheet(qss)
+
+    store = CryptoStore(tmp_path / "vault_nav_guard", iterations=2000)
+    store.register("teacher_nav_guard", "synthetic-pass-202")
+
+    window = MainWindow(store=store, root=str(tmp_path / "vault_nav_guard"))
+    window.set_user("teacher_nav_guard")
+    window.resize(1240, 780)
+    window.show()
+    qt_app.processEvents()
+
+    try:
+        assert window.nav_count == len(NAV_ITEMS)
+        assert len(window._nav_buttons) == len(NAV_ITEMS)  # noqa: SLF001
+
+        for region_name, region in (
+            ("Sidebar", window._sidebar),  # noqa: SLF001
+            ("TopBar", window._topbar),  # noqa: SLF001
+        ):
+            assert region is not None
+            assert not isinstance(region.graphicsEffect(), QGraphicsOpacityEffect)
+            for child in region.findChildren(QWidget):
+                assert not isinstance(child.graphicsEffect(), QGraphicsOpacityEffect), (
+                    f"{region_name} 子控件 {type(child).__name__}#{child.objectName()} 禁止挂 QGraphicsOpacityEffect"
+                )
+            for text in _collect_ui_texts(region):
+                for bad in _MARKDOWN_PATTERNS:
+                    assert bad not in text, f"{region_name} 含 Markdown 符号 {bad!r}: {text!r}"
+                assert "激活" not in text, f"{region_name} 含禁用词「激活」: {text!r}"
+                assert not _VERSION_LITERAL_RE.match(text.strip()), f"{region_name} 含版本号字面量: {text!r}"
+                bad_emoji = _find_disallowed_emoji(text, allowed_bmp=_ALLOWED_CHROME_SYMBOLS)
+                assert not bad_emoji, f"{region_name} 含未授权 emoji/符号 {bad_emoji}: {text!r}"
+
+        for idx, ((key, item_text), btn) in enumerate(zip(NAV_ITEMS, window._nav_buttons)):  # noqa: SLF001
+            assert btn.isVisible(), f"侧栏按钮 {key} 不可见"
+            assert btn.text() == item_text
+            if key == "party":
+                assert item_text == "☆  党员发展"
+                allowed = frozenset({"☆"})
+            else:
+                allowed = frozenset()
+            for field_text in (item_text, btn.text(), btn.toolTip(), btn.accessibleName()):
+                bad_emoji = _find_disallowed_emoji(field_text, allowed_bmp=allowed)
+                assert not bad_emoji, f"侧栏导航项 {key} 含 emoji/禁用符号 {bad_emoji}: {field_text!r}"
+                for bad in _MARKDOWN_PATTERNS:
+                    assert bad not in field_text
+                assert "激活" not in field_text
+                assert not _VERSION_LITERAL_RE.match(field_text.strip())
+
+            prefix = item_text[0]
+            fm = QFontMetrics(btn.font())
+            if (qt_app.platformName() or "").lower() not in {"offscreen", "minimal", "minimalegl"}:
+                assert fm.inFont(prefix), f"侧栏符号 {prefix!r} (U+{ord(prefix):04X}) 在当前字体中缺字"
+            assert not btn.grab().isNull()
+            # NavButton 左 border 4px + 左右 padding (16 + 14) = 34px，须保证不水平裁切
+            assert btn.width() <= SIDEBAR_WIDTH
+            assert fm.horizontalAdvance(btn.text()) + 34 <= btn.width(), (
+                f"侧栏按钮 {item_text!r} 文字宽度超出可用宽度: text_w={fm.horizontalAdvance(btn.text())}, btn_w={btn.width()}"
+            )
+
+            window._switcher.switch(idx, animate=False)  # noqa: SLF001
+            qt_app.processEvents()
+            expected_title = item_text.split()[-1]
+            assert window._top_page_label.text() == expected_title  # noqa: SLF001
+            assert not _find_disallowed_emoji(window._top_page_label.text())  # noqa: SLF001
+    finally:
+        window.close()
+        window.deleteLater()
+        qt_app.setStyleSheet(prev_qss)
+        qt_app.processEvents()
 
 
 def test_window_shadow_is_painted_and_decoupled_from_content(qt_app, tmp_path, clean_materials_state):
