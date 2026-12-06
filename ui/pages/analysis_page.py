@@ -604,7 +604,7 @@ def commit_grade_import(store: CryptoStore, username: str, plan: ImportCommit) -
             StudentStore(store=store, username=username).upsert_import_many(plan.students, plan.class_name)
         except (CryptoError, OSError, ValueError) as exc:
             applog.write("import.roster", type(exc).__name__, root=store.root)
-            notes.append("⚠ 成绩已计算，学生主档未能保存。")
+            notes.append("注意：成绩已计算，学生主档未能保存。")
 
     class_saved = False
     if plan.class_record is not None:
@@ -612,7 +612,7 @@ def commit_grade_import(store: CryptoStore, username: str, plan: ImportCommit) -
             save_class(store, username, plan.class_record)
             class_saved = True
         except (CryptoError, ValueError, OSError) as exc:
-            notes.append(f"⚠ 班级成绩没能存进加密库（{type(exc).__name__}: {exc}）—— 奖学金测算那一页会看不到这个班。")
+            notes.append(f"注意：班级成绩没能存进加密库（{type(exc).__name__}: {exc}）—— 奖学金测算那一页会看不到这个班。")
 
     history_text = ""
     if plan.history_records:
@@ -633,9 +633,9 @@ def commit_grade_import(store: CryptoStore, username: str, plan: ImportCommit) -
             )
             history_text = conflict_result_text(counts)
         except (CryptoError, ValueError, OSError) as exc:
-            notes.append(f"⚠ 成绩历史没能存进加密库（{exc}）—— 个人档案页的成绩明细会看不到这一批。")
+            notes.append(f"注意：成绩历史没能存进加密库（{exc}）—— 个人档案页的成绩明细会看不到这一批。")
         except Exception as exc:  # noqa: BLE001
-            notes.append(f"⚠ 成绩历史没能存进加密库（{exc.__class__.__name__}）—— 个人档案页的成绩明细会看不到这一批。")
+            notes.append(f"注意：成绩历史没能存进加密库（{exc.__class__.__name__}）—— 个人档案页的成绩明细会看不到这一批。")
 
     return CommitOutcome(class_saved=class_saved, notes=notes, history_text=history_text)
 
@@ -735,7 +735,7 @@ class AnalysisPage(QWidget):
         root.setSpacing(12)
         self._root_layout = root
 
-        self._title_label = QLabel("📊  智育分析")
+        self._title_label = QLabel("智育分析")
         self._title_label.setObjectName("H1")
         root.addWidget(self._title_label)
 
@@ -746,7 +746,7 @@ class AnalysisPage(QWidget):
 
         head = QHBoxLayout()
         head.setSpacing(8)
-        self._import_btn = QPushButton("📂  导入成绩表")
+        self._import_btn = QPushButton("导入成绩表")
         self._import_btn.setObjectName("Primary")
         self._import_btn.setMinimumHeight(40)
         self._import_btn.setMinimumWidth(148)
@@ -870,7 +870,7 @@ class AnalysisPage(QWidget):
         table_box.addWidget(self._table, 1)
 
         self._detail = QLabel(
-            "双击任意一行（或点该行的「侧写」）即可跳到「🎯 侧写辅导」。\n"
+            "双击任意一行（或点该行的「侧写」）即可跳到「侧写辅导」。\n"
             + CALC_SCOPE_NOTE
         )
         self._detail.setObjectName("Muted")
@@ -1196,7 +1196,7 @@ class AnalysisPage(QWidget):
         self._fill_table()
         self._update_status()
         if archive_error:
-            self._status.setText(self._status.text() + "\n⚠ 成绩已计算，旧档案无法读取，本次未覆盖档案。")
+            self._status.setText(self._status.text() + "\n注意：成绩已计算，旧档案无法读取，本次未覆盖档案。")
 
         archive_payload = None
         if not archive_error and self._archive is not None:
@@ -1810,7 +1810,7 @@ class AnalysisPage(QWidget):
         )
         if missing_ids:
             text += (
-                f"\n⚠ 有 {missing_ids} 名学生没有学号，只能靠姓名区分 —— "
+                f"\n注意：有 {missing_ids} 名学生没有学号，只能靠姓名区分 —— "
                 "同名学生会用同一份意愿。建议在成绩表里补上学号列再导入。"
             )
         self._set_status(text, warn=bool(missing_ids))

@@ -1413,7 +1413,7 @@ class SettingsPage(QWidget):
             QMessageBox.information(
                 self,
                 "还没有可导出的数据",
-                "先在「📊 智育分析」导入一份成绩表再来。",
+                "先在「智育分析」导入一份成绩表再来。",
             )
             return
 

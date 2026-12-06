@@ -320,7 +320,7 @@ class ReviewDialog(QDialog):
         risky = [c for c in courses if self._looks_risky(c)]
         if risky:
             note = QLabel(
-                f"⚠ 有 {len(risky)} 门课的学分或类别没提取准（下表标红），"
+                f"注意：有 {len(risky)} 门课的学分或类别没提取准（下表标红），"
                 "请重点核对。"
             )
             note.setObjectName("Warn")
@@ -339,7 +339,7 @@ class ReviewDialog(QDialog):
         score_notes = [str(line) for line in score_alerts if str(line).strip()]
         if score_notes:
             widget = QLabel(
-                "⚠ 成绩超出 0~100（请核对原始表）：\n"
+                "注意：成绩超出 0~100（请核对原始表）：\n"
                 + "\n".join(f"· {line}" for line in score_notes)
             )
             widget.setObjectName("Warn")

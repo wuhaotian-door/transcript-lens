@@ -563,7 +563,7 @@ def test_锚点校验与越界成绩分栏没变(app: QApplication) -> None:
     )
     texts = labels_of(dialog.hint_scroll.widget())
     anchor = next(t for t in texts if t.startswith("锚点校验："))
-    score = next(t for t in texts if t.startswith("⚠ 成绩超出 0~100"))
+    score = next(t for t in texts if t.startswith("注意：成绩超出 0~100"))
     notes = next(t for t in texts if t.startswith("解析提示："))
     assert "第 7 行 所得学分 对不上" in anchor
     assert "第 12 行 第 4 列 = 101" in score

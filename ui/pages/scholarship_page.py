@@ -190,7 +190,7 @@ class ScholarshipPage(QWidget):
 
         if self._class_box.count() == 0:
             self._record = None
-            self._set_status("还没有任何班级。先在「📊 智育分析」填好班级号并导入成绩表。")
+            self._set_status("还没有任何班级。先在「智育分析」填好班级号并导入成绩表。")
             self._clear_moral_table()
             self._clear_result_table()
             self._run_btn.setEnabled(False)
@@ -234,7 +234,7 @@ class ScholarshipPage(QWidget):
         box.setSpacing(14)
         self._inner_layout = box
 
-        self._title_label = QLabel("💰  奖学金测算")
+        self._title_label = QLabel("奖学金测算")
         self._title_label.setObjectName("H1")
         box.addWidget(self._title_label)
 
@@ -454,7 +454,7 @@ class ScholarshipPage(QWidget):
         self._stat_label.setWordWrap(True)
         box.addWidget(self._stat_label)
 
-        self._set_status("先在「📊 智育分析」填好班级号并导入成绩表。")
+        self._set_status("先在「智育分析」填好班级号并导入成绩表。")
         return card
 
     # ---------------------------------------------------------------- 状态行
@@ -571,7 +571,7 @@ class ScholarshipPage(QWidget):
         self._moral_status.setText(
             f"已录入 {filled} / {total} 人的德育分。"
             + ("" if filled == total
-               else "　⚠ 没录的人按 0 分参与测算，结果表里会注明。")
+               else "　注意：没录的人按 0 分参与测算，结果表里会注明。")
         )
 
     def _collect_moral(self) -> dict[str, float]:
@@ -768,7 +768,7 @@ class ScholarshipPage(QWidget):
         """测算。**不重新解析任何 Excel** —— 用导入时存好的快照。"""
         if self._record is None:
             QMessageBox.information(self, "还没选班",
-                                    "先在「📊 智育分析」导入一个班的成绩表。")
+                                    "先在「智育分析」导入一个班的成绩表。")
             return
         quota = Quota(self._quota_spins["first"].value(),
                       self._quota_spins["second"].value(),
@@ -817,7 +817,7 @@ class ScholarshipPage(QWidget):
             f"三等 {counts[AWARD_THIRD]}/{quota.third}"
         )
         if missing:
-            text += f"\n⚠ 有 {missing} 人没录德育分，按 0 分参与测算（结果表备注里有注明）。"
+            text += f"\n注意：有 {missing} 人没录德育分，按 0 分参与测算（结果表备注里有注明）。"
         self._set_status(text)
 
     # ---------------------------------------------------------------- 导出
