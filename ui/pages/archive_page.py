@@ -64,7 +64,13 @@ from core.archival import Archive, archive_key, partition, semester_rank, trend
 from core.calculator import CalculationScope
 from core.crypto_store import CryptoError, CryptoStore
 from core.database import GradeHistoryDB
-from core.party import load_party_roster
+from core.party import (
+    PARTY_STAGES,
+    PartyMembership,
+    load_party_roster,
+    load_party_workspace,
+    student_party_memberships,
+)
 from core.psych_counseling import PsychState, PsychStatus, load_psych_states
 from core.scholarship import list_classes
 from core.student_deletion import StudentDeletionControl, audit_student_deletion, purge_class, purge_student
@@ -140,8 +146,38 @@ _ROLE_PSYCH_TONE = Qt.ItemDataRole.UserRole + 43
 _ROLE_PSYCH_NOTE = Qt.ItemDataRole.UserRole + 44
 _ROLE_PSYCH_UPDATED = Qt.ItemDataRole.UserRole + 45
 _ROLE_PARTY_STAGE = Qt.ItemDataRole.UserRole + 46
+_ROLE_PARTY_TOOLTIP = Qt.ItemDataRole.UserRole + 47
 _PSYCH_ITEM_HEIGHT = 72
 CLASS_SHORTCUTS_FILE = "profile_class_shortcuts.json.enc"
+_PARTY_STAGE_PRIORITY = {stage: index for index, stage in enumerate(PARTY_STAGES)}
+
+
+def _format_party_tooltip(memberships: list[PartyMembership]) -> str:
+    """格式化单个学生在多支部下的悬浮提示文案（纯文本、零 Markdown）。"""
+    if not memberships:
+        return ""
+    if len(memberships) == 1:
+        m = memberships[0]
+        branch_desc = f"{m.org_path} / {m.branch_name}" if m.org_path else m.branch_name
+        extra: list[str] = []
+        if m.year:
+            extra.append(f"学年度 {m.year}")
+        if m.since:
+            extra.append(f"确立 {m.since}")
+        suffix = f"（{' · '.join(extra)}）" if extra else ""
+        return f"所属党支部：{branch_desc}\n党员发展阶段：{m.stage}{suffix}"
+
+    lines = [f"所属党支部与阶段（共 {len(memberships)} 个支部）："]
+    for m in memberships:
+        branch_desc = f"{m.org_path} / {m.branch_name}" if m.org_path else m.branch_name
+        extra = []
+        if m.year:
+            extra.append(f"学年度 {m.year}")
+        if m.since:
+            extra.append(f"确立 {m.since}")
+        suffix = f"（{' · '.join(extra)}）" if extra else ""
+        lines.append(f"{branch_desc}：{m.stage}{suffix}")
+    return "\n".join(lines)
 
 
 def _fmt(value: float | None, digits: int = 2) -> str:
@@ -339,8 +375,9 @@ class ArchivePage(QWidget):
         self._archived_sids: set[str] = set()
         self._psych_states: dict[str, PsychState] = {}
         self._psych_vault_unlocked = False
-        #: 党员发展阶段（裸学号 → 阶段名），只从 core.party 读，不另立名单。
+        #: 党员发展阶段与多支部悬停说明（裸学号 → 阶段/提示），只从 core.party 读，不另立名单。
         self._party_stage_by_sid: dict[str, str] = {}
+        self._party_tooltip_by_sid: dict[str, str] = {}
         self._semester_page: SemesterSideProfilePage | None = None
         self._detail_stack: QStackedWidget | None = None
         self._build()
@@ -371,23 +408,65 @@ class ArchivePage(QWidget):
         ticker = getattr(self, "_party_ticker", None)
         return ticker.phase if ticker is not None else DEFAULT_STATIC_PHASE
 
-    def _load_party_stages(self) -> dict[str, str]:
-        """读出在册学生的党员阶段（裸学号 → 阶段名）。
+    def _load_party_stages(self, target_sids: list[str] | None = None) -> tuple[dict[str, str], dict[str, str]]:
+        """读出学生的党员主阶段与多支部悬停提示（唯一真源：``student_party_memberships``）。
 
-        ★ 只调 :func:`core.party.load_party_roster`，**不在档案页另存名单**。
+        已建党支部时走 ``student_party_memberships`` 获取跨支部明细；尚未建党支部时
+        兼容回退旧版 :func:`core.party.load_party_roster`。**不在档案页另存名单**。
         """
         if not self._username:
-            return {}
+            return {}, {}
+        stage_by_sid: dict[str, str] = {}
+        tooltip_by_sid: dict[str, str] = {}
+        try:
+            workspace = load_party_workspace(self._store, self._username)
+        except Exception:  # noqa: BLE001 - 读不到只影响标识，不该拦截档案页
+            logger.warning("读取党建工作区失败", exc_info=True)
+            return {}, {}
+
+        if workspace.branches:
+            candidate_sids: set[str] = set()
+            if self._show_archived:
+                candidate_sids = {sid for sid in (target_sids or []) if sid}
+            else:
+                for branch in workspace.branches:
+                    if not any(branch.stage_counts.get(stage, 0) for stage in PARTY_STAGES):
+                        continue
+                    try:
+                        members = load_party_roster(
+                            self._store,
+                            self._username,
+                            branch_id=branch.branch_id,
+                        )
+                    except Exception:  # noqa: BLE001
+                        logger.warning("读取党支部名册失败", exc_info=True)
+                        continue
+                    for member in members:
+                        if member.student_id:
+                            candidate_sids.add(member.student_id)
+            for sid in sorted(candidate_sids):
+                try:
+                    memberships = student_party_memberships(self._store, self._username, sid)
+                except Exception:  # noqa: BLE001
+                    logger.warning("读取学生党支部归属失败", exc_info=True)
+                    continue
+                if not memberships:
+                    continue
+                primary = max(memberships, key=lambda m: _PARTY_STAGE_PRIORITY.get(m.stage, -1))
+                stage_by_sid[sid] = primary.stage
+                tooltip_by_sid[sid] = _format_party_tooltip(memberships)
+            return stage_by_sid, tooltip_by_sid
+
         try:
             members = load_party_roster(self._store, self._username)
         except Exception:  # noqa: BLE001 - 读不到只影响标识，不该拦截档案页
             logger.warning("读取党员发展阶段失败", exc_info=True)
-            return {}
-        return {
-            member.student_id: member.stage
-            for member in members
-            if member.student_id and member.stage
-        }
+            return {}, {}
+        for member in members:
+            if member.student_id and member.stage:
+                stage_by_sid[member.student_id] = member.stage
+                tooltip_by_sid[member.student_id] = f"党员发展阶段：{member.stage}"
+        return stage_by_sid, tooltip_by_sid
 
     def _sync_party_ticker(self) -> None:
         ticker = getattr(self, "_party_ticker", None)
@@ -445,9 +524,13 @@ class ArchivePage(QWidget):
         updated = state.updated_at if state is not None else ""
         target_height = _PSYCH_ITEM_HEIGHT if is_marked else ITEM_HEIGHT
         tooltip = cls._format_roster_tooltip(label_text, class_title, state)
-        party_stage = str(item.data(_ROLE_PARTY_STAGE) or "")
-        if party_stage:
-            tooltip = f"{tooltip}\n党员发展阶段：{party_stage}"
+        party_tooltip = str(item.data(_ROLE_PARTY_TOOLTIP) or "")
+        if party_tooltip:
+            tooltip = f"{tooltip}\n{party_tooltip}"
+        else:
+            party_stage = str(item.data(_ROLE_PARTY_STAGE) or "")
+            if party_stage:
+                tooltip = f"{tooltip}\n党员发展阶段：{party_stage}"
 
         changed = (
             item.data(_ROLE_PSYCH_STATUS) != status_text
@@ -568,6 +651,12 @@ class ArchivePage(QWidget):
 
         self._fill_missing_classes()
         self._fill_list()
+        if (
+            hasattr(self, "_overview_page")
+            and getattr(self._overview_page, "_sid", "")
+            and getattr(self._overview_page, "_username", "") == self._username
+        ):
+            self._overview_page.refresh_party_membership()
 
     def _fill_missing_classes(self) -> None:
         """旧档案没有班级字段时，只使用能按学号唯一确定的导入班级。"""
@@ -1022,18 +1111,20 @@ class ArchivePage(QWidget):
         blocked = self._list.blockSignals(True)
         self._list.clear()
         self._key_by_row = {}
-        self._party_stage_by_sid = self._load_party_stages()
         students = self._archive.students.values() if self._archive else ()
         search_text = self._search.text().strip()
         self._show_archived = search_text.startswith(ARCHIVED_SEARCH_TEXT)
         by_class: dict[str, list[Any]] = {}
         psych_keys: list[str] = []
+        target_sids: list[str] = []
         for student in students:
             sid = _bare_sid(student.student_id)
             if (sid in self._archived_sids) == self._show_archived:
                 by_class.setdefault(self._class_by_sid.get(sid, ""), []).append(student)
                 if sid:
+                    target_sids.append(sid)
                     psych_keys.append(student_key(sid, self._display_name(student)))
+        self._party_stage_by_sid, self._party_tooltip_by_sid = self._load_party_stages(target_sids)
         self._psych_states = self._load_psych_states_map(psych_keys)
 
         for klass in sorted(by_class, key=lambda value: (not value, value.casefold())):
@@ -1062,6 +1153,7 @@ class ArchivePage(QWidget):
                 item.setData(_ROLE_SEED, student.student_id or display)
                 bare_sid = _bare_sid(student.student_id)
                 item.setData(_ROLE_PARTY_STAGE, self._party_stage_by_sid.get(bare_sid, ""))
+                item.setData(_ROLE_PARTY_TOOLTIP, self._party_tooltip_by_sid.get(bare_sid, ""))
                 state = self._psych_states.get(student_key(bare_sid, display)) if bare_sid else None
                 item.setSizeHint(QSize(0, ITEM_HEIGHT))
                 item.setToolTip(f"{label}\n{title}")

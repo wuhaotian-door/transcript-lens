@@ -4,21 +4,32 @@ import base64
 from binascii import Error as Base64Error
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import Qt, QRectF, QTimer, Signal
+from PySide6.QtGui import (
+    QColor, QFont, QFontMetrics, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
+)
 from PySide6.QtWidgets import (
     QComboBox, QFileDialog, QGridLayout, QHeaderView, QHBoxLayout, QListWidget,
-    QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QMessageBox, QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
+from shiboken6 import isValid
 
+from core.crypto_store import CryptoError
 from core.database import StudentStore
 from core.mentor_practice import (
-    MODE_LABELS, MODE_NAMES, MODE_PHOTOS, MODE_REVIEW, new_round, regular_targets, review_targets,
+    LEVEL_TITLES, MAX_LEVEL, MODE_LABELS, MODE_NAMES, MODE_PHOTOS, MODE_REVIEW,
+    LevelInfo, new_round, regular_targets, resolve_level, review_targets,
 )
 from core.photo_matching import FaceEngine, configure_matching, index_photo, match_photo, valid_consent
 from core.workbench_models import installed
 from ui.materials import BreathingIndicator, install_reveal, make_glass_card, make_page_hero
 from ui.mentor_practice_dialog import PracticeDialog, student_caption
+from ui.tokens import (
+    COLOR_AMBIENT_MIST_BLUE, COLOR_GLASS_BORDER, COLOR_INK_HEADING, COLOR_INK_MUTED,
+    COLOR_LINE, COLOR_PRIMARY_BORDER, COLOR_PRIMARY_LIGHT, COLOR_SURFACE_ALT,
+    COLOR_WB_ACCENT, COLOR_WB_ACCENT_BG, COLOR_WB_ACCENT_BORDER, COLOR_WB_ACCENT_DARK,
+    COLOR_WB_ACCENT_SOFT, COLOR_WB_PRIMARY_DARK,
+)
 from ui.widgets.profile_reading import profile_scroll
 from ui.workbench_widgets import TaskDialog, button, fields, label, review_table, unlock
 
@@ -101,15 +112,159 @@ def _tile(icon, title, summary, callback, tone):
     return tile
 
 
+class _PracticeOverviewStrip(QWidget):
+    """导师自核练习积分与称号进度条（纯 QPainter 自绘，锁定即清除缓存）。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._unlocked = False
+        self._points: int | None = None
+        self._level_info: LevelInfo | None = None
+        self._note = ""
+        self.setFixedHeight(60)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    @property
+    def overview_points(self) -> int | None:
+        return self._points
+
+    @property
+    def overview_level(self) -> int | None:
+        return self._level_info.level if self._level_info is not None else None
+
+    @property
+    def overview_title(self) -> str:
+        return self._level_info.title if self._level_info is not None else ""
+
+    def set_locked(self) -> None:
+        self._unlocked = False
+        self._points = None
+        self._level_info = None
+        self._note = ""
+        self.update()
+
+    def set_points(self, points: int) -> None:
+        safe = max(0, int(points))
+        self._unlocked = True
+        self._points = safe
+        self._level_info = resolve_level(safe)
+        self._note = ""
+        self.update()
+
+    def set_unavailable(self, note: str) -> None:
+        self._unlocked = True
+        self._points = None
+        self._level_info = None
+        self._note = note
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        is_max = bool(self._level_info is not None and self._level_info.is_max_level)
+
+        bg_path = QPainterPath()
+        bg_path.addRoundedRect(rect, 10.0, 10.0)
+        painter.fillPath(bg_path, QColor(COLOR_WB_ACCENT_BG if is_max else COLOR_SURFACE_ALT))
+        painter.setPen(QPen(QColor(COLOR_WB_ACCENT_BORDER if is_max else COLOR_GLASS_BORDER), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(bg_path)
+
+        pad_x = 14.0
+        if not self._unlocked:
+            badge_text = "未解锁"
+            badge_bg = COLOR_LINE
+            badge_border = COLOR_GLASS_BORDER
+            badge_fg = COLOR_INK_MUTED
+            right_text = "解锁练习后查看累计积分、当前称号与待续结进度"
+            ratio = 0.0
+        elif self._level_info is None or self._points is None:
+            badge_text = "积分待核验"
+            badge_bg = COLOR_LINE
+            badge_border = COLOR_GLASS_BORDER
+            badge_fg = COLOR_INK_MUTED
+            right_text = self._note or "积分账本暂不可读，请稍后重试"
+            ratio = 0.0
+        else:
+            info = self._level_info
+            badge_text = f"Lv.{info.level} {info.title}"
+            badge_bg = COLOR_WB_ACCENT_BORDER if is_max else COLOR_PRIMARY_LIGHT
+            badge_border = COLOR_WB_ACCENT_SOFT if is_max else COLOR_PRIMARY_BORDER
+            badge_fg = COLOR_WB_ACCENT_DARK if is_max else COLOR_WB_PRIMARY_DARK
+            if info.is_max_level or info.next_level_points is None:
+                ratio = 1.0
+                right_text = f"累计 {self._points:,} 分 · 已达最高称号"
+            else:
+                span = max(1, info.next_level_points - info.current_level_floor)
+                ratio = max(0.0, min(1.0, (self._points - info.current_level_floor) / span))
+                rem = max(0, info.next_level_points - self._points)
+                next_lv = min(MAX_LEVEL, info.level + 1)
+                next_title = LEVEL_TITLES[next_lv - 1]
+                right_text = f"累计 {self._points:,} 分 · 距 Lv.{next_lv} {next_title} 还差 {rem:,} 分"
+
+        badge_font = QFont(self.font())
+        badge_font.setPixelSize(12)
+        badge_font.setBold(True)
+        bfm = QFontMetrics(badge_font)
+        badge_w = bfm.horizontalAdvance(badge_text) + 18.0
+        badge_rect = QRectF(pad_x, 9.0, badge_w, 24.0)
+        badge_path = QPainterPath()
+        badge_path.addRoundedRect(badge_rect, 12.0, 12.0)
+        painter.fillPath(badge_path, QColor(badge_bg))
+        painter.setPen(QPen(QColor(badge_border), 1.0))
+        painter.drawPath(badge_path)
+        painter.setFont(badge_font)
+        painter.setPen(QColor(badge_fg))
+        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_text)
+
+        text_font = QFont(self.font())
+        text_font.setPixelSize(12)
+        painter.setFont(text_font)
+        painter.setPen(QColor(COLOR_INK_HEADING if self._unlocked and self._points is not None else COLOR_INK_MUTED))
+        text_x = badge_rect.right() + 10.0
+        text_w = max(40.0, rect.right() - text_x - pad_x)
+        elided = QFontMetrics(text_font).elidedText(right_text, Qt.TextElideMode.ElideRight, int(text_w))
+        painter.drawText(
+            QRectF(text_x, 9.0, text_w, 24.0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            elided,
+        )
+
+        bar_rect = QRectF(pad_x, 40.0, max(40.0, rect.width() - pad_x * 2.0), 8.0)
+        track = QPainterPath()
+        track.addRoundedRect(bar_rect, 4.0, 4.0)
+        painter.fillPath(track, QColor(COLOR_LINE))
+
+        if ratio > 0.005:
+            fill_w = max(8.0, min(bar_rect.width(), bar_rect.width() * ratio))
+            fill_rect = QRectF(bar_rect.x(), bar_rect.y(), fill_w, bar_rect.height())
+            fill_path = QPainterPath()
+            fill_path.addRoundedRect(fill_rect, 4.0, 4.0)
+            grad = QLinearGradient(fill_rect.topLeft(), fill_rect.topRight())
+            if is_max:
+                grad.setColorAt(0.0, QColor(COLOR_WB_ACCENT))
+                grad.setColorAt(1.0, QColor(COLOR_WB_ACCENT_SOFT))
+            else:
+                grad.setColorAt(0.0, QColor(COLOR_WB_PRIMARY_DARK))
+                grad.setColorAt(1.0, QColor(COLOR_AMBIENT_MIST_BLUE))
+            painter.fillPath(fill_path, grad)
+        painter.end()
+
+
 class MentorPage(QWidget):
     open_student = Signal(str)
     model_center = Signal()
     vault_state_changed = Signal()
+    practice_settled = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.vault = None
         self._last_unlocked = False
+        self._resume_checked_for_unlock = False
         surface = QWidget()
         box = QVBoxLayout(surface)
         box.setContentsMargins(24, 20, 24, 20)
@@ -145,12 +300,13 @@ class MentorPage(QWidget):
         box.addWidget(hero)
 
         self.actions = []
+        self.overview_strip = _PracticeOverviewStrip(self)
         self._add_section(box, "认人练习", "practice", (
             ("photo", "看照片选名字", "看清照片后选择姓名 · 每轮 20 题", lambda: self._quiz(MODE_NAMES)),
             ("person", "看名字选照片", "从大图中选择对应照片 · 每轮 20 题", lambda: self._quiz(MODE_PHOTOS)),
             ("review", "错题练习", "重练当前班级认错的学生", lambda: self._quiz(MODE_REVIEW)),
             ("stats", "练习统计", "按轮查看得分与逐题结果", self._history),
-        ))
+        ), top_banner=self.overview_strip)
         models = button("前往模型中心", self.model_center.emit)
         self._add_section(box, "照片核对", "verification", (
             ("scan", "照片找人", "从已授权的照片中查找候选", self._match),
@@ -172,7 +328,7 @@ class MentorPage(QWidget):
         self.timer.start()
         self._poll()
 
-    def _add_section(self, layout, title, tone, actions, *, trailing=None):
+    def _add_section(self, layout, title, tone, actions, *, trailing=None, top_banner=None):
         section_card = make_glass_card(object_name="GlassCard", reveal=False)
         section_box = QVBoxLayout(section_card)
         section_box.setContentsMargins(18, 15, 18, 16)
@@ -184,6 +340,8 @@ class MentorPage(QWidget):
         if trailing is not None:
             head.addWidget(trailing)
         section_box.addLayout(head)
+        if top_banner is not None:
+            section_box.addWidget(top_banner)
         grid = QGridLayout()
         grid.setSpacing(12)
         grid.setColumnStretch(0, 1)
@@ -201,14 +359,49 @@ class MentorPage(QWidget):
 
     def set_vault(self, vault):
         self.vault = vault
-        self._last_unlocked = bool(self.vault and self.vault.unlocked)
+        self._last_unlocked = False
+        self._resume_checked_for_unlock = False
         self._set_status("")
+        self.overview_strip.set_locked()
         self.reload()
         self._poll(emit_change=False)
 
     def sync_vault_state(self) -> None:
         """供主窗统一联动调用的锁态刷新，不重复广播信号。"""
         self._poll(emit_change=False)
+
+    def _resume_pending_if_needed(self) -> None:
+        if self.vault is None or not self.vault.unlocked or self._resume_checked_for_unlock:
+            return
+        self._resume_checked_for_unlock = True
+        try:
+            pending_ids = self.vault.pending_practice_settlements()
+        except (CryptoError, OSError, ValueError) as error:
+            self._set_status(f"待续结练习记录检查未完成：{error}")
+            return
+        if not pending_ids:
+            return
+        try:
+            resumed = self.vault.resume_pending_settlements()
+        except (CryptoError, OSError, ValueError) as error:
+            self._set_status(f"待处理练习积分续结未完成：{error}")
+            return
+        if resumed:
+            gained = sum(item.awarded_points for item in resumed)
+            total_pts = resumed[-1].after_points
+            self._set_status(f"已自动续结 {len(resumed)} 轮待处理练习积分（+{gained} 分，当前 {total_pts} 分）。")
+            self.practice_settled.emit()
+
+    def _refresh_practice_overview(self) -> None:
+        if self.vault is None or not self.vault.unlocked:
+            self.overview_strip.set_locked()
+            return
+        try:
+            points = self.vault.practice_points_total()
+        except (CryptoError, OSError, ValueError) as error:
+            self.overview_strip.set_unavailable(f"积分账本读取未完成：{error}")
+            return
+        self.overview_strip.set_points(points)
 
     def reload(self):
         previous = self.classes.currentText()
@@ -232,7 +425,12 @@ class MentorPage(QWidget):
         for tile in self.actions:
             tile.setEnabled(state)
         if not state:
+            self._resume_checked_for_unlock = False
+            self.overview_strip.set_locked()
             self._set_status("")
+        elif changed or not self._resume_checked_for_unlock:
+            self._resume_pending_if_needed()
+            self._refresh_practice_overview()
         if changed and emit_change:
             self.vault_state_changed.emit()
 
@@ -256,7 +454,7 @@ class MentorPage(QWidget):
 
     def _watch_vault(self, dialog):
         vault = self.vault
-        timer = QTimer(dialog, interval=500)
+        timer = QTimer(dialog, interval=400)
         timer.timeout.connect(lambda: dialog.reject() if self.vault is not vault or not vault.unlocked else None)
         timer.start()
 
@@ -264,6 +462,15 @@ class MentorPage(QWidget):
         dialog = TaskDialog(parent or self, title)
         dialog.resize(650, 390)
         self._watch_vault(dialog)
+        vault = self.vault
+        if vault is not None and hasattr(vault, "register_lock_listener"):
+            def _on_lock() -> None:
+                if isValid(dialog):
+                    dialog._busy = False
+                    dialog.reject()
+
+            vault.register_lock_listener(_on_lock)
+            dialog.finished.connect(lambda _res=0: vault.unregister_lock_listener(_on_lock))
         return dialog
 
     def _show_results(self, candidates, message):
@@ -473,7 +680,7 @@ class MentorPage(QWidget):
 
         self._task("读取逐题结果", collect, done, parent=parent)
 
-    def _quiz(self, kind):
+    def _quiz(self, kind, *, skip_countdown: bool = False):
         rows = self._rows()
         vault = self.vault
         scope = self.classes.currentText()
@@ -506,13 +713,27 @@ class MentorPage(QWidget):
             if not targets:
                 self._set_status("当前班级没有待重练的错题。")
                 return
-            dialog = PracticeDialog(self, vault, new_round(scope, kind, len(targets)), targets, students)
+            dialog = PracticeDialog(
+                self,
+                vault,
+                new_round(scope, kind, len(targets)),
+                targets,
+                students,
+                skip_countdown=skip_countdown,
+                on_view_details=lambda round_obj, dlg: self._practice_details(round_obj, dlg),
+            )
             self._watch_vault(dialog)
-            finished = dialog.exec()
-            round_ = dialog.round
+            dialog.exec()
+            settled_ok = dialog.settlement_result is not None
+            pending_sid = dialog.pending_settlement_session_id
+            dialog.cleanup()
             dialog.deleteLater()
-            if finished and self.vault is vault and vault.unlocked:
-                self._practice_details(round_)
+            if self.vault is vault and vault.unlocked:
+                self._refresh_practice_overview()
+                if settled_ok:
+                    self.practice_settled.emit()
+                if pending_sid:
+                    self._set_status("本轮答题已保存，积分结算暂未完成，可重新解锁后自动续结。")
 
         self._task("读取练习照片", collect, start)
 

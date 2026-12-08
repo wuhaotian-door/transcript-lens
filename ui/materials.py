@@ -21,6 +21,7 @@ import math
 import os
 import time
 from dataclasses import dataclass
+from html import escape
 from pathlib import Path
 from typing import Callable
 
@@ -81,6 +82,7 @@ __all__ = [
     "load_appearance_prefs",
     "make_glass_card",
     "make_page_hero",
+    "plain_tooltip",
     "reset_materials_runtime_for_tests",
     "resume_breathing_clock",
     "save_appearance_prefs",
@@ -1818,3 +1820,11 @@ def attach_streaming_clarity(
     controller = StreamingClarityController(editor, duration_ms=duration_ms)
     editor._tl_streaming_clarity = controller  # noqa: SLF001
     return controller
+
+
+def plain_tooltip(text: str) -> str:
+    """将动态纯文本转义并包入 ``<qt>``，防止尖括号或 ``&`` 在悬停提示中被解析为富文本，同时保留连续空格与换行。"""
+    if not text:
+        return ""
+    escaped = escape(text).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>")
+    return f'<qt><span style="white-space: pre-wrap;">{escaped}</span></qt>'

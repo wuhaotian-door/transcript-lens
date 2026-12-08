@@ -1988,25 +1988,37 @@ class StudentStore:
 
     def _write_rekeyed_roster(self, rows: dict[str, dict[str, Any]], old: str, new: str) -> None:
         from core.lottery import _stage_lottery_rekey
+        from core.party import _stage_party_rekey
+        from core.workbench_cleanup import account_directories
 
-        original = None
+        applied: list[tuple[Path, bytes]] = []
         try:
             base = _user_dir(self._store, self._username)
             if base is None:
                 raise CryptoError("当前账户不存在。")
-            change = _stage_lottery_rekey(self._store, base, old, new)
-            if change is not None:
-                path, before, payload = change
+            copies = account_directories(self._store, self._uid)
+            staged = [
+                change
+                for change in (
+                    _stage_lottery_rekey(self._store, base, old, new),
+                    *(_stage_party_rekey(self._store, copy, old, new) for copy in copies),
+                )
+                if change is not None
+            ]
+            for path, before, payload in staged:
                 save_encrypted(payload, path, root=self._store.root)
-                original = path, before
+                applied.append((path, before))
             self._write(rows)
         except (CryptoError, OSError, ValueError) as exc:
-            try:
-                if original is not None:
-                    _atomic_write_bytes(*original)
-            except OSError as rollback_error:
-                raise _LotteryRosterWriteError("学号修改未完成，摇号数据回滚失败。") from rollback_error
-            raise _LotteryRosterWriteError("学号修改未完成，无法同步主档和摇号数据。") from exc
+            rollback_error = None
+            for path, before in reversed(applied):
+                try:
+                    _atomic_write_bytes(path, before)
+                except OSError as err:
+                    rollback_error = err
+            if rollback_error is not None:
+                raise _LotteryRosterWriteError("学号修改未完成，关联数据回滚失败。") from rollback_error
+            raise _LotteryRosterWriteError("学号修改未完成，无法同步主档与关联数据。") from exc
 
     @_locked_roster_write
     def remove(self, student_id: str) -> bool:

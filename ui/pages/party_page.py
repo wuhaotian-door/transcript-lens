@@ -1,43 +1,64 @@
-"""党员发展页：阶段导航 + 按班级分组的名册 + 批量标记。
+"""党员发展页：无支部空态悬浮卡 + 多支部自适应工作区。
 
-★ **名单唯一真源是学生主档**：页面只读 :class:`core.database.StudentStore` 的在册
-  学生（含尚未标记的学生——否则永远没法开始标记），写回只经
-  :func:`core.party.set_party_stage_bulk` / :func:`core.party.clear_party_stage_bulk`，
-  **不另立第二份名单**（AGENTS §37），也不直接写 StudentStore。
+★ **外层两页互斥（``QStackedWidget``）**：
+  * 页 0（无支部空状态）：隐藏支部导航、时间轴与名册，居中展示红底金字
+    高光呼吸悬浮卡（:class:`ui.widgets.party_badge.PartyEmptyHeroCard`）。
+  * 页 1（多支部工作区）：顶部自适应支部导航栏（``elidedText`` 超长省略 +
+    完整 ``org_path`` 工具提示 + 切支部清跨支部选中与勾选） + 五阶段
+    ``QPainter`` 交互时间轴（:class:`ui.widgets.party_timeline.PartyStageTimeline`）
+    + 实时本地搜索（含清空） + 按班级分组的名册表与批量设立区。
 
-★ 结构：顶部 hero 汇总 + 六个胶囊导航页（``全部名册`` + 五个阶段），
-  每页独占一个 ``QStackedWidget`` 页；阶段页只显示该阶段学生。
-  表格按班级分组，插入不可选的「班级 · N 人」分组头行。
+★ **名单与数据真源**：
+  * 支部定义、迁入状态与名册读写只走 :mod:`core.party`；
+  * 在册学生基础信息只读 :class:`core.database.StudentStore`（含当前支部尚未
+    标记的在册学生），写回只经 :func:`core.party.set_party_stage_bulk` /
+    :func:`core.party.clear_party_stage_bulk` 并显式传入 ``branch_id``；
+  * 严禁直接导入加密存储或网络模块。
 
-★ 批量栏对当前页的选中行生效（单行也走同一入口）；学年 / 日期 / 阶段
-  的界面校验只在批量写之前做，数据层的最终校验仍在 ``core.party``。
-
-★ 多选入口是行首「选择」勾选列：点一下切换该行，不需要按 Ctrl；勾选状态与
-  表格选择模型双向同步（Ctrl / Shift 连选同样会打勾），所以批量栏仍以
-  ``selected_sids()`` 为唯一判据。选中行由 :class:`_PartyRosterTable` 在
-  ``paintEvent`` 之后画一圈蓝色呼吸圆角描边（共享低频时钟的相位），
-  **不挂任何 QGraphicsEffect**（AGENTS §4b / §17）。
-
-★ 阶段列用 :func:`ui.widgets.party_badge.paint_party_badge` 自绘
-  「圆角胶囊 + 红底金字 + 金色呼吸光晕」，呼吸相位来自
-  :class:`ui.widgets.party_badge.PartyGlowTicker`（页面隐藏即 detach）。
-  **不挂 QGraphicsOpacityEffect**（AGENTS §4b / §17）。
+★ **界面红线**：
+  * 全程零 ``QGraphicsOpacityEffect`` / ``QGraphicsDropShadowEffect``；
+  * 动效只走 ``QPainter`` 与共享低频时钟；
+  * 列下标统一由 ``COLUMN_TITLES`` 推导；
+  * 零硬编码十六进制色值、零 Markdown 记号、零 emoji、零版本号字面量。
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from typing import Iterable
 
-from PySide6.QtCore import QDate, QItemSelectionModel, QRectF, QSignalBlocker, QSize, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtCore import (
+    QDate,
+    QItemSelectionModel,
+    QPoint,
+    QRect,
+    QRectF,
+    QSignalBlocker,
+    QSize,
+    Qt,
+    Signal,
+)
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QFontMetrics,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLayout,
+    QLayoutItem,
     QLineEdit,
     QMessageBox,
     QPushButton,
@@ -54,11 +75,19 @@ from core.database import StudentStore, _bare_student_id
 from core.party import (
     PARTY_STAGES,
     PARTY_UNMARKED,
+    PartyBranch,
+    PartyBranchMigrationResult,
+    PartyBranchNotFoundError,
+    PartyWorkspace,
     clear_party_stage_bulk,
+    create_branches_and_migrate,
+    load_party_roster,
+    load_party_workspace,
     party_counts,
     party_year_options,
     set_party_stage_bulk,
 )
+from ui.dialogs.party_branch_import_dialog import PartyBranchImportDialog
 from ui.materials import (
     DEFAULT_STATIC_PHASE,
     BreathingIndicator,
@@ -67,27 +96,61 @@ from ui.materials import (
 )
 from ui.tokens import (
     CARD_GAP,
+    CARD_INNER_GAP,
+    COLOR_DANGER_TEXT,
+    COLOR_GLASS_BORDER,
+    COLOR_INK,
+    COLOR_INK_HEADING,
+    COLOR_INK_MUTED,
+    COLOR_LINE,
+    COLOR_LINE_DARK,
+    COLOR_PARTY_BADGE_BG,
+    COLOR_PARTY_BADGE_TEXT,
+    COLOR_PARTY_CARD_GOLD_BORDER,
+    COLOR_PARTY_TIMELINE_BADGE_BG,
+    COLOR_PARTY_TIMELINE_BADGE_BORDER,
+    COLOR_PARTY_TIMELINE_BADGE_TEXT,
     COLOR_PRIMARY,
+    COLOR_PRIMARY_BORDER,
+    COLOR_PRIMARY_HOVER,
     COLOR_PRIMARY_LIGHT,
     COLOR_SURFACE,
+    COLOR_SURFACE_ALT,
+    COLOR_WB_ACCENT_BG,
+    COLOR_WB_ACCENT_BORDER,
+    COLOR_WB_ACCENT_DARK,
     COLOR_WB_NEUTRAL_BORDER,
     COLOR_WB_NEUTRAL_DARK,
     COLOR_WB_NEUTRAL_MUTED,
     COLOR_WB_NEUTRAL_SURFACE_ALT,
     COLOR_WB_PRIMARY_DARK,
+    CONTROL_H_SM,
+    FONT_BASE,
+    FONT_SM,
+    FONT_XS,
     PAGE_PAD,
     RADIUS_CARD,
+    RADIUS_CTRL,
 )
 from ui.widgets.date_input import ThemedDateEdit, style_calendar_popup
-from ui.widgets.party_badge import PARTY_BADGE_HEIGHT, PartyGlowTicker, paint_party_badge
+from ui.widgets.party_badge import (
+    PARTY_BADGE_HEIGHT,
+    PartyEmptyHeroCard,
+    PartyGlowTicker,
+    paint_party_badge,
+)
+from ui.widgets.party_timeline import PartyStageTimeline
 from ui.widgets.profile_reading import profile_scroll
 from ui.workbench_widgets import label
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "ALL_STAGE_KEY",
+    "ALL_STAGE_LABEL",
     "COLUMN_TITLES",
     "PARTY_EMPTY_HINT",
+    "PARTY_SEARCH_EMPTY_HINT",
     "PARTY_STAGE_EMPTY_HINT",
     "PartyPage",
     "SELECT_COLUMN",
@@ -104,7 +167,10 @@ PARTY_EMPTY_HINT = "还没有在册学生。先在成绩分析页导入成绩，
 #: 某个阶段页为空时的提示（``{stage}`` 由页面填充）。
 PARTY_STAGE_EMPTY_HINT = "「{stage}」阶段下还没有学生。切换到「全部名册」页选中学生并批量标记。"
 
-#: 表格列（唯一来源；不要在别处手写下标）。
+#: 搜索过滤后无匹配学生的提示。
+PARTY_SEARCH_EMPTY_HINT = "未找到匹配「{query}」的学生，清空搜索词后可查看全部名册。"
+
+#: 表格列（唯一来源；禁止在别处手写下标）。
 COLUMN_TITLES: tuple[str, ...] = (
     "选择",
     "学号",
@@ -126,20 +192,25 @@ _SINCE_COLUMN = COLUMN_TITLES.index("确立日期")
 _REMARK_COLUMN = COLUMN_TITLES.index("备注")
 _UPDATED_COLUMN = COLUMN_TITLES.index("更新时间")
 
-#: 各列宽度（备注列拉伸，其余固定，避免表头 ↔ 单元格漂移）。
+#: 各列宽度（备注列拉伸，其余固定，避免表头与单元格漂移）。
 _COLUMN_WIDTHS: tuple[int, ...] = (48, 112, 96, 128, 148, 104, 108, 200, 136)
 
 #: 日期控件用最小日期当「未填写」哨兵（与资料页 birth_date 同一做法）。
 _DATE_EMPTY = QDate(1900, 1, 1)
 
-#: 表格行高（≥ 34，保证阶段列的光晕徽章不被裁切）。
+#: 表格行高（>= 34，保证阶段列的光晕徽章不被裁切）。
 _ROW_HEIGHT = 36
 _HEADER_ROW_HEIGHT = 32
+
+#: 支部导航按钮尺寸边界（保证 150% DPI 下稳固不抖动、不撑宽窗口）。
+_BRANCH_BTN_HEIGHT = 36
+_BRANCH_BTN_MIN_W = 128
+_BRANCH_BTN_MAX_W = 248
 
 
 @dataclass(frozen=True)
 class _StudentRow:
-    """一页名册里的一行（只从学生主档读出，不在界面缓存第二份名单）。"""
+    """一个支部视角下的一行名册记录（学生基本信息 + 当前支部阶段字段）。"""
 
     sid: str
     name: str
@@ -154,21 +225,21 @@ class _StudentRow:
     def group(self) -> str:
         return self.class_name.strip() or "未分班"
 
-    @classmethod
-    def from_record(cls, record: dict) -> "_StudentRow | None":
-        sid = _bare_student_id(record.get("student_id"))
-        if not sid:
-            return None
-        return cls(
-            sid=sid,
-            name=str(record.get("name") or "").strip(),
-            class_name=str(record.get("class_name") or "").strip(),
-            stage=str(record.get("party_stage") or "").strip(),
-            year=str(record.get("party_year") or "").strip(),
-            since=str(record.get("party_since") or "").strip(),
-            note=str(record.get("party_note") or "").strip(),
-            updated_at=str(record.get("updated_at") or "").strip(),
-        )
+    def matches_query(self, folded_query: str) -> bool:
+        if not folded_query:
+            return True
+        haystack = " ".join(
+            (
+                self.sid,
+                self.name,
+                self.class_name,
+                self.stage,
+                self.year,
+                self.since,
+                self.note,
+            )
+        ).casefold()
+        return folded_query in haystack
 
 
 def _format_stamp(value: str) -> str:
@@ -179,14 +250,364 @@ def _format_stamp(value: str) -> str:
     return text.replace("T", " ")[:16]
 
 
-class _PartyStageCellDelegate(QStyledItemDelegate):
-    """阶段列自绘：圆角胶囊 + 红底金字 + 金色呼吸光晕。
+def _page_stylesheet() -> str:
+    """局部控件样式（全部色值来自 ui.tokens，零硬编码十六进制）。"""
+    return (
+        f"QLineEdit#PartySearchEdit {{"
+        f"  background: {COLOR_SURFACE};"
+        f"  color: {COLOR_INK};"
+        f"  border: 1px solid {COLOR_LINE_DARK};"
+        f"  border-radius: {RADIUS_CTRL}px;"
+        f"  padding: 4px 10px;"
+        f"  font-size: {FONT_SM}px;"
+        f"}}"
+        f"QLineEdit#PartySearchEdit:focus {{"
+        f"  border-color: {COLOR_PRIMARY};"
+        f"}}"
+        f"QPushButton#PartyAllRosterBtn {{"
+        f"  background: {COLOR_SURFACE};"
+        f"  color: {COLOR_INK_HEADING};"
+        f"  border: 1px solid {COLOR_LINE_DARK};"
+        f"  border-radius: {RADIUS_CTRL}px;"
+        f"  padding: 5px 12px;"
+        f"  font-size: {FONT_SM}px;"
+        f"  font-weight: 700;"
+        f"}}"
+        f"QPushButton#PartyAllRosterBtn:hover {{"
+        f"  background: {COLOR_PRIMARY_LIGHT};"
+        f"  border-color: {COLOR_PRIMARY};"
+        f"  color: {COLOR_WB_PRIMARY_DARK};"
+        f"}}"
+        f"QPushButton#PartyAllRosterBtn:checked {{"
+        f"  background: {COLOR_PRIMARY};"
+        f"  border-color: {COLOR_PRIMARY};"
+        f"  color: {COLOR_SURFACE};"
+        f"}}"
+        f"QFrame#PartyLegacyBanner {{"
+        f"  background: {COLOR_WB_ACCENT_BG};"
+        f"  border: 1px solid {COLOR_WB_ACCENT_BORDER};"
+        f"  border-radius: {RADIUS_CARD}px;"
+        f"}}"
+        f"QLabel#PartyLegacyText {{"
+        f"  color: {COLOR_WB_ACCENT_DARK};"
+        f"  font-size: {FONT_SM}px;"
+        f"  font-weight: 600;"
+        f"  background: transparent;"
+        f"}}"
+        f"QPushButton#PartyLegacyActionBtn {{"
+        f"  background: {COLOR_SURFACE};"
+        f"  color: {COLOR_WB_ACCENT_DARK};"
+        f"  border: 1px solid {COLOR_WB_ACCENT_BORDER};"
+        f"  border-radius: 6px;"
+        f"  padding: 4px 12px;"
+        f"  font-size: {FONT_SM}px;"
+        f"  font-weight: 700;"
+        f"}}"
+        f"QPushButton#PartyLegacyActionBtn:hover {{"
+        f"  background: {COLOR_WB_ACCENT_BORDER};"
+        f"}}"
+        f"QPushButton#PartyImportBranchBtn {{"
+        f"  background: {COLOR_SURFACE};"
+        f"  color: {COLOR_WB_PRIMARY_DARK};"
+        f"  border: 1px solid {COLOR_PRIMARY_BORDER};"
+        f"  border-radius: {RADIUS_CTRL}px;"
+        f"  padding: 5px 14px;"
+        f"  font-size: {FONT_SM}px;"
+        f"  font-weight: 700;"
+        f"}}"
+        f"QPushButton#PartyImportBranchBtn:hover {{"
+        f"  background: {COLOR_PRIMARY_LIGHT};"
+        f"  border-color: {COLOR_PRIMARY};"
+        f"}}"
+        f"QLabel#PartyBranchOrgPath {{"
+        f"  color: {COLOR_INK_MUTED};"
+        f"  font-size: {FONT_SM}px;"
+        f"  background: transparent;"
+        f"}}"
+        f"QLabel#PartyEmptyStatusLabel {{"
+        f"  color: {COLOR_DANGER_TEXT};"
+        f"  font-size: {FONT_SM}px;"
+        f"  font-weight: 600;"
+        f"  background: transparent;"
+        f"}}"
+    )
 
-    ★ 不能只靠 ``QTableWidgetItem.setBackground()``：``ui/styles.qss`` 里的
-      ``QTableWidget::item`` 规则会让 QStyleSheetStyle 接管单元格绘制，
-      item 的 BackgroundRole 刷子被吞（D1）。这里在本列 delegate 里直接画。
-    ★ 光晕会超出胶囊本体，因此按单元格矩形裁切，避免溢到相邻列。
+
+class _FlowLayout(QLayout):
+    """自适应折行流式布局：按可用宽度换行安置支部导航按钮，悬停零几何抖动。"""
+
+    def __init__(self, parent: QWidget | None = None, *, spacing: int = 8) -> None:
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self._spacing = spacing
+
+    def addItem(self, item: QLayoutItem) -> None:  # noqa: N802 - Qt API
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> QLayoutItem | None:  # noqa: N802 - Qt API
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int) -> QLayoutItem | None:  # noqa: N802 - Qt API
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self) -> Qt.Orientation:  # noqa: N802 - Qt API
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802 - Qt API
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802 - Qt API
+        return self._do_layout(QRect(0, 0, max(1, width), 0), apply_geometry=False)
+
+    def setGeometry(self, rect: QRect) -> None:  # noqa: N802 - Qt API
+        super().setGeometry(rect)
+        self._do_layout(rect, apply_geometry=True)
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt API
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:  # noqa: N802 - Qt API
+        size = QSize(0, 0)
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        left, top, right, bottom = self.getContentsMargins()
+        return size + QSize(left + right, top + bottom)
+
+    def _do_layout(self, rect: QRect, *, apply_geometry: bool) -> int:
+        left, top, right, bottom = self.getContentsMargins()
+        effective = rect.adjusted(left, top, -right, -bottom)
+        x = effective.x()
+        y = effective.y()
+        line_height = 0
+        avail_w = max(_BRANCH_BTN_MIN_W, effective.width())
+
+        for item in self._items:
+            widget = item.widget()
+            hint = item.sizeHint()
+            item_w = min(avail_w, max(_BRANCH_BTN_MIN_W, hint.width()))
+            item_h = hint.height()
+            next_x = x + item_w + self._spacing
+            if next_x - self._spacing > effective.right() + 1 and line_height > 0:
+                x = effective.x()
+                y = y + line_height + self._spacing
+                next_x = x + item_w + self._spacing
+                line_height = 0
+            if apply_geometry:
+                if widget is not None and hasattr(widget, "set_display_width"):
+                    widget.set_display_width(item_w)
+                item.setGeometry(QRect(QPoint(x, y), QSize(item_w, item_h)))
+            x = next_x
+            line_height = max(line_height, item_h)
+
+        return (y + line_height - rect.y()) + bottom
+
+
+class _BranchTabButton(QPushButton):
+    """自适应支部导航按钮：超长文本 ``elidedText`` 省略 + 完整 ``org_path`` tooltip。
+
+    ★ ``sizeHint()`` 只依赖支部名（不随 hover / checked 变化），悬停只重绘，
+      绝不触发任何控件几何抖动。
     """
+
+    def __init__(self, branch: PartyBranch, parent: QWidget | None = None) -> None:
+        super().__init__(branch.name, parent)
+        self._branch = branch
+        self._marked_count = sum(
+            int(branch.stage_counts.get(stage, 0)) for stage in PARTY_STAGES
+        )
+        self._hovered = False
+        self._display_width = 0
+        self._elided_text = branch.name
+
+        self.setCheckable(True)
+        self.setObjectName("PartyBranchTab")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(_BRANCH_BTN_HEIGHT)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._sync_tip_and_metrics()
+
+    @property
+    def branch(self) -> PartyBranch:
+        return self._branch
+
+    @property
+    def branch_id(self) -> str:
+        return self._branch.branch_id
+
+    @property
+    def full_name(self) -> str:
+        return self._branch.name
+
+    @property
+    def org_path(self) -> str:
+        return self._branch.org_path
+
+    @property
+    def shown_text(self) -> str:
+        return self._elided_text
+
+    @property
+    def marked_count(self) -> int:
+        return self._marked_count
+
+    def update_branch(self, branch: PartyBranch) -> None:
+        self._branch = branch
+        self._marked_count = sum(
+            int(branch.stage_counts.get(stage, 0)) for stage in PARTY_STAGES
+        )
+        self.setText(branch.name)
+        self._sync_tip_and_metrics()
+        self.update()
+
+    def _badge_width(self, metrics: QFontMetrics) -> int:
+        return max(24, metrics.horizontalAdvance(str(self._marked_count)) + 14)
+
+    def _text_font(self) -> QFont:
+        font = QFont(self.font())
+        font.setBold(True)
+        return font
+
+    def _sync_tip_and_metrics(self) -> None:
+        if self._branch.org_path:
+            tip = f"{self._branch.org_path}\n{self._branch.name}（已标记 {self._marked_count} 人）"
+            acc = f"{self._branch.name}，上级路径 {self._branch.org_path}，已标记 {self._marked_count} 人"
+        else:
+            tip = f"{self._branch.name}（已标记 {self._marked_count} 人）"
+            acc = f"{self._branch.name}，已标记 {self._marked_count} 人"
+        self.setToolTip(tip)
+        self.setAccessibleName(acc)
+        self._recompute_elision()
+
+    def _recompute_elision(self) -> None:
+        metrics = QFontMetrics(self._text_font())
+        width = self._display_width or self.width() or self.sizeHint().width()
+        badge_w = self._badge_width(metrics)
+        avail = max(36, width - badge_w - 28)
+        self._elided_text = metrics.elidedText(
+            self._branch.name,
+            Qt.TextElideMode.ElideRight,
+            avail,
+        )
+
+    def set_display_width(self, width: int) -> None:
+        clean = max(_BRANCH_BTN_MIN_W, int(width))
+        if clean != self._display_width:
+            self._display_width = clean
+            self._recompute_elision()
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt API
+        metrics = QFontMetrics(self._text_font())
+        badge_w = self._badge_width(metrics)
+        ideal = metrics.horizontalAdvance(self._branch.name) + badge_w + 32
+        clamped = max(_BRANCH_BTN_MIN_W, min(_BRANCH_BTN_MAX_W, ideal))
+        return QSize(clamped, _BRANCH_BTN_HEIGHT)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt API
+        return QSize(_BRANCH_BTN_MIN_W, _BRANCH_BTN_HEIGHT)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        self._recompute_elision()
+
+    def enterEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802 - Qt API
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, rect.height() / 2.0, rect.height() / 2.0)
+
+        checked = self.isChecked()
+        if checked:
+            gradient = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+            gradient.setColorAt(0.0, QColor(COLOR_PARTY_BADGE_BG))
+            gradient.setColorAt(1.0, QColor(COLOR_PARTY_TIMELINE_BADGE_TEXT))
+            painter.fillPath(path, gradient)
+            painter.setPen(QPen(QColor(COLOR_PARTY_CARD_GOLD_BORDER), 1.2))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
+        elif self._hovered:
+            painter.fillPath(path, QColor(COLOR_PARTY_TIMELINE_BADGE_BG))
+            painter.setPen(QPen(QColor(COLOR_PARTY_TIMELINE_BADGE_BORDER), 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
+        else:
+            painter.fillPath(path, QColor(COLOR_SURFACE))
+            painter.setPen(QPen(QColor(COLOR_WB_NEUTRAL_BORDER), 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
+
+        font = self._text_font()
+        painter.setFont(font)
+        metrics = QFontMetrics(font)
+        badge_w = float(self._badge_width(metrics))
+        avail_w = max(24.0, rect.width() - badge_w - 28.0)
+        shown = metrics.elidedText(
+            self._branch.name,
+            Qt.TextElideMode.ElideRight,
+            int(avail_w),
+        )
+        self._elided_text = shown
+
+        text_rect = QRectF(
+            rect.left() + 12.0,
+            rect.top(),
+            avail_w,
+            rect.height(),
+        )
+        painter.setPen(QColor(COLOR_PARTY_BADGE_TEXT if checked else COLOR_WB_NEUTRAL_DARK))
+        painter.drawText(
+            text_rect,
+            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+            shown,
+        )
+
+        badge = QRectF(
+            rect.right() - badge_w - 6.0,
+            rect.center().y() - 10.5,
+            badge_w,
+            21.0,
+        )
+        if checked:
+            badge_bg = QColor(COLOR_SURFACE)
+            badge_bg.setAlpha(46)
+            badge_fg = QColor(COLOR_PARTY_BADGE_TEXT)
+        else:
+            badge_bg = QColor(COLOR_PARTY_TIMELINE_BADGE_BG if self._marked_count else COLOR_SURFACE_ALT)
+            badge_fg = QColor(
+                COLOR_PARTY_TIMELINE_BADGE_TEXT if self._marked_count else COLOR_WB_NEUTRAL_MUTED
+            )
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(badge_bg)
+        painter.drawRoundedRect(badge, badge.height() / 2.0, badge.height() / 2.0)
+        painter.setPen(badge_fg)
+        badge_font = QFont(font)
+        badge_font.setPixelSize(FONT_XS)
+        painter.setFont(badge_font)
+        painter.drawText(badge, int(Qt.AlignmentFlag.AlignCenter), str(self._marked_count))
+        painter.end()
+
+
+class _PartyStageCellDelegate(QStyledItemDelegate):
+    """阶段列自绘：圆角胶囊 + 红底金字 + 金色呼吸光晕。"""
 
     def __init__(self, ticker: PartyGlowTicker, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -215,122 +636,8 @@ class _PartyStageCellDelegate(QStyledItemDelegate):
         painter.restore()
 
 
-class _StageTabButton(QPushButton):
-    """胶囊式阶段导航按钮：左侧阶段名，右侧人数徽标。"""
-
-    def __init__(self, text: str, parent: QWidget | None = None) -> None:
-        super().__init__(text, parent)
-        self.setCheckable(True)
-        self.setObjectName("PartyStageTab")
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedHeight(38)
-        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        self._count = 0
-        self._hovered = False
-        self._sync_width()
-
-    @property
-    def count(self) -> int:
-        return self._count
-
-    def set_count(self, count: int) -> None:
-        value = max(0, int(count))
-        if value != self._count:
-            self._count = value
-            self._sync_width()
-            self.update()
-
-    def _badge_width(self, metrics: QFontMetrics) -> int:
-        return max(26, metrics.horizontalAdvance(str(self._count)) + 16)
-
-    def _sync_width(self) -> None:
-        metrics = QFontMetrics(self.font())
-        self.setMinimumWidth(
-            metrics.horizontalAdvance(self.text()) + 22 + self._badge_width(metrics) + 12
-        )
-
-    def sizeHint(self) -> QSize:  # noqa: N802 - Qt API
-        return QSize(self.minimumWidth(), self.height() or 38)
-
-    def enterEvent(self, event) -> None:  # noqa: N802 - Qt API
-        self._hovered = True
-        self.update()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt API
-        self._hovered = False
-        self.update()
-        super().leaveEvent(event)
-
-    def paintEvent(self, _event) -> None:  # noqa: N802 - Qt API
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        path = QPainterPath()
-        path.addRoundedRect(rect, rect.height() / 2.0, rect.height() / 2.0)
-
-        checked = self.isChecked()
-        if checked:
-            gradient = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-            gradient.setColorAt(0.0, QColor(COLOR_PRIMARY))
-            gradient.setColorAt(1.0, QColor(COLOR_WB_PRIMARY_DARK))
-            painter.fillPath(path, gradient)
-        elif self._hovered:
-            painter.fillPath(path, QColor(COLOR_PRIMARY_LIGHT))
-            painter.setPen(QPen(QColor(COLOR_PRIMARY), 1.0))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(path)
-        else:
-            painter.fillPath(path, QColor(COLOR_SURFACE))
-            painter.setPen(QPen(QColor(COLOR_WB_NEUTRAL_BORDER), 1.0))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(path)
-
-        font = QFont(self.font())
-        font.setBold(True)
-        painter.setFont(font)
-        metrics = QFontMetrics(font)
-        badge_width = float(self._badge_width(metrics))
-        text_rect = QRectF(
-            rect.left() + 13,
-            rect.top(),
-            max(0.0, rect.width() - badge_width - 24),
-            rect.height(),
-        )
-        painter.setPen(QColor(COLOR_SURFACE if checked else COLOR_WB_NEUTRAL_DARK))
-        painter.drawText(
-            text_rect,
-            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-            self.text(),
-        )
-
-        badge = QRectF(
-            rect.right() - badge_width - 6,
-            rect.center().y() - 11,
-            badge_width,
-            22,
-        )
-        badge_color = QColor(COLOR_SURFACE if checked else COLOR_PRIMARY_LIGHT)
-        if checked:
-            badge_color.setAlpha(56)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(badge_color)
-        painter.drawRoundedRect(badge, badge.height() / 2.0, badge.height() / 2.0)
-        painter.setPen(QColor(COLOR_WB_NEUTRAL_DARK if checked else COLOR_WB_NEUTRAL_MUTED))
-        painter.drawText(badge, int(Qt.AlignmentFlag.AlignCenter), str(self._count))
-
-
 class _PartyRosterTable(QTableWidget):
-    """名册表格：行首勾选列即点即选，选中行画蓝色呼吸圆角描边。
-
-    ★ 为什么不只靠 QSS 的 ``item:selected``：真实 QSS 下选中底色与白底只差
-      一档，多选后几乎看不出来（human #753）。
-      这里在 ``super().paintEvent()`` 之后按共享低频时钟的相位给整行描边，
-      **只用 QPainter，不挂 QGraphicsEffect**（AGENTS §4b / §17）。
-    ★ 勾选列拦截鼠标按下与双击事件，避免 Qt 默认的「单击清空其他选择」以及
-      双击窗口期内第 2 击被吞掉导致快速连点失效。
-    """
+    """名册表格：行首勾选列即点即选，选中行画蓝色呼吸圆角描边。"""
 
     row_check_requested = Signal(int)
 
@@ -355,7 +662,6 @@ class _PartyRosterTable(QTableWidget):
         if not index.isValid() or index.column() != SELECT_COLUMN:
             return False
         item = self.item(index.row(), SELECT_COLUMN)
-        # 分组头行是 NoItemFlags，不参与勾选。
         if item is not None and (item.flags() & Qt.ItemFlag.ItemIsEnabled):
             self.row_check_requested.emit(index.row())
             event.accept()
@@ -432,7 +738,6 @@ class _PartyRosterTable(QTableWidget):
 class _RosterPage(QWidget):
     """一个阶段页：一张分组名册表 + 空状态提示 + 共享呼吸时钟。"""
 
-    #: 表头全选 / 取消全选走的是静默选择，需要主动通知页面刷新「已选 N 人」。
     selection_changed = Signal()
 
     def __init__(
@@ -440,6 +745,7 @@ class _RosterPage(QWidget):
     ) -> None:
         super().__init__(parent)
         self.stage = stage
+        self._default_empty_hint = empty_hint
         self._rows: list[_StudentRow] = []
         self._row_sids: list[str | None] = []
         self._syncing_checks = False
@@ -469,7 +775,7 @@ class _RosterPage(QWidget):
         self.table.setAlternatingRowColors(False)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(_ROW_HEIGHT)
-        self.table.setMinimumHeight(300)
+        self.table.setMinimumHeight(280)
         header = self.table.horizontalHeader()
         header.setStretchLastSection(False)
         for column, width in enumerate(_COLUMN_WIDTHS):
@@ -480,13 +786,11 @@ class _RosterPage(QWidget):
         if select_header is not None:
             select_header.setToolTip("点击「选择」表头可全选 / 取消全选本页")
 
-        #: 阶段列自绘胶囊徽章；呼吸相位由本页 viewport 订阅共享低频时钟。
         self.ticker = PartyGlowTicker(self.table.viewport(), self)
         self.table.attach_glow_ticker(self.ticker)
         self._stage_delegate = _PartyStageCellDelegate(self.ticker, self.table)
         self.table.setItemDelegateForColumn(STAGE_COLUMN, self._stage_delegate)
 
-        #: 勾选列 ↔ 选择模型双向同步（勾选状态即批量判据）。
         self.table.itemChanged.connect(self._on_check_item_changed)
         self.table.row_check_requested.connect(self._toggle_row_check)
         header.sectionClicked.connect(self._on_header_clicked)
@@ -509,7 +813,13 @@ class _RosterPage(QWidget):
     def rows(self) -> tuple[_StudentRow, ...]:
         return tuple(self._rows)
 
-    def populate(self, rows: list[_StudentRow], *, selected: set[str] | None = None) -> None:
+    def populate(
+        self,
+        rows: list[_StudentRow],
+        *,
+        selected: set[str] | None = None,
+        search_query: str = "",
+    ) -> None:
         """按班级分组重建表格；``selected`` 里的学号重建后保持选中。"""
         ordered = sorted(rows, key=lambda row: (row.group, row.sid))
         groups: dict[str, list[_StudentRow]] = {}
@@ -544,15 +854,13 @@ class _RosterPage(QWidget):
                     self.table.insertRow(table_row)
                     checked = bool(selected) and member.sid in selected
                     check_item = QTableWidgetItem("")
-                    # 检查指示器由 CheckStateRole 绘制；勾选动作由
-                    # _PartyRosterTable.mousePressEvent 拦截，不走 Qt 默认选择。
                     check_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
                     check_item.setData(
                         Qt.ItemDataRole.CheckStateRole,
                         Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked,
                     )
                     check_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                    check_item.setToolTip("勾选后参与批量标记")
+                    check_item.setToolTip("勾选后参与当前支部批量标记")
                     self.table.setItem(table_row, SELECT_COLUMN, check_item)
 
                     values = {
@@ -579,10 +887,17 @@ class _RosterPage(QWidget):
 
         self._rows = list(ordered)
         has_rows = bool(self._rows)
+        if not has_rows and search_query.strip():
+            self.empty.setText(PARTY_SEARCH_EMPTY_HINT.format(query=search_query.strip()))
+        else:
+            self.empty.setText(self._default_empty_hint)
         self.table.setVisible(has_rows)
         self.empty.setVisible(not has_rows)
-        if selected:
-            self.select_sids(selected)
+        if selected and has_rows:
+            visible_sids = {row.sid for row in ordered}
+            kept = set(selected) & visible_sids
+            if kept:
+                self.select_sids(kept)
 
     def row_sid(self, row: int) -> str | None:
         if 0 <= row < len(self._row_sids):
@@ -617,7 +932,6 @@ class _RosterPage(QWidget):
             model.select(self.table.model().index(row, 0), flags)
 
     def _on_check_item_changed(self, item: QTableWidgetItem) -> None:
-        """勾选列变化 → 同步选择模型（``selected_sids`` 仍是唯一判据）。"""
         if self._syncing_checks or item.column() != SELECT_COLUMN:
             return
         row = item.row()
@@ -660,7 +974,6 @@ class _RosterPage(QWidget):
         self.selection_changed.emit()
 
     def sync_selection_checks(self) -> None:
-        """选择模型变化（Ctrl / Shift / 全选）后，把勾选框刷成一致。"""
         model = self.table.selectionModel()
         if model is None:
             return
@@ -714,32 +1027,73 @@ class _RosterPage(QWidget):
 
 
 class PartyPage(QWidget):
-    """党员发展页：阶段导航 + 真实名册 + 批量标记。"""
+    """党员发展页：无支部空态卡 + 多支部自适应工作区。"""
 
     roster_changed = Signal()
 
     def __init__(self, store=None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        #: CryptoStore 由主窗注入；写回只经 core.party（见文件头）。
         self._store = store
         self._username = ""
+        self._branches: tuple[PartyBranch, ...] = ()
+        self._current_branch_id: str = ""
+        self._has_legacy_data: bool = False
+        self._legacy_count: int = 0
+        self._legacy_missing_sid_count: int = 0
+        self._load_error: str = ""
+
         self._rows: list[_StudentRow] = []
         self._counts: dict[str, int] = {}
         self._keys: tuple[str, ...] = (ALL_STAGE_KEY, *PARTY_STAGES)
+        self._branch_buttons: list[_BranchTabButton] = []
 
         self.setObjectName("PartyPage")
+        self.setStyleSheet(_page_stylesheet())
 
+        self._outer_stack = QStackedWidget(self)
+        self._outer_stack.setObjectName("PartyWorkspaceStack")
+
+        # ------------------------------------------------------------ 页 0：无支部空态
+        self._empty_workspace_page = QWidget()
+        self._empty_workspace_page.setObjectName("PartyEmptyWorkspacePage")
+        empty_layout = QVBoxLayout(self._empty_workspace_page)
+        left, top, right, bottom = PAGE_PAD
+        empty_layout.setContentsMargins(left, top, right, bottom)
+        empty_layout.setSpacing(CARD_INNER_GAP)
+        empty_layout.addStretch(1)
+
+        card_row = QHBoxLayout()
+        card_row.addStretch(1)
+        self._empty_card = PartyEmptyHeroCard(parent=self._empty_workspace_page)
+        self._empty_card.create_requested.connect(self._on_empty_card_clicked)
+        card_row.addWidget(self._empty_card)
+        card_row.addStretch(1)
+        empty_layout.addLayout(card_row)
+
+        self._empty_status_label = QLabel("")
+        self._empty_status_label.setObjectName("PartyEmptyStatusLabel")
+        self._empty_status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._empty_status_label.setWordWrap(True)
+        self._empty_status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_status_label.setVisible(False)
+        empty_layout.addWidget(self._empty_status_label)
+        empty_layout.addStretch(1)
+
+        self._outer_stack.addWidget(self._empty_workspace_page)
+
+        # ------------------------------------------------------------ 页 1：多支部工作区
+        self._workspace_page = QWidget()
+        self._workspace_page.setObjectName("PartyActiveWorkspacePage")
         surface = QWidget()
         surface.setObjectName("PartySurface")
         root = QVBoxLayout(surface)
-        left, top, right, bottom = PAGE_PAD
         root.setContentsMargins(left, top, right, bottom)
         root.setSpacing(CARD_GAP)
 
         # 1. 顶部说明区
         hero = make_page_hero()
         hero_row = QHBoxLayout(hero)
-        hero_row.setContentsMargins(20, 16, 20, 16)
+        hero_row.setContentsMargins(20, 14, 20, 14)
         hero_row.setSpacing(12)
 
         title_col = QVBoxLayout()
@@ -753,55 +1107,130 @@ class PartyPage(QWidget):
         title_col.addLayout(title_line)
 
         self._hero_sub = label(
-            "按团员、入党积极分子、发展对象、预备党员、中共党员五个标准阶段统筹培养进程，"
-            "阶段与名单均以学生主档为唯一真源。",
+            "按党支部隔离统筹团员、入党积极分子、发展对象、预备党员、中共党员五个发展阶段，"
+            "在册学生以学生主档为唯一真源。",
             "PageHeroSub",
         )
         self._hero_sub.setWordWrap(True)
         title_col.addWidget(self._hero_sub)
         hero_row.addLayout(title_col, 1)
 
+        hero_right = QHBoxLayout()
+        hero_right.setSpacing(10)
         self._total_note = label("", "HeroBadge")
-        self._total_note.setToolTip("统计范围：在册学生（已归档学生不计入）")
-        hero_row.addWidget(self._total_note, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._total_note.setToolTip("统计范围：当前支部在册学生（已归档学生不计入）")
+        hero_right.addWidget(self._total_note, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._import_branches_button = QPushButton("批量导入党支部")
+        self._import_branches_button.setObjectName("PartyImportBranchBtn")
+        self._import_branches_button.setMinimumHeight(CONTROL_H_SM)
+        self._import_branches_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._import_branches_button.setToolTip("粘贴组织架构文本批量新增党支部或迁入旧版记录")
+        self._import_branches_button.clicked.connect(self.open_import_dialog)
+        hero_right.addWidget(self._import_branches_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        hero_row.addLayout(hero_right)
         root.addWidget(hero)
 
-        # 2. 阶段导航（胶囊 Tab，每项带人数徽标）
-        nav_panel = make_glass_card()
-        nav_panel.setObjectName("PartyNavPanel")
-        nav_box = QVBoxLayout(nav_panel)
-        nav_box.setContentsMargins(20, 14, 20, 16)
-        nav_box.setSpacing(10)
+        # 2. 顶部自适应支部导航栏
+        branch_panel = make_glass_card()
+        branch_panel.setObjectName("PartyBranchNavPanel")
+        branch_box = QVBoxLayout(branch_panel)
+        branch_box.setContentsMargins(20, 14, 20, 14)
+        branch_box.setSpacing(10)
 
-        nav_header = QHBoxLayout()
-        nav_header.setSpacing(8)
-        nav_header.addWidget(label("阶段导航", "H3"))
-        nav_header.addStretch(1)
-        nav_hint = QLabel("每个阶段独占一页，点击切换名册")
-        nav_hint.setObjectName("PartyNavHint")
-        nav_hint.setStyleSheet(
+        branch_header = QHBoxLayout()
+        branch_header.setSpacing(10)
+        branch_header.addWidget(label("党支部导航", "H3"))
+        self._branch_count_label = QLabel("共 0 个支部")
+        self._branch_count_label.setObjectName("PartyBranchCount")
+        self._branch_count_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._branch_count_label.setStyleSheet(
             f"color: {COLOR_WB_NEUTRAL_MUTED};"
-            "font-size: 12px;"
+            f"font-size: {FONT_SM}px;"
+            "font-weight: 600;"
             "background: transparent;"
         )
-        nav_header.addWidget(nav_hint)
-        nav_box.addLayout(nav_header)
+        branch_header.addWidget(self._branch_count_label)
+        branch_header.addStretch(1)
 
-        tabs_row = QHBoxLayout()
-        tabs_row.setSpacing(8)
-        self._stage_tabs: list[_StageTabButton] = []
-        for index, key in enumerate(self._keys):
-            text = ALL_STAGE_LABEL if key == ALL_STAGE_KEY else key
-            tab = _StageTabButton(text)
-            tab.setToolTip(f"查看「{text}」名册")
-            tab.clicked.connect(lambda _checked=False, i=index: self._switch_to(i))
-            self._stage_tabs.append(tab)
-            tabs_row.addWidget(tab)
-        tabs_row.addStretch(1)
-        nav_box.addLayout(tabs_row)
-        root.addWidget(nav_panel)
+        self._branch_org_label = QLabel("")
+        self._branch_org_label.setObjectName("PartyBranchOrgPath")
+        self._branch_org_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._branch_org_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        self._branch_org_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        branch_header.addWidget(self._branch_org_label, 1)
+        branch_box.addLayout(branch_header)
 
-        # 3. 名册页 + 批量维护
+        self._branch_nav_host = QWidget()
+        self._branch_nav_host.setObjectName("PartyBranchNavHost")
+        self._branch_flow = _FlowLayout(self._branch_nav_host, spacing=8)
+        self._branch_flow.setContentsMargins(0, 0, 0, 0)
+        branch_box.addWidget(self._branch_nav_host)
+
+        # 已有支部但尚有未迁入旧记录时的快捷提醒条
+        self._legacy_banner = QFrame()
+        self._legacy_banner.setObjectName("PartyLegacyBanner")
+        legacy_row = QHBoxLayout(self._legacy_banner)
+        legacy_row.setContentsMargins(12, 8, 12, 8)
+        legacy_row.setSpacing(10)
+        self._legacy_banner_label = QLabel("")
+        self._legacy_banner_label.setObjectName("PartyLegacyText")
+        self._legacy_banner_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._legacy_banner_label.setWordWrap(True)
+        legacy_row.addWidget(self._legacy_banner_label, 1)
+
+        self._legacy_migrate_button = QPushButton("导入并迁入旧记录")
+        self._legacy_migrate_button.setObjectName("PartyLegacyActionBtn")
+        self._legacy_migrate_button.setMinimumHeight(28)
+        self._legacy_migrate_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._legacy_migrate_button.clicked.connect(self.open_import_dialog)
+        legacy_row.addWidget(self._legacy_migrate_button)
+        self._legacy_banner.setVisible(False)
+        branch_box.addWidget(self._legacy_banner)
+        root.addWidget(branch_panel)
+
+        # 3. 五阶段 QPainter 交互时间轴（热区 >= 44×56px）
+        timeline_panel = make_glass_card()
+        timeline_panel.setObjectName("PartyNavPanel")
+        timeline_box = QVBoxLayout(timeline_panel)
+        timeline_box.setContentsMargins(20, 14, 20, 14)
+        timeline_box.setSpacing(10)
+
+        timeline_header = QHBoxLayout()
+        timeline_header.setSpacing(8)
+        timeline_header.addWidget(label("五阶段发展时间轴", "H3"))
+        timeline_hint = QLabel("点击任意阶段节点直跳对应名册并定位批量设立区，再次点击可返回全部名册")
+        timeline_hint.setObjectName("PartyNavHint")
+        timeline_hint.setTextFormat(Qt.TextFormat.PlainText)
+        timeline_hint.setWordWrap(True)
+        timeline_hint.setStyleSheet(
+            f"color: {COLOR_WB_NEUTRAL_MUTED};"
+            f"font-size: {FONT_SM}px;"
+            "background: transparent;"
+        )
+        timeline_header.addWidget(timeline_hint, 1)
+
+        self._all_roster_button = QPushButton(f"{ALL_STAGE_LABEL}（0）")
+        self._all_roster_button.setObjectName("PartyAllRosterBtn")
+        self._all_roster_button.setCheckable(True)
+        self._all_roster_button.setChecked(True)
+        self._all_roster_button.setMinimumHeight(32)
+        self._all_roster_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._all_roster_button.setToolTip("查看当前支部全部在册学生（含尚未标记阶段的学生）")
+        self._all_roster_button.clicked.connect(lambda: self._switch_to(0))
+        timeline_header.addWidget(self._all_roster_button)
+        timeline_box.addLayout(timeline_header)
+
+        self._timeline = PartyStageTimeline(timeline_panel, allow_toggle_off=True)
+        self._timeline.stage_selected.connect(self._on_timeline_stage_selected)
+        timeline_box.addWidget(self._timeline)
+        root.addWidget(timeline_panel)
+
+        # 4. 名册页 + 实时本地搜索 + 批量维护
         roster_panel = make_glass_card()
         roster_panel.setObjectName("PartyRosterPanel")
         roster_box = QVBoxLayout(roster_panel)
@@ -812,12 +1241,31 @@ class PartyPage(QWidget):
         roster_header.setSpacing(8)
         self._roster_title = label("阶段名册", "H3")
         roster_header.addWidget(self._roster_title)
+
+        self._search_edit = QLineEdit()
+        self._search_edit.setObjectName("PartySearchEdit")
+        self._search_edit.setAccessibleName("名册本地搜索")
+        self._search_edit.setPlaceholderText("搜索学号、姓名、班级或备注...")
+        self._search_edit.setClearButtonEnabled(True)
+        self._search_edit.setMinimumHeight(32)
+        self._search_edit.setMaximumWidth(320)
+        self._search_edit.textChanged.connect(self._on_search_changed)
+        roster_header.addWidget(self._search_edit, 1)
+
+        self._clear_search_button = QPushButton("清空搜索")
+        self._clear_search_button.setObjectName("Ghost")
+        self._clear_search_button.setMinimumHeight(30)
+        self._clear_search_button.setEnabled(False)
+        self._clear_search_button.clicked.connect(self.clear_search)
+        roster_header.addWidget(self._clear_search_button)
+
         roster_header.addStretch(1)
         self._roster_count = QLabel("0 人")
         self._roster_count.setObjectName("PartyRosterCount")
+        self._roster_count.setTextFormat(Qt.TextFormat.PlainText)
         self._roster_count.setStyleSheet(
             f"color: {COLOR_WB_NEUTRAL_MUTED};"
-            "font-size: 12px;"
+            f"font-size: {FONT_SM}px;"
             "font-weight: 600;"
             "background: transparent;"
         )
@@ -840,7 +1288,7 @@ class PartyPage(QWidget):
             self._stack.addWidget(page)
         roster_box.addWidget(self._stack)
 
-        # 批量栏（单行也走同一入口）
+        # 批量栏（单行也走同一入口，作用域限于当前支部）
         batch = QFrame()
         batch.setObjectName("PartyBatchPanel")
         batch.setStyleSheet(
@@ -858,22 +1306,25 @@ class PartyPage(QWidget):
         selection_row.setSpacing(8)
         self._selection_note = QLabel("已选 0 人")
         self._selection_note.setObjectName("PartySelectionNote")
+        self._selection_note.setTextFormat(Qt.TextFormat.PlainText)
         self._selection_note.setStyleSheet(
             f"color: {COLOR_WB_PRIMARY_DARK};"
-            "font-size: 12px;"
+            f"font-size: {FONT_SM}px;"
             "font-weight: 700;"
             "background: transparent;"
         )
         selection_row.addWidget(self._selection_note)
 
-        self._select_hint = QLabel("勾选行首方框即可多选，也可按 Ctrl / Shift 点击整行")
+        self._select_hint = QLabel("勾选行首方框即可多选，也可按 Ctrl 或 Shift 点击整行（仅限当前支部）")
         self._select_hint.setObjectName("PartySelectionHint")
+        self._select_hint.setTextFormat(Qt.TextFormat.PlainText)
+        self._select_hint.setWordWrap(True)
         self._select_hint.setStyleSheet(
             f"color: {COLOR_WB_NEUTRAL_MUTED};"
-            "font-size: 12px;"
+            f"font-size: {FONT_SM}px;"
             "background: transparent;"
         )
-        selection_row.addWidget(self._select_hint)
+        selection_row.addWidget(self._select_hint, 1)
 
         self._select_all_button = QPushButton("全选本页")
         self._select_all_button.setObjectName("Ghost")
@@ -886,12 +1337,11 @@ class PartyPage(QWidget):
         self._clear_selection_button.setMinimumHeight(30)
         self._clear_selection_button.clicked.connect(self._clear_rows)
         selection_row.addWidget(self._clear_selection_button)
-        selection_row.addStretch(1)
         batch_box.addLayout(selection_row)
 
         fields_row = QHBoxLayout()
         fields_row.setSpacing(8)
-        fields_row.addWidget(self._captioned("批量标记为", "PartyStageCaption"))
+        fields_row.addWidget(self._captioned("批量设立为", "PartyStageCaption"))
         self._stage_select = QComboBox()
         self._stage_select.setObjectName("PartyStageSelect")
         self._stage_select.setMinimumHeight(32)
@@ -912,8 +1362,6 @@ class PartyPage(QWidget):
         self._since_edit = ThemedDateEdit()
         self._since_edit.setObjectName("PartySinceEdit")
         self._since_edit.setMinimumHeight(32)
-        # 150 是像素审计量出来的下限：128 时「2025-04-18」最后一个数字会被
-        # 日历下拉按钮压住（QDateEdit 内嵌的 line edit 不会给按钮让位）。
         self._since_edit.setMinimumWidth(150)
         self._since_edit.setCalendarPopup(True)
         self._since_edit.setDisplayFormat("yyyy-MM-dd")
@@ -953,21 +1401,30 @@ class PartyPage(QWidget):
 
         self._status = QLabel("")
         self._status.setObjectName("PartyStatus")
+        self._status.setTextFormat(Qt.TextFormat.PlainText)
         self._status.setWordWrap(True)
         self._status.setStyleSheet(
             f"color: {COLOR_WB_PRIMARY_DARK};"
-            "font-size: 12px;"
+            f"font-size: {FONT_SM}px;"
             "font-weight: 600;"
             "background: transparent;"
         )
         batch_box.addWidget(self._status)
+        self._batch_panel = batch
         roster_box.addWidget(batch)
         root.addWidget(roster_panel)
+
+        workspace_outer = QVBoxLayout(self._workspace_page)
+        workspace_outer.setContentsMargins(0, 0, 0, 0)
+        workspace_outer.setSpacing(0)
+        self._workspace_scroll = profile_scroll(surface)
+        workspace_outer.addWidget(self._workspace_scroll)
+        self._outer_stack.addWidget(self._workspace_page)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
-        outer.addWidget(profile_scroll(surface))
+        outer.addWidget(self._outer_stack)
 
         self._switch_to(0)
         self.reload()
@@ -977,9 +1434,10 @@ class PartyPage(QWidget):
     def _captioned(text: str, object_name: str) -> QLabel:
         caption = QLabel(text)
         caption.setObjectName(object_name)
+        caption.setTextFormat(Qt.TextFormat.PlainText)
         caption.setStyleSheet(
             f"color: {COLOR_WB_NEUTRAL_MUTED};"
-            "font-size: 12px;"
+            f"font-size: {FONT_SM}px;"
             "font-weight: 600;"
             "background: transparent;"
         )
@@ -995,17 +1453,47 @@ class PartyPage(QWidget):
         finally:
             blocker.unblock()
 
-    # ---------------------------------------------------------------- 对外
+    # ---------------------------------------------------------------- 对外属性与接口
     def showEvent(self, event) -> None:  # noqa: N802 - Qt API
         super().showEvent(event)
-        # 每次显示都从学生主档重读，绝不展示上一次的过期名单。
         if self._username:
             self.reload()
 
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        self._sync_branch_org_label()
+
     @property
-    def stage_tabs(self) -> tuple[_StageTabButton, ...]:
-        """六个阶段导航 Tab（顺序：全部名册 + ``PARTY_STAGES``）。"""
-        return tuple(self._stage_tabs)
+    def is_empty_workspace(self) -> bool:
+        """当前是否处于页 0（无支部空态）。"""
+        return self._outer_stack.currentIndex() == 0
+
+    @property
+    def empty_card(self) -> PartyEmptyHeroCard:
+        return self._empty_card
+
+    @property
+    def timeline(self) -> PartyStageTimeline:
+        return self._timeline
+
+    @property
+    def branches(self) -> tuple[PartyBranch, ...]:
+        return self._branches
+
+    @property
+    def current_branch_id(self) -> str:
+        return self._current_branch_id
+
+    @property
+    def current_branch(self) -> PartyBranch | None:
+        for branch in self._branches:
+            if branch.branch_id == self._current_branch_id:
+                return branch
+        return None
+
+    @property
+    def branch_buttons(self) -> tuple[_BranchTabButton, ...]:
+        return tuple(self._branch_buttons)
 
     @property
     def stage_pages(self) -> tuple[_RosterPage, ...]:
@@ -1013,7 +1501,7 @@ class PartyPage(QWidget):
 
     @property
     def members(self) -> tuple[_StudentRow, ...]:
-        """当前页的学生（已按阶段筛选）。"""
+        """当前支部当前阶段页展示的学生。"""
         return self._current_page().rows
 
     @property
@@ -1022,7 +1510,6 @@ class PartyPage(QWidget):
         return self._current_page().stage
 
     def table_for_stage(self, stage: str | None = None) -> QTableWidget:
-        """取某阶段页的表格；``None`` = 当前页。"""
         if stage is None:
             return self._current_page().table
         for page in self._pages:
@@ -1032,90 +1519,461 @@ class PartyPage(QWidget):
 
     def set_user(self, username: str) -> None:
         self._username = username or ""
+        self._current_branch_id = ""
+        self._clear_all_selections()
+        self.clear_search()
         self._switch_to(0)
         self._status.setText("")
         self.reload()
 
-    def reload(self) -> None:
+    def clear_search(self) -> None:
+        if self._search_edit.text():
+            self._search_edit.clear()
+
+    def switch_branch(self, branch_id: str) -> None:
+        """切换到指定党支部：清跨支部选中与勾选，并重载当前支部统计与名册。"""
+        clean = str(branch_id or "").strip()
+        if not clean or all(b.branch_id != clean for b in self._branches):
+            raise PartyBranchNotFoundError(branch_id)
+        if clean == self._current_branch_id:
+            return
+        self._current_branch_id = clean
+        # 切支部强制清理跨支部选中、勾选与临时表单输入，杜绝跨支部误提交
+        self._clear_all_selections()
+        self._reset_batch_inputs()
+        self._status.setText("")
+        self._sync_branch_buttons_checked()
+        self._sync_branch_org_label()
         self._refresh_counts()
         self._refresh_roster()
 
-    # ---------------------------------------------------------------- 读
+    def switch_stage(self, stage: str) -> None:
+        clean = str(stage or "").strip()
+        if clean not in self._keys:
+            raise KeyError(stage)
+        self._switch_to(self._keys.index(clean))
+
+    # ---------------------------------------------------------------- 批量导入弹窗接入
+    def _on_empty_card_clicked(self) -> None:
+        self.open_import_dialog()
+
+    def create_import_dialog(self, *, initial_text: str = "") -> PartyBranchImportDialog:
+        """构造批量导入党支部弹窗（接入 ``create_branches_and_migrate``）。"""
+        existing_pairs = [
+            (
+                b.branch_id,
+                f"{b.name}（{b.org_path}）" if b.org_path else b.name,
+            )
+            for b in self._branches
+        ]
+        result_holder: list[PartyBranchMigrationResult] = []
+
+        def _handle_submit(confirmed_drafts, migrate_to_branch_id: str) -> None:
+            result = create_branches_and_migrate(
+                self._store,
+                self._username,
+                confirmed_drafts,
+                migrate_to_branch_id=migrate_to_branch_id,
+            )
+            result_holder.append(result)
+
+        dialog = PartyBranchImportDialog(
+            self,
+            has_legacy_data=self._has_legacy_data,
+            legacy_count=self._legacy_count,
+            existing_branches=existing_pairs,
+            on_submit=_handle_submit,
+            initial_text=initial_text,
+        )
+        dialog._last_migration_result_holder = result_holder  # noqa: SLF001 - 供提交后读取摘要
+        return dialog
+
+    def open_import_dialog(self) -> PartyBranchMigrationResult | None:
+        if not self._username:
+            self._warn(self, "批量导入党支部", "请先登录账户后再导入党支部。")
+            return None
+
+        dialog = self.create_import_dialog()
+        try:
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            if not accepted:
+                return None
+            holder = getattr(dialog, "_last_migration_result_holder", [])
+            result: PartyBranchMigrationResult | None = holder[-1] if holder else None
+            if result is not None:
+                self._apply_migration_success(result)
+            else:
+                self.reload()
+            return result
+        finally:
+            dialog.deleteLater()
+
+    def _apply_migration_success(self, result: PartyBranchMigrationResult) -> None:
+        """仅在 ``create_branches_and_migrate`` 成功后刷新导航与名册。"""
+        preferred = (
+            result.migrated_branch_id
+            or (result.created_branch_ids[0] if result.created_branch_ids else "")
+            or (result.branch_ids[0] if result.branch_ids else "")
+        )
+        if preferred:
+            self._current_branch_id = preferred
+        self._clear_all_selections()
+        self.reload()
+
+        parts: list[str] = []
+        if result.created_branch_ids:
+            parts.append(f"已新建 {len(result.created_branch_ids)} 个党支部")
+        elif result.branch_ids:
+            parts.append("所选党支部已存在并保持同步")
+        if result.migrated_count > 0:
+            parts.append(f"已迁入 {result.migrated_count} 条历史党建记录")
+        if result.notice:
+            parts.append(result.notice)
+        if parts:
+            self._set_status("；".join(parts))
+        if result.migrated_count > 0:
+            self.roster_changed.emit()
+
+    # ---------------------------------------------------------------- 读与渲染
+    def reload(self) -> None:
+        self._load_error = ""
+        if not self._username:
+            self._branches = ()
+            self._current_branch_id = ""
+            self._has_legacy_data = False
+            self._legacy_count = 0
+            self._legacy_missing_sid_count = 0
+            self._sync_branch_navigation()
+            self._show_empty_workspace("请先登录账户", "登录后即可导入党组织架构并按支部管理名册。")
+            return
+
+        try:
+            workspace = load_party_workspace(self._store, self._username)
+        except Exception as exc:  # noqa: BLE001 - 损坏密文或读取异常须给出明确提示
+            logger.warning("读取党建工作区失败", exc_info=True)
+            self._load_error = str(exc).strip() or "读取党支部数据失败，请稍后重试。"
+            self._branches = ()
+            self._current_branch_id = ""
+            self._has_legacy_data = False
+            self._legacy_count = 0
+            self._legacy_missing_sid_count = 0
+            self._sync_branch_navigation()
+            self._show_empty_workspace(
+                "读取党支部数据失败",
+                "已停止写入以免覆盖原有数据，请核查本地加密数据。",
+                error_text=self._load_error,
+            )
+            return
+
+        self._apply_workspace(workspace)
+
+    def _apply_workspace(self, workspace: PartyWorkspace) -> None:
+        self._branches = tuple(workspace.branches)
+        self._has_legacy_data = bool(workspace.has_legacy_data)
+        self._legacy_count = int(workspace.legacy_count)
+        self._legacy_missing_sid_count = int(workspace.legacy_missing_sid_count)
+
+        if not self._branches:
+            self._current_branch_id = ""
+            self._clear_all_selections()
+            self._sync_branch_navigation()
+            if self._has_legacy_data:
+                if self._legacy_missing_sid_count > 0:
+                    subtitle = (
+                        f"检测到 {self._legacy_count} 条旧版党建记录"
+                        f"（含 {self._legacy_missing_sid_count} 条缺少学号）\n"
+                        "点击导入党支部，建好组织后即可一并迁入带学号记录"
+                    )
+                else:
+                    subtitle = (
+                        f"检测到 {self._legacy_count} 条旧版党建记录可一并迁入\n"
+                        "导入组织架构后即可按党支部接续管理"
+                    )
+                self._show_empty_workspace(
+                    "暂无党支部",
+                    subtitle,
+                    action_text="导入党支部并迁入",
+                )
+            else:
+                self._show_empty_workspace(
+                    "暂无党支部",
+                    "导入学校或学院组织架构，自动识别各级党支部\n分支部管理发展名册与五阶段进度",
+                    action_text="批量导入党支部",
+                )
+            return
+
+        valid_ids = {branch.branch_id for branch in self._branches}
+        if self._current_branch_id not in valid_ids:
+            self._current_branch_id = self._branches[0].branch_id
+            self._clear_all_selections()
+            self._reset_batch_inputs()
+
+        self._outer_stack.setCurrentIndex(1)
+        self._empty_status_label.setVisible(False)
+        self._sync_branch_navigation()
+        self._sync_legacy_banner()
+        self._refresh_counts()
+        self._refresh_roster()
+
+    def _show_empty_workspace(
+        self,
+        title: str,
+        subtitle: str,
+        *,
+        action_text: str = "批量导入党支部",
+        error_text: str = "",
+    ) -> None:
+        self._empty_card.set_texts(
+            title=title,
+            subtitle=subtitle,
+            action_text=action_text,
+        )
+        if error_text:
+            self._empty_status_label.setText(error_text)
+            self._empty_status_label.setVisible(True)
+        else:
+            self._empty_status_label.clear()
+            self._empty_status_label.setVisible(False)
+        self._outer_stack.setCurrentIndex(0)
+
+    def _sync_branch_navigation(self) -> None:
+        while self._branch_flow.count():
+            item = self._branch_flow.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+        self._branch_buttons = []
+
+        for branch in self._branches:
+            btn = _BranchTabButton(branch, self._branch_nav_host)
+            btn.setChecked(branch.branch_id == self._current_branch_id)
+            btn.clicked.connect(
+                lambda _checked=False, bid=branch.branch_id: self.switch_branch(bid)
+            )
+            self._branch_buttons.append(btn)
+            self._branch_flow.addWidget(btn)
+
+        self._branch_count_label.setText(f"共 {len(self._branches)} 个支部")
+        self._sync_branch_buttons_checked()
+        self._sync_branch_org_label()
+        self._branch_nav_host.updateGeometry()
+
+    def _sync_branch_buttons_checked(self) -> None:
+        for btn in self._branch_buttons:
+            blocker = QSignalBlocker(btn)
+            try:
+                btn.setChecked(btn.branch_id == self._current_branch_id)
+            finally:
+                blocker.unblock()
+            btn.update()
+
+    def _sync_branch_org_label(self) -> None:
+        branch = self.current_branch
+        if branch is None:
+            self._branch_org_label.setText("")
+            self._branch_org_label.setToolTip("")
+            return
+        full_text = f"{branch.org_path} / {branch.name}" if branch.org_path else branch.name
+        avail_w = max(140, self._branch_org_label.width() or 320)
+        elided = QFontMetrics(self._branch_org_label.font()).elidedText(
+            full_text,
+            Qt.TextElideMode.ElideMiddle,
+            avail_w,
+        )
+        self._branch_org_label.setText(elided)
+        self._branch_org_label.setToolTip(full_text)
+
+    def _sync_legacy_banner(self) -> None:
+        if not self._has_legacy_data:
+            self._legacy_banner.setVisible(False)
+            return
+        if self._legacy_missing_sid_count > 0:
+            text = (
+                f"尚有 {self._legacy_count} 条旧版党建记录待迁入"
+                f"（其中 {self._legacy_missing_sid_count} 条缺少学号，补齐学号后可续迁）。"
+            )
+        else:
+            text = f"尚有 {self._legacy_count} 条旧版党建记录未迁入任何党支部，点击右侧按钮可选择目标支部一键迁入。"
+        self._legacy_banner_label.setText(text)
+        self._legacy_banner.setVisible(True)
+
     def _current_page(self) -> _RosterPage:
         index = max(0, self._stack.currentIndex())
         return self._pages[index]
 
     def _refresh_counts(self) -> None:
         counts: dict[str, int] = dict.fromkeys((*PARTY_STAGES, PARTY_UNMARKED), 0)
-        if self._username:
+        if self._username and self._current_branch_id:
             try:
-                counts = party_counts(self._store, self._username)
-            except Exception:  # noqa: BLE001 - 读失败只影响统计，不打断页面
-                logger.warning("读取党员发展统计失败", exc_info=True)
+                counts = party_counts(
+                    self._store,
+                    self._username,
+                    branch_id=self._current_branch_id,
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning("读取党支部阶段统计失败", exc_info=True)
                 self._total_note.setText("统计读取失败")
-                self._set_status("读取党员发展统计失败，请稍后重试。")
+                self._set_status("读取当前支部统计失败，请稍后重试。")
                 return
         self._counts = counts
         marked = sum(int(counts.get(stage, 0)) for stage in PARTY_STAGES)
         unmarked = int(counts.get(PARTY_UNMARKED, 0))
-        for tab, key in zip(self._stage_tabs, self._keys):
-            tab.set_count(marked + unmarked if key == ALL_STAGE_KEY else counts.get(key, 0))
+        total_active = marked + unmarked
+
+        self._timeline.set_counts({stage: counts.get(stage, 0) for stage in PARTY_STAGES})
+        self._all_roster_button.setText(f"{ALL_STAGE_LABEL}（{total_active}）")
+        for btn in self._branch_buttons:
+            if btn.branch_id == self._current_branch_id:
+                updated_branch = PartyBranch(
+                    branch_id=btn.branch.branch_id,
+                    name=btn.branch.name,
+                    org_path=btn.branch.org_path,
+                    parent_org=btn.branch.parent_org,
+                    stage_counts=dict(counts),
+                )
+                btn.update_branch(updated_branch)
+        branch = self.current_branch
+        branch_prefix = f"{branch.name} · " if branch is not None else ""
         if self._username:
             self._total_note.setText(
-                f"在册 {marked + unmarked} 人 · 已标记 {marked} 人 · 未标记 {unmarked} 人"
+                f"{branch_prefix}在册 {total_active} 人 · 已标记 {marked} 人 · 未标记 {unmarked} 人"
             )
         else:
             self._total_note.setText("未登录")
 
     def _refresh_roster(self) -> None:
         rows: list[_StudentRow] = []
-        if self._username:
+        if self._username and self._current_branch_id:
             try:
+                branch_members = load_party_roster(
+                    self._store,
+                    self._username,
+                    branch_id=self._current_branch_id,
+                )
+                marked_by_sid = {member.student_id: member for member in branch_members}
                 records = StudentStore(
-                    store=self._store, username=self._username
+                    store=self._store,
+                    username=self._username,
                 ).rows(include_archived=False)
-            except Exception:  # noqa: BLE001 - 读失败只影响名册，不打断页面
-                logger.warning("读取学生主档失败", exc_info=True)
-                self._set_status("读取学生主档失败，请稍后重试。")
+            except Exception:  # noqa: BLE001
+                logger.warning("读取党支部名册或学生主档失败", exc_info=True)
+                self._set_status("读取名册数据失败，请稍后重试。")
+                marked_by_sid = {}
                 records = []
-            for record in records:
-                row = _StudentRow.from_record(record)
-                if row is not None:
-                    rows.append(row)
-        self._rows = rows
 
+            for record in records:
+                sid = _bare_student_id(record.get("student_id"))
+                if not sid:
+                    continue
+                member = marked_by_sid.get(sid)
+                rows.append(
+                    _StudentRow(
+                        sid=sid,
+                        name=str(record.get("name") or "").strip(),
+                        class_name=str(record.get("class_name") or "").strip(),
+                        stage=member.stage if member is not None else "",
+                        year=member.year if member is not None else "",
+                        since=member.since if member is not None else "",
+                        note=member.note if member is not None else "",
+                        updated_at=member.updated_at if member is not None else "",
+                    )
+                )
+        self._rows = rows
+        self._apply_search_filter()
+
+    def _apply_search_filter(self) -> None:
+        raw_query = self._search_edit.text().strip()
+        folded_query = raw_query.casefold()
+        self._clear_search_button.setEnabled(bool(raw_query))
+
+        filtered = (
+            [row for row in self._rows if row.matches_query(folded_query)]
+            if folded_query
+            else list(self._rows)
+        )
         current = self._current_page()
+        kept = set(current.selected_sids())
+
         for page in self._pages:
             if page.stage == ALL_STAGE_KEY:
-                subset = rows
+                subset = filtered
             else:
-                subset = [row for row in rows if row.stage == page.stage]
-            kept = set(current.selected_sids()) if page is current else None
-            page.populate(subset, selected=kept)
+                subset = [row for row in filtered if row.stage == page.stage]
+            page.populate(
+                subset,
+                selected=kept if page is current else None,
+                search_query=raw_query,
+            )
         self._update_page_state()
 
-    # ---------------------------------------------------------------- 页状态
+    # ---------------------------------------------------------------- 页状态与搜索
+    def _on_search_changed(self, _text: str) -> None:
+        self._apply_search_filter()
+
+    def _on_timeline_stage_selected(self, stage: str) -> None:
+        if not stage:
+            self._switch_to(0)
+            return
+        if stage in self._keys:
+            self._switch_to(self._keys.index(stage))
+            # 点击时间轴直跳阶段后，若当前没有单行锁定回填，则同步预选批量设立阶段并聚焦可见区
+            if len(self._current_page().selected_sids()) != 1:
+                idx = self._stage_select.findText(stage)
+                if idx >= 0:
+                    self._stage_select.setCurrentIndex(idx)
+            self._scroll_to_roster_and_batch()
+
+    def _scroll_to_roster_and_batch(self) -> None:
+        scroll = getattr(self, "_workspace_scroll", None)
+        if scroll is not None and hasattr(self, "_batch_panel"):
+            scroll.ensureWidgetVisible(self._batch_panel, 16, 16)
+
     def _switch_to(self, index: int) -> None:
         if not 0 <= index < len(self._pages):
             return
         if index != self._stack.currentIndex():
             self._stack.setCurrentIndex(index)
-        for position, tab in enumerate(self._stage_tabs):
-            tab.setChecked(position == index)
+        target_key = self._keys[index]
+        blocker_all = QSignalBlocker(self._all_roster_button)
+        try:
+            self._all_roster_button.setChecked(target_key == ALL_STAGE_KEY)
+        finally:
+            blocker_all.unblock()
+        blocker_tl = QSignalBlocker(self._timeline)
+        try:
+            self._timeline.set_selected_stage(target_key)
+        finally:
+            blocker_tl.unblock()
         self._status.setText("")
         self._update_page_state()
 
     def _update_page_state(self) -> None:
         page = self._current_page()
-        total = len(page.rows)
-        self._roster_count.setText(f"{total} 人")
-        self._roster_title.setText(
-            ALL_STAGE_LABEL if page.stage == ALL_STAGE_KEY else f"{page.stage}名册"
-        )
+        shown_count = len(page.rows)
+        if page.stage == ALL_STAGE_KEY:
+            total_in_scope = len(self._rows)
+            title_text = ALL_STAGE_LABEL
+        else:
+            total_in_scope = sum(1 for row in self._rows if row.stage == page.stage)
+            title_text = f"{page.stage}名册"
+
+        branch = self.current_branch
+        if branch is not None:
+            self._roster_title.setText(f"{branch.name} · {title_text}")
+        else:
+            self._roster_title.setText(title_text)
+
+        if self._search_edit.text().strip():
+            self._roster_count.setText(f"匹配 {shown_count} / {total_in_scope} 人")
+        else:
+            self._roster_count.setText(f"{shown_count} 人")
+
         self._update_selection_state()
-        has_rows = total > 0
-        self._save_button.setEnabled(has_rows)
-        self._clear_button.setEnabled(has_rows)
+        has_rows = shown_count > 0
+        has_branch = bool(self._current_branch_id)
+        self._save_button.setEnabled(has_rows and has_branch)
+        self._clear_button.setEnabled(has_rows and has_branch)
         self._select_all_button.setEnabled(has_rows)
         self._clear_selection_button.setEnabled(has_rows)
 
@@ -1123,14 +1981,20 @@ class PartyPage(QWidget):
         count = len(self._current_page().selected_sids())
         self._selection_note.setText(f"已选 {count} 人")
 
-    # ---------------------------------------------------------------- 选择
+    # ---------------------------------------------------------------- 选择与回填
+    def _clear_all_selections(self) -> None:
+        for page in self._pages:
+            page.clear_selection()
+        self._update_selection_state()
+
+    def _reset_batch_inputs(self) -> None:
+        self._year_select.setCurrentIndex(max(0, self._year_select.findData("")))
+        self._since_edit.setDate(_DATE_EMPTY)
+        self._note_edit.clear()
+
     def _on_selection_changed(self) -> None:
-        # Ctrl / Shift 连选走选择模型，这里把勾选框刷成一致，避免「框没打勾
-        # 却已经算进批量」的两套状态。
         self._current_page().sync_selection_checks()
         self._update_selection_state()
-        # 只选 1 人时把该生现有阶段信息回填到批量栏：否则改阶段时
-        # 默认的空学年度 / 空日期 / 空备注会把已有数据静默清掉（K 审阅提醒）。
         sids = self._current_page().selected_sids()
         if len(sids) == 1:
             member = self._current_page().find_row(sids[0])
@@ -1139,8 +2003,6 @@ class PartyPage(QWidget):
 
     def _select_all_rows(self) -> None:
         self._current_page().select_all()
-        # 单页只有 1 人时「全选」同样要回填，否则默认的空学年 / 空日期会在
-        # 保存时把该生已有信息静默清掉（与单击选中同一条防线）。
         self._on_selection_changed()
 
     def _clear_rows(self) -> None:
@@ -1161,7 +2023,6 @@ class PartyPage(QWidget):
         self._set_status(f"已把 {member.name or member.sid} 的现有信息回填到批量栏。")
 
     def _backfill_member(self, member: _StudentRow) -> None:
-        """把一行现有值回填到批量栏（改阶段时不丢已有学年 / 日期 / 备注）。"""
         if member.stage:
             index = self._stage_select.findText(member.stage)
             if index >= 0:
@@ -1178,7 +2039,7 @@ class PartyPage(QWidget):
         self._since_edit.setDate(since if since.isValid() else _DATE_EMPTY)
         self._note_edit.setText(member.note)
 
-    # ---------------------------------------------------------------- 校验
+    # ---------------------------------------------------------------- 校验与写回
     @staticmethod
     def _warn(parent: QWidget, title: str, message: str) -> None:
         QMessageBox.warning(parent, title, message)
@@ -1195,7 +2056,6 @@ class PartyPage(QWidget):
         return self._since_edit.date().toString("yyyy-MM-dd")
 
     def _batch_target(self) -> tuple[str, str, str, str] | None:
-        """读出并校验批量栏；不合法时给中文提示并返回 ``None``。"""
         stage = self._stage_select.currentText()
         year = str(self._year_select.currentData() or "")
         since = self._since_value()
@@ -1213,14 +2073,13 @@ class PartyPage(QWidget):
                 return None
         return stage, year, since, note
 
-    # ---------------------------------------------------------------- 写
-    def _reselect(self, sids: list[str]) -> None:
+    def _reselect(self, sids: Iterable[str]) -> None:
         page = self._current_page()
         page.select_sids(set(sids))
         self._update_selection_state()
 
     def _batch_save(self) -> None:
-        if not self._username:
+        if not self._username or not self._current_branch_id:
             return
         sids = self._require_selection()
         if not sids:
@@ -1234,17 +2093,26 @@ class PartyPage(QWidget):
             row.sid: (row.stage, row.year, row.since, row.note) for row in page.rows
         }
         changed = sum(1 for sid in sids if before.get(sid) != (stage, year, since, note))
+        branch = self.current_branch
+        branch_label = f"「{branch.name}」" if branch is not None else "当前支部"
         answer = QMessageBox.question(
             self,
             "批量标记",
-            f"将 {len(sids)} 名学生设为{stage}（学年度 {year}，"
+            f"在{branch_label}中将 {len(sids)} 名学生设为{stage}（学年度 {year}，"
             f"确立日期 {since or '未填写'}）？",
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
         try:
             set_party_stage_bulk(
-                self._store, self._username, sids, stage, note=note, year=year, since=since
+                self._store,
+                self._username,
+                sids,
+                stage,
+                note=note,
+                year=year,
+                since=since,
+                branch_id=self._current_branch_id,
             )
         except ValueError as error:
             self._warn(self, "批量标记", str(error))
@@ -1256,32 +2124,41 @@ class PartyPage(QWidget):
         self.reload()
         self._reselect(sids)
         self._set_status(
-            f"已保存：{len(sids)} 名学生设为{stage}，其中 {changed} 人的信息有变化。"
+            f"已保存：{branch_label}内 {len(sids)} 名学生设为{stage}，其中 {changed} 人的信息有变化。"
         )
         self.roster_changed.emit()
 
     def _batch_clear(self) -> None:
-        if not self._username:
+        if not self._username or not self._current_branch_id:
             return
         sids = self._require_selection()
         if not sids:
             return
+        branch = self.current_branch
+        branch_label = f"「{branch.name}」" if branch is not None else "当前支部"
         answer = QMessageBox.question(
             self,
             "批量清除",
-            f"确定清除 {len(sids)} 名学生的发展阶段标记吗？\n"
-            "学生主档成绩、备注之外的信息不受影响，该操作不可恢复。",
+            f"确定清除{branch_label}中 {len(sids)} 名学生的发展阶段标记吗？\n"
+            "仅清除当前支部记录，其他支部与学生主档成绩不受影响。",
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
         try:
-            cleared = clear_party_stage_bulk(self._store, self._username, sids)
+            cleared = clear_party_stage_bulk(
+                self._store,
+                self._username,
+                sids,
+                branch_id=self._current_branch_id,
+            )
         except Exception:  # noqa: BLE001
             logger.exception("批量清除党员发展阶段失败")
             self._warn(self, "批量清除", "清除失败，请稍后重试。")
             return
         self.reload()
-        self._set_status(f"已清除 {cleared} 名学生的阶段标记（所选 {len(sids)} 人）。")
+        self._set_status(
+            f"已清除{branch_label}内 {cleared} 名学生的阶段标记（所选 {len(sids)} 人）。"
+        )
         self.roster_changed.emit()
 
     def _set_status(self, text: str) -> None:

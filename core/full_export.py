@@ -267,7 +267,7 @@ def _scrub(value: Any, counter: list[int]) -> Any:
 def _count_records(payload: Any) -> int:
     if not isinstance(payload, dict):
         return 1
-    for key in ("rows", "scores", "events", "intentions", "entries", "documents", "messages"):
+    for key in ("rows", "scores", "events", "intentions", "entries", "documents", "messages", "branches"):
         value = payload.get(key)
         if isinstance(value, (list, dict)):
             return len(value)
@@ -351,7 +351,14 @@ def _read_one(account: ExportAccount, base: Path, rel: str,
             return account.store.load(session, rel)
         except StoreCorruptError:
             pass  # 早期版本个别文件是应用级加密，下面再试一次；仍失败才算损坏
-    return load_encrypted(path, root=account.store.root)
+    payload = load_encrypted(path, root=account.store.root)
+    if rel == "party_branches.json.enc":
+        from core.party import _validated_payload
+        from core.user_store import STAMP_KEY
+
+        clean = {k: v for k, v in payload.items() if k != STAMP_KEY} if isinstance(payload, dict) else payload
+        _validated_payload(clean)
+    return payload
 
 
 def _summaries(collected: _Collected) -> tuple[DomainSummary, ...]:
@@ -680,6 +687,108 @@ def _number(value: Any) -> float | None:
     return number if number == number else None
 
 
+def _branch_codes(count: int) -> list[str]:
+    """为脱敏报表中的支部生成本次导出唯一、跨次重随机的匿名代号，避免自由文本标签泄密。"""
+    used: set[str] = set()
+    result: list[str] = []
+    while len(result) < count:
+        code = "B-" + secrets.token_hex(3).upper()
+        if code not in used:
+            used.add(code)
+            result.append(code)
+    return result
+
+
+def _party_summary_rows(collected: _Collected, student_rows: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """仅输出党建汇总统计数（匿名支部代号/待迁入旧记录/全库分阶段成员记录数，单位：条），严禁泄露个人明细、备注、年份与自由文本标签。"""
+    from core.party import PARTY_BRANCHES_FILE, PARTY_STAGES, _validated_payload
+    from core.user_store import STAMP_KEY
+
+    active_keys = {
+        key for key, row in student_rows.items()
+        if isinstance(row, dict) and not row.get("archived")
+    }
+    raw_party = collected.files["other"].get(PARTY_BRANCHES_FILE)
+    if raw_party is not None:
+        clean = {k: v for k, v in raw_party.items() if k != STAMP_KEY} if isinstance(raw_party, dict) else raw_party
+        try:
+            payload = _validated_payload(clean)
+        except CryptoError as exc:
+            raise FullExportError(
+                "党建支部数据结构无法识别，导出已中止。",
+                domain="other",
+                path=PARTY_BRANCHES_FILE,
+                domains=_summaries(collected),
+            ) from exc
+        branches = payload.get("branches") or {}
+        members = payload.get("members") or {}
+        if branches:
+            out: list[dict[str, Any]] = []
+            totals = dict.fromkeys(PARTY_STAGES, 0)
+            assigned_active_keys: set[str] = set()
+            # 乱序后分配随机匿名代号，不直接输出用户粘贴的 org_path / name 自由文本
+            branch_list = list(branches.values())
+            secrets.SystemRandom().shuffle(branch_list)
+            codes = _branch_codes(len(branch_list))
+            for branch_code, branch in zip(codes, branch_list):
+                roster = members.get(branch["branch_id"]) or {}
+                counts = dict.fromkeys(PARTY_STAGES, 0)
+                for key in active_keys:
+                    entry = roster.get(key)
+                    if entry is not None and entry.get("stage") in counts:
+                        counts[entry["stage"]] += 1
+                        assigned_active_keys.add(key)
+                subtotal = sum(counts.values())
+                for stage, num in counts.items():
+                    totals[stage] += num
+                out.append({
+                    "统计范围": "党支部",
+                    "支部代号": branch_code,
+                    **counts,
+                    "已标记合计（条）": subtotal,
+                })
+            # 若尚有未迁入的在册旧记录，按迁入标记与已入支部去重后单列汇总并计入全库汇总
+            if not payload.get("legacy_migrated"):
+                migrated_keys = set(payload.get("migrated_legacy_keys") or ())
+                pending_counts = dict.fromkeys(PARTY_STAGES, 0)
+                for key in active_keys:
+                    if key in migrated_keys or key in assigned_active_keys:
+                        continue
+                    stage = str((student_rows.get(key) or {}).get("party_stage") or "")
+                    if stage in pending_counts:
+                        pending_counts[stage] += 1
+                pending_subtotal = sum(pending_counts.values())
+                if pending_subtotal > 0:
+                    for stage, num in pending_counts.items():
+                        totals[stage] += num
+                    out.append({
+                        "统计范围": "待迁入旧记录",
+                        "支部代号": "旧版字段（未迁入）",
+                        **pending_counts,
+                        "已标记合计（条）": pending_subtotal,
+                    })
+            out.append({
+                "统计范围": "全库汇总",
+                "支部代号": "全部合计（成员记录数）",
+                **totals,
+                "已标记合计（条）": sum(totals.values()),
+            })
+            return out
+
+    # 未建立多支部时，仅按在册学生旧主档 party_stage 输出全库阶段汇总计数
+    legacy_counts = dict.fromkeys(PARTY_STAGES, 0)
+    for key in active_keys:
+        stage = str((student_rows.get(key) or {}).get("party_stage") or "")
+        if stage in legacy_counts:
+            legacy_counts[stage] += 1
+    return [{
+        "统计范围": "全库汇总",
+        "支部代号": "未建支部（旧版字段记录数）",
+        **legacy_counts,
+        "已标记合计（条）": sum(legacy_counts.values()),
+    }]
+
+
 def _report_tables(collected: _Collected, vault_unlocked: bool) -> tuple[dict[str, list[dict]], _Codes]:
     codes = _Codes()
     rows = _student_rows(collected)
@@ -697,7 +806,6 @@ def _report_tables(collected: _Collected, vault_unlocked: bool) -> tuple[dict[st
         students.append({
             "代号": code, "班级": str(row.get("class_name") or ""), "性别": str(row.get("gender") or ""),
             "在册状态": "已归档" if row.get("archived") else "在册",
-            "党员发展阶段": str(row.get("party_stage") or ""), "发展年份": str(row.get("party_year") or ""),
         })
 
     grades = []
@@ -781,17 +889,21 @@ def _report_tables(collected: _Collected, vault_unlocked: bool) -> tuple[dict[st
     else:
         psych = [{"项目": "敏感资料库未解锁，本次未统计", "数量": None}]
 
+    party_summary = _party_summary_rows(collected, rows)
+
     return {"学生概况": students, "成绩明细": grades, "德育分": moral, "奖学金名额": quotas,
-            "就业意愿": intentions, "抽签统计": lottery, "心理与谈话汇总": psych}, codes
+            "就业意愿": intentions, "抽签统计": lottery, "党建汇总": party_summary,
+            "心理与谈话汇总": psych}, codes
 
 
 _SHEET_COLUMNS = {
-    "学生概况": ("代号", "班级", "性别", "在册状态", "党员发展阶段", "发展年份"),
+    "学生概况": ("代号", "班级", "性别", "在册状态"),
     "成绩明细": ("代号", "学期", "课程", "成绩", "学分"),
     "德育分": ("代号", "班级", "年级", "学年", "德育分"),
     "奖学金名额": ("班级", "年级"),
     "就业意愿": ("代号", "意愿"),
     "抽签统计": ("轮次", "代号", "抽中次数", "强制次数", "撤回次数"),
+    "党建汇总": ("统计范围", "支部代号", "团员", "入党积极分子", "发展对象", "预备党员", "中共党员", "已标记合计（条）"),
     "心理与谈话汇总": ("项目", "数量"),
 }
 
@@ -828,6 +940,8 @@ def export_deidentified_report(
         collected.statuses["sensitive"] = STATUS_LOCKED
     try:
         tables, codes = _report_tables(collected, unlocked)
+    except FullExportError:
+        raise
     except (CryptoError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise FullExportError("课表与抽签数据格式异常，导出已中止。", domain="lottery",
                               domains=_summaries(collected)) from exc
@@ -836,8 +950,9 @@ def export_deidentified_report(
 
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-        pd.DataFrame({"项目": ["文件性质", "导出时间", "学生代号数", "生成方式"],
+        pd.DataFrame({"项目": ["文件性质", "导出时间", "学生代号数", "党建汇总口径", "生成方式"],
                       "说明": [REPORT_NOTICE, exported_at, len(codes),
+                             "按支部成员记录数（条）统计；同一在册学生加入多个支部时，各支部与全库汇总分别计 1 条",
                              "本地离线生成，不经任何网络服务"]}).to_excel(writer, index=False, sheet_name="说明")
         for sheet, rows in tables.items():
             columns = list(_SHEET_COLUMNS[sheet])

@@ -26,9 +26,10 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtCore import QRectF, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDialog,
     QDialogButtonBox,
     QFrame,
@@ -51,17 +52,35 @@ from core.crypto_store import (
     DISPLAY_NAME_MAX_LEN,
     CryptoError,
     CryptoStore,
+    StoreCorruptError,
     UnknownUserError,
     WrongPasswordError,
 )
 from core.database import StudentStore
 from core.email_recovery import mail_configured, try_send_recovery_mail
+from core.mentor_points import (
+    PracticeSummary,
+    default_practice_summary,
+    get_practice_summary,
+    set_title_display_enabled,
+)
 from core.recovery import RecoveryError, enable_recovery, recovery_info
 from core.session_token import clear_token
 from core.user_store import ROSTER_WRITE_LOCK
 from core.version import CURRENT_VERSION
 from ui.materials import BreathingIndicator, make_glass_card, make_page_hero
 from ui.recovery_code_dialog import show_recovery_code
+from ui.tokens import (
+    COLOR_INK_MUTED,
+    COLOR_LINE,
+    COLOR_PRIMARY_BORDER,
+    COLOR_PRIMARY_LIGHT,
+    COLOR_SURFACE_ALT,
+    COLOR_WB_ACCENT_BG,
+    COLOR_WB_ACCENT_BORDER,
+    COLOR_WB_ACCENT_DARK,
+    COLOR_WB_PRIMARY_DARK,
+)
 from ui.widgets.profile_reading import profile_scroll
 from ui.workbench_widgets import TaskDialog, button, label, review_table
 from ui.workers import run_async
@@ -182,11 +201,13 @@ class AccountPage(QWidget):
         switch_account(): 用户点了「切换账号」，主窗口负责回到登录窗。
         archives_changed(): 归档学生恢复后通知关联页面刷新名册。
         display_name_changed(str): 个人展示名更新后通知顶栏与工作台即时同步。
+        title_display_changed(bool): 顶级称号称呼替换开关切换后通知顶栏与工作台即时同步。
     """
 
     switch_account = Signal()
     archives_changed = Signal()
     display_name_changed = Signal(str)
+    title_display_changed = Signal(bool)
 
     def __init__(
         self,
@@ -201,6 +222,7 @@ class AccountPage(QWidget):
         self._mail_ready = mail_configured(root)
         self._username = ""
         self._display_name = ""
+        self._practice_summary: PracticeSummary = default_practice_summary()
         self._archive_revision = 0
         self._build()
 
@@ -208,6 +230,20 @@ class AccountPage(QWidget):
     def display_name(self) -> str:
         """当前账户生效的展示名。"""
         return self._display_name
+
+    @property
+    def practice_summary(self) -> PracticeSummary:
+        """当前账户的导师自核等级与称号摘要。"""
+        return self._practice_summary
+
+    def _resolve_practice_summary(self, username: str) -> PracticeSummary:
+        user = (username or "").strip()
+        if not user:
+            return default_practice_summary()
+        try:
+            return get_practice_summary(self._store, user)
+        except Exception:  # noqa: BLE001 - 异常静默回退默认摘要
+            return default_practice_summary()
 
     def _resolve_display_name(self, username: str) -> str:
         user = (username or "").strip()
@@ -244,6 +280,7 @@ class AccountPage(QWidget):
         self._pwd_btn.setEnabled(logged_in)
         self._set_pwd_status("")
         self._set_regen("")
+        self.refresh_practice_summary()
 
         if hasattr(self, "_account_dot"):
             self._account_dot.set_tone("success" if logged_in else "muted")
@@ -256,6 +293,7 @@ class AccountPage(QWidget):
 
     def showEvent(self, event):  # noqa: N802 - Qt API
         super().showEvent(event)
+        self.refresh_practice_summary()
         self.refresh_archives()
 
     # ---------------------------------------------------------------- 搭界面
@@ -397,6 +435,46 @@ class AccountPage(QWidget):
         self._name_status.setObjectName("Muted")
         self._name_status.setMinimumHeight(20)
         layout.addWidget(self._name_status)
+
+        title_panel = QFrame()
+        title_panel.setObjectName("AccountInsetPanel")
+        title_box = QVBoxLayout(title_panel)
+        title_box.setContentsMargins(14, 12, 14, 12)
+        title_box.setSpacing(6)
+
+        title_head = QHBoxLayout()
+        title_head.setSpacing(8)
+        title_heading = QLabel("导师自核称号")
+        title_heading.setObjectName("H3")
+        title_heading.setTextFormat(Qt.TextFormat.PlainText)
+        title_head.addWidget(title_heading, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_head.addStretch(1)
+
+        self._title_badge = QLabel("未登录")
+        self._title_badge.setObjectName("AccountTitleSummaryBadge")
+        self._title_badge.setTextFormat(Qt.TextFormat.PlainText)
+        title_head.addWidget(self._title_badge, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        title_box.addLayout(title_head)
+
+        self._title_summary_label = _wrap_label(
+            QLabel("登录后可查看导师自核等级、称号与积分进度。")
+        )
+        self._title_summary_label.setObjectName("Muted")
+        title_box.addWidget(self._title_summary_label)
+
+        self._title_replace_check = QCheckBox("顶级称号（桃李满园）称呼替换")
+        self._title_replace_check.setObjectName("AccountTitleReplaceCheck")
+        self._title_replace_check.setAccessibleName("顶级称号（桃李满园）称呼替换")
+        self._title_replace_check.setEnabled(False)
+        self._title_replace_check.toggled.connect(self._on_title_replace_toggled)
+        title_box.addWidget(self._title_replace_check)
+
+        self._title_replace_status = _wrap_label(
+            QLabel("达成 Lv.6「桃李满园」（3,000 分）且开启后，欢迎页、顶栏与工作台将显示顶级称号。")
+        )
+        self._title_replace_status.setObjectName("Muted")
+        title_box.addWidget(self._title_replace_status)
+        layout.addWidget(title_panel)
         layout.addStretch(1)
 
         return _FloatingCardHost(card, radius=12.0), card
@@ -604,6 +682,111 @@ class AccountPage(QWidget):
         self._name_status.setText(text)
         self._name_status.style().unpolish(self._name_status)
         self._name_status.style().polish(self._name_status)
+
+    def _set_title_status(self, text: str, *, tone: str = "muted") -> None:
+        obj_name = {"error": "Danger", "success": "Success"}.get(tone, "Muted")
+        self._title_replace_status.setObjectName(obj_name)
+        self._title_replace_status.setText(text)
+        self._title_replace_status.style().unpolish(self._title_replace_status)
+        self._title_replace_status.style().polish(self._title_replace_status)
+
+    def _apply_title_badge_style(self, summary: PracticeSummary, logged_in: bool) -> None:
+        if not logged_in:
+            self._title_badge.setText("未登录")
+            self._title_badge.setStyleSheet(
+                f"QLabel#AccountTitleSummaryBadge {{ color: {COLOR_INK_MUTED}; "
+                f"background: {COLOR_SURFACE_ALT}; border: 1px solid {COLOR_LINE}; "
+                f"border-radius: 10px; padding: 2px 10px; font-size: 12px; font-weight: 600; }}"
+            )
+            return
+        self._title_badge.setText(f"Lv.{summary.level} {summary.title}")
+        if summary.is_max_level:
+            self._title_badge.setStyleSheet(
+                f"QLabel#AccountTitleSummaryBadge {{ color: {COLOR_WB_ACCENT_DARK}; "
+                f"background: {COLOR_WB_ACCENT_BG}; border: 1px solid {COLOR_WB_ACCENT_BORDER}; "
+                f"border-radius: 10px; padding: 2px 10px; font-size: 12px; font-weight: 700; }}"
+            )
+        else:
+            self._title_badge.setStyleSheet(
+                f"QLabel#AccountTitleSummaryBadge {{ color: {COLOR_WB_PRIMARY_DARK}; "
+                f"background: {COLOR_PRIMARY_LIGHT}; border: 1px solid {COLOR_PRIMARY_BORDER}; "
+                f"border-radius: 10px; padding: 2px 10px; font-size: 12px; font-weight: 600; }}"
+            )
+
+    def _render_practice_summary(self, summary: PracticeSummary, *, keep_status: bool = False) -> None:
+        logged_in = bool(self._username)
+        self._apply_title_badge_style(summary, logged_in)
+        with QSignalBlocker(self._title_replace_check):
+            self._title_replace_check.setChecked(bool(logged_in and summary.title_replace_enabled))
+        self._title_replace_check.setEnabled(logged_in)
+
+        if not logged_in:
+            self._title_summary_label.setText("登录后可查看导师自核等级、称号与积分进度。")
+            if not keep_status:
+                self._set_title_status(
+                    "达成 Lv.6「桃李满园」（3,000 分）且开启后，欢迎页、顶栏与工作台将显示顶级称号。"
+                )
+            return
+
+        if summary.is_max_level:
+            self._title_summary_label.setText(
+                f"当前等级：Lv.{summary.level} {summary.title} · 累计 {summary.points:,} 分（已达顶级）"
+            )
+            default_note = (
+                "已开启顶级称号替换，欢迎页、顶栏与工作台已同步显示「桃李满园」。"
+                if summary.title_replace_enabled
+                else "已达成顶级称号，勾选上方开关即可在欢迎页、顶栏与工作台展示「桃李满园」。"
+            )
+        else:
+            remaining = max(0, (summary.next_level_points or 0) - summary.points)
+            self._title_summary_label.setText(
+                f"当前等级：Lv.{summary.level} {summary.title} · 累计 {summary.points:,} 分（距下一级还差 {remaining:,} 分）"
+            )
+            default_note = (
+                "已预开启称号替换偏好；累计满 3,000 分晋升 Lv.6「桃李满园」后自动生效。"
+                if summary.title_replace_enabled
+                else "达成 Lv.6「桃李满园」（3,000 分）并开启开关后，欢迎页、顶栏与工作台将显示顶级称号。"
+            )
+        if not keep_status:
+            self._set_title_status(default_note)
+
+    def refresh_practice_summary(self) -> PracticeSummary:
+        """无库密刷新个人中心当前导师等级、称号摘要与开关状态。"""
+        summary = self._resolve_practice_summary(self._username)
+        self._practice_summary = summary
+        self._render_practice_summary(summary)
+        return summary
+
+    def _on_title_replace_toggled(self, checked: bool) -> None:
+        if not self._username:
+            with QSignalBlocker(self._title_replace_check):
+                self._title_replace_check.setChecked(False)
+            self._set_title_status("请先登录辅导员账号。", tone="error")
+            return
+        try:
+            summary = set_title_display_enabled(self._store, self._username, bool(checked))
+        except (CryptoError, StoreCorruptError, OSError, TypeError, ValueError) as exc:
+            with QSignalBlocker(self._title_replace_check):
+                self._title_replace_check.setChecked(not checked)
+            self._set_title_status(f"展示开关保存失败：{exc}", tone="error")
+            return
+
+        self._practice_summary = summary
+        self._render_practice_summary(summary, keep_status=True)
+        if summary.is_max_level:
+            msg = (
+                "已开启顶级称号替换，欢迎页、顶栏与工作台已即时同步为「桃李满园」。"
+                if summary.title_replace_enabled
+                else "已关闭顶级称号替换，顶栏与工作台已恢复显示原展示名称。"
+            )
+        else:
+            msg = (
+                "已保存偏好：达成 Lv.6「桃李满园」后将自动启用称呼替换。"
+                if summary.title_replace_enabled
+                else "已关闭顶级称号替换偏好，当前保持显示原展示名称。"
+            )
+        self._set_title_status(msg, tone="success")
+        self.title_display_changed.emit(summary.title_replace_enabled)
 
     def _do_rename_display_name(self) -> None:
         if not self._username:

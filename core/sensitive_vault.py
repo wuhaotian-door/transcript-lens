@@ -1,11 +1,12 @@
 """密码解锁的学生资料。每位学生一份密文，避免扫描或重写全班照片。"""
 
 import base64
+from collections.abc import Callable
 import hashlib
 import json
 import os
 import time
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -17,7 +18,13 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from core.crypto_store import (
     CryptoError, CryptoStore, StoreCorruptError, WrongPasswordError, _atomic_write_bytes,
 )
-from core.user_store import ROSTER_WRITE_LOCK, load_user_json, save_user_json
+from core.mentor_points import (
+    PRACTICE_LEDGER_FILE,
+    normalize_practice_session_id,
+    validate_practice_ledger,
+    validate_settled_entry,
+)
+from core.user_store import ROSTER_WRITE_LOCK, load_user_json, save_user_json, user_file
 
 LOCK_SECONDS = 600
 LOCK_CHOICES = (5, 10, 30)
@@ -63,6 +70,8 @@ class SensitiveVault:
         self._failures = 0
         self._retry_at = 0.0
         self.lock_seconds = LOCK_SECONDS
+        self._lock_listeners: list[Callable[[], None]] = []
+        self._volatile_practice_state: dict = {}
         if self.username:
             try:
                 cfg = load_user_json(self.store, self.username, PRIVACY_FILE, {}, strict=True)
@@ -90,9 +99,26 @@ class SensitiveVault:
             self.lock()
         return self._key is not None
 
+    def register_lock_listener(self, callback: Callable[[], None]) -> None:
+        if callback not in self._lock_listeners:
+            self._lock_listeners.append(callback)
+
+    def unregister_lock_listener(self, callback: Callable[[], None]) -> None:
+        try:
+            self._lock_listeners.remove(callback)
+        except ValueError:
+            pass
+
     def lock(self) -> None:
         with ROSTER_WRITE_LOCK:
             self._key = None
+            self._volatile_practice_state.clear()
+            listeners = list(self._lock_listeners)
+        for callback in listeners:
+            try:
+                callback()
+            except Exception:
+                pass
 
     def unlock(self, password: str) -> None:
         if time.monotonic() < self._retry_at:
@@ -213,14 +239,14 @@ class SensitiveVault:
         from core.mentor_practice import MODE_NAMES, MODE_PHOTOS, ROUND_LENGTH
         from core.workbench_journal import recover_import
 
-        round_id = UUID(round_["id"]).hex
+        round_id = self._normalize_session_id(round_["id"])
         if mode not in (MODE_NAMES, MODE_PHOTOS) or not 1 <= number <= round_["total"] <= ROUND_LENGTH:
             raise ValueError("题号或题型无效。")
         filename = f"sensitive/practice/{round_id}.enc"
         with ROSTER_WRITE_LOCK:
             self._require_key()
             recover_import(self.store, self.username)
-            stored = self._read(filename) or {**round_, "answers": []}
+            stored = self._read(filename) or {**round_, "id": round_id, "answers": []}
             answers = stored["answers"]
             if len(answers) == number:
                 return stored
@@ -239,8 +265,279 @@ class SensitiveVault:
                 "selected": target_ref if correct else self._practice_ref(selected),
                 "correct": correct,
             })
+            if len(answers) == stored["total"]:
+                from core.mentor_practice import round_settlement_date
+                stored["completed_date"] = round_settlement_date(stored)
+                stored["settlement_pending"] = True
             _atomic_write_bytes(self.store.user_dir(self._uid) / filename, self._encode(filename, stored))
             return stored
+
+    @staticmethod
+    def _normalize_session_id(session_id: str) -> str:
+        return normalize_practice_session_id(session_id)
+
+    @classmethod
+    def _validate_settled_entry(cls, round_key: object, entry: object) -> None:
+        validate_settled_entry(round_key, entry)
+
+    def _read_practice_ledger(self) -> dict:
+        from core.mentor_practice import resolve_level
+
+        path = user_file(self.store, self.username, PRACTICE_LEDGER_FILE)
+        if path is None:
+            raise CryptoError("当前账户不存在，无法读取练习积分账本。")
+        if not path.exists():
+            base_level = resolve_level(0)
+            return {
+                "version": 1,
+                "total_points": 0,
+                "level": base_level.level,
+                "title": base_level.title,
+                "title_replace_enabled": False,
+                "settled": {},
+            }
+        try:
+            raw = load_user_json(self.store, self.username, PRACTICE_LEDGER_FILE, default=None, strict=True)
+        except (CryptoError, OSError, ValueError) as error:
+            raise StoreCorruptError("练习积分账本无法解密或已损坏。") from error
+        return validate_practice_ledger(raw)
+
+    def _write_practice_ledger(self, ledger: dict) -> None:
+        save_user_json(self.store, self.username, PRACTICE_LEDGER_FILE, ledger)
+
+    def practice_points_total(self) -> int:
+        with ROSTER_WRITE_LOCK:
+            self._require_key()
+            return int(self._read_practice_ledger()["total_points"])
+
+    def practice_settlement(self, session_id: str):
+        from core.mentor_practice import settlement_result_from_dict
+
+        round_id = self._normalize_session_id(session_id)
+        with ROSTER_WRITE_LOCK:
+            self._require_key()
+            entry = self._read_practice_ledger()["settled"].get(round_id)
+            if not entry:
+                return None
+            return settlement_result_from_dict(entry["result"])
+
+    @staticmethod
+    def _round_completed_at(stored: dict) -> str:
+        answers = stored.get("answers") or []
+        if answers and isinstance(answers[-1], dict):
+            at = str(answers[-1].get("at") or "").strip()
+            if at:
+                return at
+        return str(stored.get("started_at") or "").strip()
+
+    def _prior_daily_rounds_for_session(
+        self,
+        ledger: dict,
+        target_round_id: str,
+        target_day: str,
+        target_completed_at: str,
+    ) -> tuple[int, int]:
+        """按同日完成时间全序统计早于目标轮次的已占额度轮次（含已结算与同日先完成的待结算轮次）。"""
+        from core.mentor_practice import (
+            MODE_REVIEW,
+            REGULAR_MODES,
+            consumes_daily_quota,
+            round_settlement_date,
+        )
+
+        settled = ledger["settled"]
+        base = self.store.user_dir(self._uid)
+        directory = "sensitive/practice"
+        # rid -> (completed_at, kind, correct, total)
+        day_rounds: dict[str, tuple[str, str, int, int]] = {}
+
+        practice_dir = base / directory
+        if practice_dir.exists():
+            for path in practice_dir.glob("*.enc"):
+                item = self._read(f"{directory}/{path.name}", base)
+                if not item or item.get("settlement_pending") is not True:
+                    continue
+                total = int(item.get("total", 0))
+                answers = item.get("answers") or []
+                if total <= 0 or len(answers) != total:
+                    continue
+                try:
+                    rid = self._normalize_session_id(str(item.get("id", "")))
+                except ValueError:
+                    continue
+                item_day = str(item.get("completed_date") or "").strip() or round_settlement_date(item)
+                if item_day != target_day:
+                    continue
+                correct = sum(1 for ans in answers if bool(ans.get("correct")))
+                day_rounds[rid] = (
+                    self._round_completed_at(item),
+                    str(item.get("kind", "")),
+                    correct,
+                    total,
+                )
+
+        # 兜底纳入账本中同日已结算但磁盘练习记录已不存在的条目
+        for rid, entry in settled.items():
+            if entry.get("day") != target_day or rid in day_rounds:
+                continue
+            res_data = entry.get("result") or {}
+            completed_at = str(entry.get("completed_at") or entry.get("settled_at") or "").strip()
+            day_rounds[rid] = (
+                completed_at,
+                str(entry.get("kind", "")),
+                int(res_data.get("correct", 0)),
+                int(res_data.get("total", 0)),
+            )
+
+        target_key = (target_completed_at, target_round_id)
+        ordered = sorted(
+            ((meta[0], rid, meta[1], meta[2], meta[3]) for rid, meta in day_rounds.items()),
+            key=lambda item: (item[0], item[1]),
+        )
+
+        prior_regular = 0
+        prior_review = 0
+        for completed_at, rid, kind, correct, total in ordered:
+            if rid == target_round_id or (completed_at, rid) >= target_key:
+                break
+            settled_entry = settled.get(rid)
+            if settled_entry is not None:
+                if not settled_entry.get("consumes_quota"):
+                    continue
+                entry_kind = str(settled_entry.get("kind", ""))
+                if entry_kind in REGULAR_MODES:
+                    prior_regular += 1
+                elif entry_kind == MODE_REVIEW:
+                    prior_review += 1
+                continue
+
+            if consumes_daily_quota(
+                kind,
+                correct=correct,
+                total=total,
+                completed=True,
+                prior_review_scored_rounds=prior_review,
+            ):
+                if kind in REGULAR_MODES:
+                    prior_regular += 1
+                elif kind == MODE_REVIEW:
+                    prior_review += 1
+
+        return prior_regular, prior_review
+
+    def pending_practice_settlements(self) -> list[str]:
+        with ROSTER_WRITE_LOCK:
+            self._require_key()
+            ledger = self._read_practice_ledger()
+            settled = ledger["settled"]
+            base = self.store.user_dir(self._uid)
+            directory = "sensitive/practice"
+            pending: list[tuple[str, str]] = []
+            for path in (base / directory).glob("*.enc"):
+                item = self._read(f"{directory}/{path.name}", base)
+                if not item or item.get("settlement_pending") is not True:
+                    continue
+                total = int(item.get("total", 0))
+                answers = item.get("answers") or []
+                if total <= 0 or len(answers) != total:
+                    continue
+                round_id = self._normalize_session_id(str(item.get("id", "")))
+                if round_id in settled:
+                    continue
+                last_at = self._round_completed_at(item)
+                pending.append((last_at, round_id))
+            pending.sort(key=lambda pair: (pair[0], pair[1]))
+            return [round_id for _, round_id in pending]
+
+    def settle_practice_round(self, session_id: str):
+        """以敏感库已保存答题记录为准幂等结算单轮练习积分。
+
+        - 积分账本与无库密称号摘要合并为单份应用级加密载荷原子写入，杜绝分叉；
+        - 同 session_id 重复调用直接返回原 SettlementResult，不重复加分、不重复消耗当日轮次；
+        - 未答完（len(answers) != total）或升级前无 settlement_pending 标记的历史轮次不结算；
+        - 若单次加密写入失败，保留待结算状态，支持同 session_id 重试及跨日/重新解锁后幂等续结；
+        - 自然日归属固定为最后一题持久化时的本地日期（YYYY-MM-DD），跨日续结不漂移；
+        - 同日额度严格按各轮完成时间顺序分配，先完成但挂起待重试的轮次不会被后完成轮次抢占档位。
+        """
+        from core.mentor_practice import (
+            calculate_settlement,
+            consumes_daily_quota,
+            round_settlement_date,
+            settlement_result_from_dict,
+            settlement_result_to_dict,
+        )
+
+        round_id = self._normalize_session_id(session_id)
+        filename = f"sensitive/practice/{round_id}.enc"
+        with ROSTER_WRITE_LOCK:
+            self._require_key()
+            ledger = self._read_practice_ledger()
+            existing = ledger["settled"].get(round_id)
+            if existing is not None:
+                return settlement_result_from_dict(existing["result"])
+
+            stored = self._read(filename)
+            if not stored:
+                raise CryptoError("找不到该轮练习记录，无法结算。")
+            try:
+                stored_id = self._normalize_session_id(str(stored.get("id", "")))
+            except ValueError as error:
+                raise StoreCorruptError("练习记录轮次编号损坏。") from error
+            if stored_id != round_id:
+                raise StoreCorruptError("练习记录轮次编号与文件名不一致。")
+            total = int(stored.get("total", 0))
+            answers = stored.get("answers") or []
+            if total <= 0 or len(answers) != total:
+                raise ValueError("本轮尚未全部作答完成，无法结算。")
+            if stored.get("settlement_pending") is not True:
+                raise ValueError("该轮次为历史练习记录，不参与积分结算。")
+
+            normalized_round = {**stored, "id": round_id}
+            day = str(stored.get("completed_date") or "").strip() or round_settlement_date(stored)
+            completed_at = self._round_completed_at(stored)
+            prior_regular, prior_review = self._prior_daily_rounds_for_session(
+                ledger,
+                round_id,
+                day,
+                completed_at,
+            )
+            result = calculate_settlement(
+                normalized_round,
+                before_points=ledger["total_points"],
+                prior_regular_rounds=prior_regular,
+                prior_review_scored_rounds=prior_review,
+            )
+            kind = str(stored.get("kind", ""))
+            used_quota = consumes_daily_quota(
+                kind,
+                correct=result.correct,
+                total=result.total,
+                completed=True,
+                prior_review_scored_rounds=prior_review,
+            )
+
+            ledger["total_points"] = result.after_points
+            ledger["level"] = result.after_level
+            ledger["title"] = result.after_title
+            ledger["settled"][round_id] = {
+                "session_id": round_id,
+                "day": day,
+                "completed_at": completed_at,
+                "kind": kind,
+                "awarded_points": result.awarded_points,
+                "consumes_quota": used_quota,
+                "settled_at": datetime.now().isoformat(sep=" ", timespec="seconds"),
+                "result": settlement_result_to_dict(result),
+            }
+            self._write_practice_ledger(ledger)
+            return result
+
+    def resume_pending_settlements(self) -> list:
+        """重新解锁后按完成顺序幂等续结全部待结算的新版轮次。"""
+        results = []
+        for session_id in self.pending_practice_settlements():
+            results.append(self.settle_practice_round(session_id))
+        return results
 
     def options(self) -> dict:
         with ROSTER_WRITE_LOCK:

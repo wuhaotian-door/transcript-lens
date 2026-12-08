@@ -24,6 +24,7 @@ from core.database import (
     safe_student_file,
 )
 from core.lottery import _stage_lottery_purge
+from core.party import _stage_party_purge
 from core.sensitive_vault import sensitive_filename
 from core.user_store import ROSTER_WRITE_LOCK, list_user_json, save_user_json
 
@@ -169,6 +170,8 @@ def _purge_student(
         for copy in copies:
             if lottery := _stage_lottery_purge(store, copy, {f"sid:{sid}"}):
                 changes.append(lottery)
+            if party := _stage_party_purge(store, copy, {f"sid:{sid}"}):
+                changes.append(party)
             photo_record = copy / sensitive_filename(sid)
             if not photo_record.resolve().is_relative_to(copy.resolve()) or photo_record.is_symlink():
                 raise CryptoError("学生资料路径有重定向。")
@@ -315,6 +318,9 @@ def _purge_class(store, username, name, control) -> tuple[bool, tuple[str, ...]]
     for copy in copies:
         if lottery := _stage_lottery_purge(store, copy, {f"sid:{sid}" for sid in purged}, class_name=name):
             changes.append(lottery)
+        if purged:
+            if party := _stage_party_purge(store, copy, {f"sid:{sid}" for sid in purged}):
+                changes.append(party)
 
     def without_affected_rows(payload):
         rows = payload.get("students", {})

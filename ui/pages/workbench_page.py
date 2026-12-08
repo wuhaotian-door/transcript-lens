@@ -34,12 +34,19 @@ from core.lottery import (
     LotterySnapshot,
     NoEligibleStudentError,
 )
+from core.mentor_points import (
+    PracticeSummary,
+    default_practice_summary,
+    effective_display_name,
+    get_practice_summary,
+)
 from core.psych_counseling import PsychStatus, load_psych_states
 from core.student_import import BATCHES
 from core.user_store import load_user_json
-from ui.materials import AmbientSurfaceFrame, BreathingIndicator, make_glass_card
+from ui.materials import AmbientSurfaceFrame, BreathingIndicator, make_glass_card, plain_tooltip
 from ui.tokens import (
     COLOR_LINE,
+    COLOR_PARTY_CARD_GOLD_LIGHT,
     COLOR_PRIMARY_BORDER,
     COLOR_WB_MASTHEAD_GOLD,
     COLOR_WB_MASTHEAD_MUTED,
@@ -123,35 +130,81 @@ class _GreetingLine(QLabel):
         self._salutation_font = QFont(verse_font)
         self._salutation_font.setFamilies(["KaiTi", "楷体", "STKaiti", *verse_font.families()])
         self._salutation_font.setPixelSize(24)
+        self._raw_name = ""
+        self._title_active = False
         self.set_greeting("欢迎")
 
-    def set_greeting(self, verse: str, month: str = "", username: str = "", salutation: str = "") -> None:
-        self._greeting = verse, month, " ".join(username.split()), salutation
+    @staticmethod
+    def _normalize_inline_name(value: str) -> str:
+        """保留内部连续空格，仅裁剪首尾空白并将换行/制表符替换为单空格。"""
+        text = (value or "").strip()
+        if not text:
+            return ""
+        return "".join(" " if ch in "\r\n\t" else ch for ch in text).strip()
+
+    def set_greeting(
+        self,
+        verse: str,
+        month: str = "",
+        username: str = "",
+        salutation: str = "",
+        *,
+        raw_name: str = "",
+        title_active: bool = False,
+    ) -> None:
+        self._greeting = verse, month, self._normalize_inline_name(username), salutation
+        self._raw_name = self._normalize_inline_name(raw_name)
+        self._title_active = bool(title_active and self._raw_name)
         self._fit()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._fit()
 
+    def _compose_tooltip(self, elided_full: str = "") -> str:
+        raw_tip = f"原展示名：{self._raw_name}" if self._title_active else ""
+        if elided_full and raw_tip:
+            text = f"{elided_full}（{raw_tip}）"
+        else:
+            text = elided_full or raw_tip
+        return plain_tooltip(text)
+
     def _fit(self) -> None:
         verse, month, username, salutation = self._greeting
         if not month:
             self.setText(escape(verse))
-            self.setToolTip("")
+            self.setToolTip(self._compose_tooltip())
             return
         prefix, separator = f"{verse} ～ ", " · "
         full = f"{prefix}{month}{separator}{username}，{salutation}"
         metrics = QFontMetrics(self.font())
         month_metrics = QFontMetrics(self._month_font)
         salutation_metrics = QFontMetrics(self._salutation_font)
+        name_font = QFont(self.font())
+        if self._title_active:
+            name_font.setBold(True)
+        name_metrics = QFontMetrics(name_font)
         family = escape(QFontInfo(self._salutation_font).family())
         avail = max(0, self.contentsRect().width())
+
+        def _format_name(shown_name: str) -> str:
+            escaped = escape(shown_name)
+            if not self._title_active:
+                return f'<span style="white-space:pre-wrap">{escaped}</span>'
+            return (
+                f'<span style="color:{COLOR_PARTY_CARD_GOLD_LIGHT}; '
+                f'font-weight:700; white-space:pre-wrap">{escaped}</span>'
+            )
 
         salutation_html = (
             f'<span style="font-family:\'{family}\'; '
             f'font-size:{self._salutation_font.pixelSize()}px">{escape(salutation)}</span>'
         )
-        core_width = metrics.horizontalAdvance(f"{username}，") + salutation_metrics.horizontalAdvance(salutation)
+        core_width = (
+            name_metrics.horizontalAdvance(username)
+            + metrics.horizontalAdvance("，")
+            + salutation_metrics.horizontalAdvance(salutation)
+        )
         full_width = (
             metrics.horizontalAdvance(prefix + separator)
             + month_metrics.horizontalAdvance(month)
@@ -162,9 +215,9 @@ class _GreetingLine(QLabel):
         if avail <= 0 or full_width <= avail:
             self.setText(
                 f'{escape(prefix)}<span style="font-size:{self._month_font.pixelSize()}px">{escape(month)}</span>'
-                f'{escape(separator + username)}，{salutation_html}'
+                f'{escape(separator)}{_format_name(username)}，{salutation_html}'
             )
-            self.setToolTip("")
+            self.setToolTip(self._compose_tooltip())
             return
 
         sep_w = metrics.horizontalAdvance(separator)
@@ -175,19 +228,19 @@ class _GreetingLine(QLabel):
                 if metrics.horizontalAdvance(verse) <= rem_for_verse
                 else metrics.elidedText(verse, Qt.TextElideMode.ElideRight, rem_for_verse)
             )
-            self.setText(f"{escape(shown_verse + separator + username)}，{salutation_html}")
-            self.setToolTip(full)
+            self.setText(f"{escape(shown_verse + separator)}{_format_name(username)}，{salutation_html}")
+            self.setToolTip(self._compose_tooltip(full))
             return
 
         if core_width <= avail:
-            self.setText(f"{escape(username)}，{salutation_html}")
-            self.setToolTip(full)
+            self.setText(f"{_format_name(username)}，{salutation_html}")
+            self.setToolTip(self._compose_tooltip(full))
             return
 
         name_budget = max(0, avail - metrics.horizontalAdvance("，") - salutation_metrics.horizontalAdvance(salutation))
-        shown_name = metrics.elidedText(username, Qt.TextElideMode.ElideRight, name_budget)
-        self.setText(f"{escape(shown_name)}，{salutation_html}")
-        self.setToolTip(full)
+        shown_name = name_metrics.elidedText(username, Qt.TextElideMode.ElideRight, name_budget)
+        self.setText(f"{_format_name(shown_name)}，{salutation_html}")
+        self.setToolTip(self._compose_tooltip(full))
 
 
 class _QuickWinnerBadge(QWidget):
@@ -384,7 +437,9 @@ class WorkbenchPage(QWidget):
         super().__init__(parent)
         self._store = store
         self._username = ""
+        self._raw_display_name = ""
         self._display_name = ""
+        self._title_active = False
         self._vault = None
         self._generation = 0
         self._psych_generation = 0
@@ -776,6 +831,27 @@ class WorkbenchPage(QWidget):
         except (UnknownUserError, CryptoError, OSError):
             return user
 
+    def _resolve_practice_summary(self, username: str) -> PracticeSummary:
+        user = (username or "").strip()
+        if not user:
+            return default_practice_summary()
+        try:
+            return get_practice_summary(self._store, user)
+        except Exception:  # noqa: BLE001 - 静默回退默认摘要，绝不阻断工作台展示
+            return default_practice_summary()
+
+    def _sync_effective_display_name(self, raw_override: str = "") -> None:
+        if not self._username:
+            self._raw_display_name = ""
+            self._display_name = ""
+            self._title_active = False
+            return
+        cleaned = (raw_override or "").strip()
+        self._raw_display_name = cleaned or self._resolve_display_name(self._username)
+        summary = self._resolve_practice_summary(self._username)
+        self._title_active = bool(summary.is_max_level and summary.title_replace_enabled)
+        self._display_name = effective_display_name(self._raw_display_name, summary)
+
     def set_vault(self, vault) -> None:
         """绑定当前账户敏感资料库实例；切换或未解锁时立刻清空心理分布数据。"""
         self._psych_generation += 1
@@ -824,7 +900,7 @@ class WorkbenchPage(QWidget):
         self._psych_generation += 1
         self._lottery_generation += 1
         self._username = username
-        self._display_name = self._resolve_display_name(username)
+        self._sync_effective_display_name()
         self._last_overview = None
         self._last_lottery = None
         self._clear_psych_state()
@@ -835,13 +911,8 @@ class WorkbenchPage(QWidget):
             self.refresh()
 
     def refresh_display_name(self, display_name: str = "") -> None:
-        """展示名变更后即时刷新工作台抬头问候语。"""
-        if not self._username:
-            self._display_name = ""
-            self._update_greeting()
-            return
-        cleaned = (display_name or "").strip()
-        self._display_name = cleaned or self._resolve_display_name(self._username)
+        """展示名或称号开关变更后即时刷新工作台抬头问候语。"""
+        self._sync_effective_display_name(display_name)
         self._update_greeting()
 
     def _date_prefix(self) -> str:
@@ -861,7 +932,12 @@ class WorkbenchPage(QWidget):
         self._last_verse = choice([line for line in verses if line != self._last_verse])
         shown_name = self._display_name or self._username
         self._greeting_line.set_greeting(
-            self._last_verse, f"现在{now.month}月", shown_name, _greeting(now.hour)
+            self._last_verse,
+            f"现在{now.month}月",
+            shown_name,
+            _greeting(now.hour),
+            raw_name=self._raw_display_name if self._title_active else "",
+            title_active=self._title_active,
         )
         self._update_today_brief(self._last_overview)
 
@@ -889,7 +965,7 @@ class WorkbenchPage(QWidget):
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         if self._username:
-            self._display_name = self._resolve_display_name(self._username)
+            self._sync_effective_display_name()
         self._update_greeting()
         self._greeting_timer.start()
         self._vault_watch_timer.start()

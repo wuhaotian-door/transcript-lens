@@ -41,10 +41,21 @@
 from __future__ import annotations
 
 import logging
+import math
 import traceback
 
-from PySide6.QtCore import QPointF, QRectF, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QKeySequence, QPainter, QPainterPath, QPen, QShortcut
+from PySide6.QtCore import QPointF, QRectF, QSize, QTimer, Qt, Signal
+from PySide6.QtGui import (
+    QColor,
+    QKeySequence,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPolygonF,
+    QRadialGradient,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -55,6 +66,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProxyStyle,
     QPushButton,
+    QSizePolicy,
     QStackedWidget,
     QStyle,
     QVBoxLayout,
@@ -62,6 +74,12 @@ from PySide6.QtWidgets import (
 )
 
 from core.crypto_store import CryptoError, CryptoStore, UnknownUserError
+from core.mentor_points import (
+    PracticeSummary,
+    default_practice_summary,
+    effective_display_name,
+    get_practice_summary,
+)
 from core.version import APP_NAME, CURRENT_VERSION
 from ui.anim import StackSwitcher, window_fade_in
 from ui.frameless import (
@@ -74,10 +92,24 @@ from ui.frameless import (
 )
 from ui.intentions import load_intentions
 from ui.materials import (
+    DEFAULT_STATIC_PHASE,
     AmbientSurfaceFrame,
     BreathingIndicator,
+    breathing_clock,
+    is_ambient_enabled,
+    is_breathing_enabled,
     make_page_hero,
+    plain_tooltip,
     sync_appearance_from_disk,
+)
+from ui.tokens import (
+    COLOR_PARTY_CARD_GOLD_LIGHT,
+    COLOR_PARTY_CARD_GOLD_RICH,
+    COLOR_WB_ACCENT,
+    COLOR_WB_ACCENT_BG,
+    COLOR_WB_ACCENT_BORDER,
+    COLOR_WB_ACCENT_DARK,
+    COLOR_WB_ACCENT_SOFT,
 )
 from ui.pages.model_center_page import ModelCenterPage
 from ui.pages import (
@@ -243,6 +275,107 @@ def _ensure_checkbox_indicator_style() -> None:
     app.setProperty("_tlCheckStyleInstalled", True)
     if sheet:
         app.setStyleSheet(sheet)
+
+
+def _honor_star_polygon(center: QPointF, outer_r: float, inner_r: float) -> QPolygonF:
+    """生成纯矢量正五角星顶点（顶栏 Lv.6 称号勋章，零 emoji）。"""
+    pts: list[QPointF] = []
+    for idx in range(10):
+        angle = -math.pi / 2.0 + idx * math.pi / 5.0
+        radius = outer_r if idx % 2 == 0 else inner_r
+        pts.append(
+            QPointF(
+                center.x() + math.cos(angle) * radius,
+                center.y() + math.sin(angle) * radius,
+            )
+        )
+    return QPolygonF(pts)
+
+
+class _TopbarTitleBadge(QWidget):
+    """顶栏 Lv.6 顶级称号精致金色矢量徽章（纯 QPainter，订阅共享时钟，零 graphicsEffect）。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._phase = DEFAULT_STATIC_PHASE
+        self._clock_bound = False
+        self.setObjectName("TopbarHonorBadge")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.setFixedSize(22, 22)
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt API
+        return QSize(22, 22)
+
+    def _ensure_clock(self) -> None:
+        if self._clock_bound:
+            return
+        clock = breathing_clock(create=True)
+        if clock is not None:
+            self._phase = clock.phase
+            clock.register(self, self._on_phase)
+            self._clock_bound = True
+
+    def _on_phase(self, phase: float) -> None:
+        if not self.isVisible():
+            return
+        self._phase = phase
+        self.update()
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().showEvent(event)
+        self._ensure_clock()
+        clock = breathing_clock(create=False)
+        if clock is not None:
+            clock.reconcile()
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().hideEvent(event)
+        clock = breathing_clock(create=False)
+        if clock is not None:
+            clock.reconcile()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802 - Qt API
+        rect = QRectF(self.rect())
+        if rect.width() <= 4 or rect.height() <= 4:
+            return
+        phase = self._phase if is_breathing_enabled() else DEFAULT_STATIC_PHASE
+        clamped = max(0.0, min(1.0, float(phase)))
+        center = rect.center()
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if is_ambient_enabled():
+            glow = QRadialGradient(center, 11.0)
+            g_in = QColor(COLOR_WB_ACCENT_SOFT)
+            g_in.setAlpha(int(48 + 48 * clamped))
+            g_out = QColor(COLOR_WB_ACCENT_SOFT)
+            g_out.setAlpha(0)
+            glow.setColorAt(0.0, g_in)
+            glow.setColorAt(1.0, g_out)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(glow)
+            painter.drawEllipse(center, 10.5, 10.5)
+
+        medal = rect.adjusted(2.5, 2.5, -2.5, -2.5)
+        grad = QLinearGradient(medal.topLeft(), medal.bottomRight())
+        grad.setColorAt(0.0, QColor(COLOR_PARTY_CARD_GOLD_LIGHT))
+        grad.setColorAt(0.55, QColor(COLOR_WB_ACCENT_SOFT))
+        grad.setColorAt(1.0, QColor(COLOR_WB_ACCENT))
+        painter.setBrush(grad)
+        painter.setPen(QPen(QColor(COLOR_WB_ACCENT_DARK), 1.1))
+        painter.drawEllipse(medal)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(COLOR_WB_ACCENT_DARK))
+        painter.drawPolygon(_honor_star_polygon(center, 5.2, 2.2))
+
+        inner_star_col = QColor(COLOR_PARTY_CARD_GOLD_LIGHT)
+        inner_star_col.setAlpha(int(180 + 60 * clamped))
+        painter.setBrush(inner_star_col)
+        painter.drawPolygon(_honor_star_polygon(center, 3.8, 1.6))
+        painter.end()
 
 
 class MainWindow(QMainWindow):
@@ -486,8 +619,13 @@ class MainWindow(QMainWindow):
         self._status_indicator.setToolTip("本地加密工作区状态")
         box.addWidget(self._status_indicator)
 
+        self._honor_badge = _TopbarTitleBadge()
+        self._honor_badge.hide()
+        box.addWidget(self._honor_badge)
+
         self._user_label = QLabel("（未登录）")
         self._user_label.setObjectName("TopMeta")
+        self._user_label.setTextFormat(Qt.TextFormat.PlainText)
         box.addWidget(self._user_label)
 
         bar = WindowTitleBar(
@@ -510,9 +648,10 @@ class MainWindow(QMainWindow):
         self.analysis_page.student_selected.connect(self._open_archive_profile)
         # 分析页的名单也给旧侧写入口使用。
         self.analysis_page.roster_changed.connect(self._on_roster_changed)
-        # 个人中心「切换账号」与展示名变更联动
+        # 个人中心「切换账号」、展示名变更与顶级称号开关联动
         self.account_page.switch_account.connect(self._switch_account)
         self.account_page.display_name_changed.connect(self._on_display_name_changed)
+        self.account_page.title_display_changed.connect(self._on_title_display_changed)
         self.account_page.archives_changed.connect(self._on_archive_restored)
         self.archive_page.archives_changed.connect(self.account_page.refresh_archives)
         self.archive_page.archives_changed.connect(self.mentor_page.reload)
@@ -532,6 +671,8 @@ class MainWindow(QMainWindow):
         self.lottery_page.lottery_changed.connect(self.workbench_page.refresh_lottery)
         self.settings_page.vault_state_changed.connect(self._on_vault_state_changed)
         self.mentor_page.vault_state_changed.connect(self._on_vault_state_changed)
+        self.mentor_page.vault_state_changed.connect(self._on_practice_summary_changed)
+        self.mentor_page.practice_settled.connect(self._on_practice_summary_changed)
         self.student_details.vault_state_changed.connect(self._on_vault_state_changed)
         self.archive_page.vault_state_changed.connect(self._on_vault_state_changed)
         self.workbench_page.vault_state_changed.connect(self._on_vault_state_changed)
@@ -598,21 +739,71 @@ class MainWindow(QMainWindow):
         except (UnknownUserError, CryptoError, OSError):
             return user
 
+    def _resolve_practice_summary(self, username: str) -> PracticeSummary:
+        user = (username or "").strip()
+        if not user:
+            return default_practice_summary()
+        try:
+            return get_practice_summary(self._store, user)
+        except Exception:  # noqa: BLE001 - 读取失败静默回退默认摘要，绝不阻断主窗口
+            return default_practice_summary()
+
     def _refresh_topbar_user_label(self, display_name: str = "") -> None:
         if not self._username:
             self._user_label.setText("（未登录）")
             self._user_label.setToolTip("")
+            self._user_label.setStyleSheet("")
+            self._honor_badge.hide()
+            self._honor_badge.setToolTip("")
             return
-        shown = (display_name or "").strip() or self._resolve_display_name(self._username)
+        raw_shown = (display_name or "").strip() or self._resolve_display_name(self._username)
+        summary = self._resolve_practice_summary(self._username)
+        shown = effective_display_name(raw_shown, summary)
+        title_active = bool(summary.is_max_level and summary.title_replace_enabled)
         self._user_label.setText(shown)
-        if shown != self._username:
-            self._user_label.setToolTip(f"登录账号：{self._username}")
+        if title_active:
+            tip = (
+                f"原展示名：{raw_shown}（登录账号：{self._username}）"
+                if raw_shown != self._username
+                else f"原展示名 / 登录账号：{self._username}"
+            )
+            self._user_label.setToolTip(plain_tooltip(tip))
+            self._user_label.setStyleSheet(
+                f"QLabel#TopMeta {{ color: {COLOR_WB_ACCENT_DARK}; "
+                f"background: {COLOR_WB_ACCENT_BG}; border: 1px solid {COLOR_WB_ACCENT_BORDER}; "
+                f"border-radius: 10px; padding: 2px 9px; font-weight: 700; }}"
+            )
+            self._honor_badge.setToolTip(plain_tooltip(f"Lv.{summary.level} {summary.title} · {tip}"))
+            self._honor_badge.show()
+            return
+
+        self._user_label.setStyleSheet("")
+        self._honor_badge.hide()
+        self._honor_badge.setToolTip("")
+        if raw_shown != self._username:
+            self._user_label.setToolTip(plain_tooltip(f"登录账号：{self._username}"))
         else:
             self._user_label.setToolTip("")
 
-    def _on_display_name_changed(self, display_name: str) -> None:
+    def _refresh_title_presentation(self, display_name: str = "") -> None:
         self._refresh_topbar_user_label(display_name)
         self.workbench_page.refresh_display_name(display_name)
+
+    def _on_display_name_changed(self, display_name: str) -> None:
+        self._refresh_title_presentation(display_name)
+
+    def _on_title_display_changed(self, _enabled: bool = False) -> None:
+        """个人中心已自行更新摘要与操作反馈，开关变更时仅同步顶栏与工作台。"""
+        if not self._username:
+            return
+        self._refresh_title_presentation()
+
+    def _on_practice_summary_changed(self, _value: object = None) -> None:
+        """导师页结算完成后，实时刷新顶栏、工作台与个人中心摘要。"""
+        if not self._username:
+            return
+        self._refresh_title_presentation()
+        self.account_page.refresh_practice_summary()
 
     def _on_vault_state_changed(self) -> None:
         """任何页面或定时器触发敏感库锁态变化时，立即全工作台同步清理或刷新。"""
@@ -822,6 +1013,9 @@ class MainWindow(QMainWindow):
         if self.vault is not None:
             self.vault.lock()
         self.student_details.forget()
+        self._honor_badge.hide()
+        self._honor_badge.setToolTip("")
+        self._user_label.setStyleSheet("")
         self.workbench_page.set_vault(None)
         self.workbench_page.set_user("")
         self.switch_account.emit()

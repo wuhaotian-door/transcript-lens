@@ -1,6 +1,7 @@
 """成长档案的跨学期个人专属侧写。"""
 
 from dataclasses import replace
+import logging
 
 from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtWidgets import (
@@ -11,6 +12,12 @@ from PySide6.QtWidgets import (
 from core.crypto_store import CryptoError
 from core.database import StudentStore
 from core.gpa import DEFAULT_SCHEME, credit_of, resolve_scheme, scheme_label
+from core.party import (
+    PARTY_STAGES,
+    PartyMembership,
+    load_party_workspace,
+    student_party_memberships,
+)
 from ui.academic_context import AcademicContext
 from ui.anim import make_card
 from ui.materials import BreathingIndicator, make_glass_card, make_page_hero
@@ -21,6 +28,28 @@ from ui.pages.profile_shared import (
 from ui.widgets.party_badge import PartyStageBadge
 from ui.widgets.profile_reading import ProfileDocument, profile_scroll
 from ui.workbench_widgets import TaskDialog, button, review_table, unlock
+
+logger = logging.getLogger(__name__)
+_STAGE_PRIORITY = {stage: index for index, stage in enumerate(PARTY_STAGES)}
+
+
+def _pick_primary_membership(memberships: list[PartyMembership]) -> PartyMembership:
+    """多支部时按发展阶段由高到低选出主展示阶段，同阶段保留建支部顺序。"""
+    return max(memberships, key=lambda m: _STAGE_PRIORITY.get(m.stage, -1))
+
+
+def _format_membership_line(membership: PartyMembership) -> str:
+    org_text = (
+        f"{membership.org_path} / {membership.branch_name}"
+        if membership.org_path
+        else membership.branch_name
+    )
+    parts = [f"{org_text}：{membership.stage}"]
+    if membership.year:
+        parts.append(f"学年度 {membership.year}")
+    if membership.since:
+        parts.append(f"确立 {membership.since}")
+    return " · ".join(parts)
 
 
 def _number(value: float | None, precision: int = 2) -> str:
@@ -93,9 +122,11 @@ class StudentOverviewPage(QWidget):
         self._party_badge = PartyStageBadge()
         self._party_badge.setVisible(False)
         identity_row.addWidget(self._party_badge, 0, Qt.AlignmentFlag.AlignVCenter)
-        # 学年度与正式确立时间（标记身份时必须记录，见黑板 v18 §1.2）
+        # 所属支部、学年度与正式确立时间（接入 student_party_memberships）
         self._party_meta = QLabel("")
         self._party_meta.setObjectName("ProfileMeta")
+        self._party_meta.setTextFormat(Qt.TextFormat.PlainText)
+        self._party_meta.setWordWrap(True)
         self._party_meta.setVisible(False)
         identity_row.addWidget(self._party_meta, 0, Qt.AlignmentFlag.AlignVCenter)
         hero_box.addLayout(identity_row)
@@ -196,19 +227,7 @@ class StudentOverviewPage(QWidget):
         ]
         self._manual_review = ""
         self._identity.setText("  ·  ".join(part for part in identity if part))
-        stage = str(record.get("party_stage") or "").strip()
-        year = str(record.get("party_year") or "").strip()
-        since = str(record.get("party_since") or "").strip()
-        self._party_badge.set_stage(stage)
-        self._party_badge.setVisible(bool(stage))
-        meta_parts = []
-        if year:
-            meta_parts.append(f"学年度 {year}")
-        if since:
-            meta_parts.append(f"确立 {since}")
-        self._party_meta.setText(" · ".join(meta_parts))
-        self._party_meta.setVisible(bool(stage and meta_parts))
-        self._party_badge.setToolTip(" · ".join([stage, *meta_parts]) if stage else "")
+        self.refresh_party_membership(record=record)
         rows = course_rows_from_archive(student)
         if rows:
             effective = replace(student, records=student.calculation_records)
@@ -221,6 +240,80 @@ class StudentOverviewPage(QWidget):
         self._render_summary()
         self._edit_review_button.setEnabled(bool(self.vault and self._sid))
         self._load_review()
+
+    def refresh_party_membership(self, *, record: dict | None = None) -> None:
+        """从 ``student_party_memberships`` 读取该生多支部党建信息并刷新抬头。
+
+        仅当尚未建立任何党支部时，兼容回退到学生主档的旧版 ``party_stage`` 字段。
+        """
+        memberships: list[PartyMembership] = []
+        has_branches = False
+        if self._store is not None and self._username and self._sid:
+            try:
+                memberships = student_party_memberships(self._store, self._username, self._sid)
+                if not memberships:
+                    has_branches = bool(load_party_workspace(self._store, self._username).branches)
+            except Exception:  # noqa: BLE001 - 读失败不阻断个人侧写展示
+                logger.warning("读取个人侧写党员支部信息失败", exc_info=True)
+
+        if memberships:
+            primary = _pick_primary_membership(memberships)
+            self._party_badge.set_stage(primary.stage)
+            self._party_badge.setVisible(True)
+            if len(memberships) == 1:
+                m = memberships[0]
+                branch_desc = f"{m.branch_name}（{m.org_path}）" if m.org_path else m.branch_name
+                meta_parts = [branch_desc]
+                if m.year:
+                    meta_parts.append(f"学年度 {m.year}")
+                if m.since:
+                    meta_parts.append(f"确立 {m.since}")
+                meta_text = " · ".join(meta_parts)
+                tip = " · ".join([m.stage, *meta_parts])
+            else:
+                summary = "、".join(f"{m.branch_name}（{m.stage}）" for m in memberships)
+                extra: list[str] = []
+                if primary.year:
+                    extra.append(f"学年度 {primary.year}")
+                if primary.since:
+                    extra.append(f"确立 {primary.since}")
+                meta_text = f"共 {len(memberships)} 个支部：{summary}"
+                if extra:
+                    meta_text = f"{meta_text} · {' · '.join(extra)}"
+                tip = "\n".join(_format_membership_line(m) for m in memberships)
+            self._party_meta.setText(meta_text)
+            self._party_meta.setVisible(True)
+            self._party_badge.setToolTip(tip)
+            self._party_meta.setToolTip(tip)
+            return
+
+        if has_branches:
+            self._party_badge.set_stage("")
+            self._party_badge.setVisible(False)
+            self._party_meta.setText("")
+            self._party_meta.setVisible(False)
+            self._party_badge.setToolTip("")
+            self._party_meta.setToolTip("")
+            return
+
+        if record is None and self._store is not None and self._username and self._sid:
+            record = StudentStore(store=self._store, username=self._username).get(self._sid) or {}
+        record = record or {}
+        stage = str(record.get("party_stage") or "").strip()
+        year = str(record.get("party_year") or "").strip()
+        since = str(record.get("party_since") or "").strip()
+        self._party_badge.set_stage(stage)
+        self._party_badge.setVisible(bool(stage))
+        meta_parts = []
+        if year:
+            meta_parts.append(f"学年度 {year}")
+        if since:
+            meta_parts.append(f"确立 {since}")
+        self._party_meta.setText(" · ".join(meta_parts))
+        self._party_meta.setVisible(bool(stage and meta_parts))
+        tip = " · ".join([stage, *meta_parts]) if stage else ""
+        self._party_badge.setToolTip(tip)
+        self._party_meta.setToolTip(tip)
 
     def showEvent(self, event):
         super().showEvent(event)
