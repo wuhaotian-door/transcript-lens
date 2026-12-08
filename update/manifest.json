@@ -5,12 +5,32 @@
   "_doc": [
     "GitHub 是主仓库。Gitee master 保存相同的清单，供现有客户端读取。",
     "用顶层 app 段提供经过公开下载验证的程序附件。单文件需要 url、size、sha256。分片时填写整包 size、sha256 和按拼接顺序排列的 parts。",
-    "发布后通过公开直链下载并核对字节数与 SHA-256，再提交清单并检查客户端能够发现更新。"
+    "发布后通过公开直链下载并核对字节数与 SHA-256，再提交清单并检查客户端能够发现更新。",
+    "_candidate 记录待发布构建的本地验收值。公开附件下载核验后更新顶层在线更新字段。"
   ],
   "app": {
     "url": "https://github.com/wuhaotian-door/transcript-lens/releases/download/v2.0.2/zhaoxi-workbench-2.0.2.exe",
     "size": 168423714,
     "sha256": "0c54b67a0562170af4d2d3cd17b6f70adbe8f2c2fcc699f76c07a7a62be90b95",
     "notes": "全工作台晨雾材质与低频呼吸动效；AI 界面流式「从模糊到清晰」、跨片段脱敏与锁库后停止并清屏；学生资料编辑、心理辅导与党员发展名单；切页回落到约 150ms。已安装 2.0.0 或更早版本的用户可退出后用安装向导覆盖安装，或手动替换单文件 EXE。"
+  },
+  "_candidate": {
+    "version": "2.1.0",
+    "source_commit": "aa01be9",
+    "app": {
+      "filename": "朝夕工作台-2.1.0.exe",
+      "size": 168612344,
+      "sha256": "eaa3ba39ca976f17418bf25351281ff5a6d881a1c41dffed40f72b07cc76a870",
+      "notes": "个人中心展示名与登录名解耦、课表联动摇号、成绩透析表头排序、加密归档与脱敏汇总导出、工作台重布局。"
+    },
+    "installer": {
+      "filename": "朝夕工作台-2.1.0-安装向导.exe",
+      "size": 169457707,
+      "sha256": "10f898d810db804ad66accbca12fa1aba99f6183b26578971902d7cf70b3284d"
+    },
+    "verification": {
+      "frontend": "冻结单文件 EXE 的 --selfcheck 和 --bootcheck 均退出 0。按 #66 验收结论，Windows 150% DPI 真机常规与最大化像素抽检通过，侧栏无 emoji。",
+      "installer_matrix": "安装矩阵（#65）按方案 A 验收。用例 1–4 的干净安装、2.0.2 → 2.1.0 静默升级、同版本覆盖和静默降级拦截均通过实机验证。用例 11 采用默认路径安装后的 --selfcheck、--bootcheck 实机双通过及用例 02 的独立卸载清理日志收口。自定义路径安装及最终卸载未实跑。其余 6 项交互路径通过 Inno Setup 脚本静态等效验收。 实机取证记录的基线为 6a4e7db，候选包的构建基线为 aa01be9。两个提交的安装器配置和打包脚本一致。取证记录中已装主程序的 SHA-256 与 dist/ 本地入口和 release/ 分发单文件一致。"
+    }
   }
 }

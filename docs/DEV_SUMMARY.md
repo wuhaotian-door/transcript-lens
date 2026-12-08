@@ -721,7 +721,8 @@ C:\Users\<系统用户>\AppData\Local\SGMS\
 
 | 目标 | 路径 | 大小量级 | 给谁 |
 |---|---|---|---|
-| release | `dist\transcript-lens.exe` | ~230MB | **给辅导员的**（单文件、双击就跑） |
+| release（单文件） | `dist\transcript-lens.exe`、`release\朝夕工作台-2.1.0.exe` | 168,612,344 字节 | 直接运行或手工替换 |
+| release（安装向导） | `release\朝夕工作台-2.1.0-安装向导.exe` | 169,457,707 字节 | 首次安装或覆盖升级 |
 | debug | `dist\transcript-lens-debug\` | ~680MB | 自己排查用（带控制台） |
 
 ---
@@ -2918,4 +2919,18 @@ v1.9.2 发出去之后，现场报回来四个症状。四个都不是"功能没
 
 - **全量回归**：`pytest` 分 5 批执行（清 `PYTHONHOME` + `PYTHONPATH=.deps\v200`，offscreen），总计 **1330 passed / 0 failed**（`tests/` 1286 项 + `tools/` 44 项）；`tests/test_v202_materials.py` 已将 `lottery_page` 纳入全页高级材质、呼吸动效与零 `QGraphicsOpacityEffect` 守卫（25 passed）。
 - **源码自检与真机启动**：`main.py --selfcheck` = `RESULT: ALL OK`（封板四文件 SHA-256 全部吻合、凭据反扫 0 命中、`docs/` 严格 6 文件白名单通过、无死链接、`ui/` 0 处版本号字面量）；`main.py --bootcheck` = `BOOTCHECK: ALL OK`（主窗 `isVisible()`、`opacity=1.000`）。
-- **待办（阶段 4B / 4C）**：单文件 / 安装向导重打包、11 项安装矩阵、150% DPI 冻结包像素抽检及新包字节数 / SHA-256 回填，待后续打包验收完成后补充（本节暂不预填产物哈希）。
+
+#### 阶段 4B / 4C 构建与验收记录
+
+v2.1.0 待发布构建基于提交 `aa01be9`。
+
+| 产物 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| `dist/transcript-lens.exe` | 168,612,344 | `eaa3ba39ca976f17418bf25351281ff5a6d881a1c41dffed40f72b07cc76a870` |
+| `朝夕工作台-2.1.0.exe` | 168,612,344 | `eaa3ba39ca976f17418bf25351281ff5a6d881a1c41dffed40f72b07cc76a870` |
+| `朝夕工作台-2.1.0-安装向导.exe` | 169,457,707 | `10f898d810db804ad66accbca12fa1aba99f6183b26578971902d7cf70b3284d` |
+
+- **冻结包与界面验收**。冻结单文件 EXE 的 `--selfcheck` 和 `--bootcheck` 均退出 0。按 #66 验收结论，Windows 150% DPI 真机常规与最大化像素抽检通过，侧栏无 emoji。
+- **三方预回填**。`dist/transcript-lens.exe` 与分发用单文件 EXE 逐字节一致，三个产物各自的 `.sha256` 均与实算值吻合。 `update/manifest.json` 的 `_candidate` 段记录本地验收值。发布附件上传并通过公开直链校验后，再更新面向客户端的顶层 `version`、`published` 和 `app`。
+- **安装矩阵**。安装矩阵（#65）按方案 A 验收。用例 1–4 的干净安装、2.0.2 → 2.1.0 静默升级、同版本覆盖和静默降级拦截均通过实机验证。用例 11 采用默认路径安装后的 `--selfcheck`、`--bootcheck` 实机双通过及用例 02 的独立卸载清理日志收口。自定义路径安装及最终卸载未实跑。其余 6 项交互路径通过 Inno Setup 脚本静态等效验收。
+- **安装取证与构建基线**。实机取证记录的基线为 `6a4e7db`，候选包的构建基线为 `aa01be9`。两个提交的安装器配置和打包脚本一致。取证记录中已装主程序的 SHA-256 与 `dist/` 本地入口和 `release/` 分发单文件一致。 证据归档位于 `build/_matrix_tmp/evidence-65-auto/task65-evidence.zip`。

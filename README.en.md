@@ -162,7 +162,18 @@ Public builds are distributed through
 [GitHub Releases](https://github.com/wuhaotian-door/transcript-lens/releases). The Gitee mirror
 carries source and the online update manifest; installers are not published there separately.
 
-The 2.0.2 installer currently on GitHub Releases was built on 2026-11-30; the party-development multi-select outline, regulation-search, AI-dialogue, and setup-wizard upgrade/downgrade guard enhancements merged on 2026-12-01 / 12-02 are not in that online release yet. To use them, use the locally rebuilt 2.0.2 packages (built on 2026-12-02 from commit `f3d7f06`: standalone `朝夕工作台-2.0.2.exe`, `168,450,711` B, SHA-256 `8ca3f09c4f658123cd61f7e3dae029212005c99eeed90c58c00abc887f4a6dd2`; setup wizard `朝夕工作台-2.0.2-安装向导.exe`, `169,296,299` B, SHA-256 `1c9ce98f19f4a752e93c06106872f0da0045a71b3fd223c89b76a0def120f2de`, superseding the 2026-12-01 rebuild `5158603d…` / `afc7c5ff…`), run from source, or rebuild the package yourself.
+#### v2.1.0 local release candidate
+
+Built from commit `aa01be9`.
+
+| Artifact | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `朝夕工作台-2.1.0.exe` | 168,612,344 | `eaa3ba39ca976f17418bf25351281ff5a6d881a1c41dffed40f72b07cc76a870` |
+| `朝夕工作台-2.1.0-安装向导.exe` | 169,457,707 | `10f898d810db804ad66accbca12fa1aba99f6183b26578971902d7cf70b3284d` |
+
+The frozen standalone EXE passed `--selfcheck` and `--bootcheck`. Task #66 passed the 150% DPI spot checks in normal and maximized windows.
+
+The installation matrix (#65) was accepted under Plan A. Cases 1–4 passed on Windows: clean installation, silent upgrade from 2.0.2 to 2.1.0, same-version reinstall, and silent downgrade blocking. Case 11 was accepted based on `--selfcheck` and `--bootcheck` passing after a default-path installation and the separate uninstall cleanup log from case 02. Custom-path installation and the final uninstall were not run. The remaining six interactive paths passed static review of the Inno Setup script. The test evidence records `6a4e7db` and the package was built from `aa01be9`. Both commits have the same installer and build scripts. The recorded installed EXE hash matches the local and distribution standalone EXEs.
 
 **From source** (Windows 10/11, Python 3.13):
 
