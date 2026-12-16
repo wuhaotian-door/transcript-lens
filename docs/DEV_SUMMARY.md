@@ -11,8 +11,8 @@
 > `SGMS_v1.7_Dev_Charter.md`、`SGMS_v1.8_Dev_Charter.md`、
 > `ACTIVATION_REMOVAL.md`。文末第 20 节有旧引用对照表。
 >
-> 对应版本：**v2.1.0**（`core/version.py` 的 `CURRENT_VERSION`）
-> 最后更新：2026-12-03
+> 对应版本：**v2.2.0**（`core/version.py` 的 `CURRENT_VERSION`）
+> 最后更新：2026-12-16
 
 ---
 
@@ -53,6 +53,8 @@ v1.9 系列及 2.0.0 历次版本已完成以下主要能力：
 | 更新器改走 `update/manifest.json` | `core/updater.py`（§6.3） |
 | 朝夕工作台 2.0.0 全套能力（工作台、三路导入、敏感库、导师自核、规章 RAG、照片匹配） | `core/sensitive_vault.py`、`core/student_import.py`、`core/knowledge.py`、`core/photo_matching.py`、`ui/pages/`（§三十二） |
 | 2.0.2 验收期迭代（对话回车、悬停零抖动、双边气泡、看板重排、党员发展占位、心理辅导） | `ui/widgets/chat_bubbles.py`、`ui/pages/party_page.py`、`core/psych_counseling.py`、`ui/psych_counseling_dialog.py`（§32.5） |
+| 2.1.0 迭代（个人中心展示名、课表联动摇号、成绩透析排序、加密归档与脱敏汇总导出、工作台重布局） | `core/lottery.py`、`core/full_export.py`、`ui/pages/account_page.py`、`ui/pages/analysis_page.py`、`ui/pages/workbench_page.py`（§32.8） |
+| 2.2.0 迭代（党员发展多支部、组织架构导入、导师自核积分与称号） | `core/party.py`、`core/party_branch_parser.py`、`core/mentor_points.py`、`ui/pages/party_page.py`、`ui/dialogs/party_branch_import_dialog.py`（§32.9） |
 
 ★ **升版本必须补迁移跳**（闸门在 `tests/test_version_migration.py`）：
 程序版本号 `CURRENT_VERSION` 每次递增，都必须在 `core/migrator.py` 的 `_STEPS` 中补齐对应迁移跳，以免已安装用户启动或在线更新时缺少迁移路径。
@@ -2934,3 +2936,25 @@ v2.1.0 待发布构建基于提交 `aa01be9`。
 - **三方预回填**。`dist/transcript-lens.exe` 与分发用单文件 EXE 逐字节一致，三个产物各自的 `.sha256` 均与实算值吻合。 `update/manifest.json` 的 `_candidate` 段记录本地验收值。发布附件上传并通过公开直链校验后，再更新面向客户端的顶层 `version`、`published` 和 `app`。
 - **安装矩阵**。安装矩阵（#65）按方案 A 验收。用例 1–4 的干净安装、2.0.2 → 2.1.0 静默升级、同版本覆盖和静默降级拦截均通过实机验证。用例 11 采用默认路径安装后的 `--selfcheck`、`--bootcheck` 实机双通过及用例 02 的独立卸载清理日志收口。自定义路径安装及最终卸载未实跑。其余 6 项交互路径通过 Inno Setup 脚本静态等效验收。
 - **安装取证与构建基线**。实机取证记录的基线为 `6a4e7db`，候选包的构建基线为 `aa01be9`。两个提交的安装器配置和打包脚本一致。取证记录中已装主程序的 SHA-256 与 `dist/` 本地入口和 `release/` 分发单文件一致。 证据归档位于 `build/_matrix_tmp/evidence-65-auto/task65-evidence.zip`。
+
+---
+
+### 32.9 v2.2.0 迭代（党员发展多支部、组织架构导入、导师自核积分与称号）
+
+本轮将 `core/version.py` 的 `CURRENT_VERSION` 升格为 **`2.2.0`**，并在 `core/migrator.py` 补齐 `2.1.0 -> 2.2.0` 迁移跳（多支部与练习积分新载荷按需创建，零破坏旧库）。封板四文件（`core/calculator.py`、`core/parser.py`、`core/validator.py`、`tests/test_calc.py`）零改动。隔离工作树 `朝夕工作台-v220`（`feat/v2.2.0`）已干净合入最新 `master`（含 v2.1.0 发布提交 `98d51b6`）。
+
+#### 主要能力落地位置
+
+| 项 | 核心实现 | 测试覆盖 |
+|---|---|---|
+| 1. 党员发展多支部工作区（空态悬浮卡、支部导航、五阶段时间轴、按班分组名册、本地搜索、批量设立） | `core/party.py`、`ui/pages/party_page.py`、`ui/widgets/party_timeline.py`、`ui/widgets/party_badge.py` | `tests/test_party_branches.py`、`tests/test_party_page.py`、`tests/test_v220_party_widgets.py` |
+| 2. 党建组织架构批量导入（离线解析多级文本、歧义项默认不勾选、人工确认后落盘） | `core/party_branch_parser.py`、`ui/dialogs/party_branch_import_dialog.py` | `tests/test_party_branch_parser.py`、`tests/test_v220_party_import_dialog.py` |
+| 3. 多支部数据生命周期与导出（学号改删/班级清理/一键清理联动、加密归档、脱敏报表仅输出匿名支部汇总计数） | `core/database.py`、`core/party.py`、`core/student_deletion.py`、`core/workbench_cleanup.py`、`core/full_export.py` | `tests/test_party_lifecycle.py`、`tests/test_party_export.py` |
+| 4. 导师自核积分与称号（每日配额与倍率、完美奖励、幂等结算、积分与称号同载荷原子写入、Lv.1–Lv.6 称号与展示名替换） | `core/mentor_practice.py`、`core/mentor_points.py`、`core/sensitive_vault.py`、`ui/mentor_practice_dialog.py`、`ui/pages/mentor_page.py`、`ui/welcome.py` | `tests/test_mentor_practice.py`、`tests/test_mentor_practice_settlement.py`、`tests/test_mentor_points.py`、`tests/test_mentor_title_ui.py`、`tests/test_mentor_practice_ui.py` |
+| 5. 界面与动效适配（个人中心、成长档案、工作台、主窗与欢迎页；纯 `QPainter` 与共享低频呼吸时钟，零 graphics effect） | `ui/pages/account_page.py`、`ui/pages/archive_page.py`、`ui/pages/student_overview.py`、`ui/pages/workbench_page.py`、`ui/main_window.py`、`ui/tokens.py`、`ui/materials.py` | `tests/test_party_page.py`、`tests/test_mentor_title_ui.py`、`tests/test_v202_materials.py` |
+
+#### 隔离验证
+
+- **定向回归**：9 份关键测试（版本迁移、支部解析/存储/生命周期/脱敏导出、积分结算、页面隔离、组织架构导入弹窗、称号界面）共 **189 passed / 0 failed**；补充关联回归 7 份（练习与积分、党员页、组织架构控件、全量导出、导师实践与称号界面、页面材质）共 **111 passed / 0 failed**。
+- **源码自检**：在隔离工作树加载 `.deps\v200` 运行 `python main.py --selfcheck`，结果 `RESULT: ALL OK`（封板四文件 SHA-256 吻合、`docs/` 严格 6 文件白名单通过、`ui/` 版本号一致为 v2.2.0）。
+- **发布边界**：v2.2.0 尚处候选发布态，未重新打包；`release/` 产物、字节数与 SHA-256 以及在线更新清单待后续打包验收阶段回填。
