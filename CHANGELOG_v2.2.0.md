@@ -16,4 +16,11 @@
 
 ## 构建与验收
 
-v2.2.0 当前处于候选发布态，尚未打包。源码已在隔离工作树 `feat/v2.2.0` 合入最新 `master`（含 v2.1.0 发布提交 `98d51b6`），通过版本迁移、多支部数据与界面、积分结算、脱敏导出及页面隔离定向回归，源码 `python main.py --selfcheck` 通过。交付包构建与字节数、SHA-256 回填待后续打包验收阶段补充。
+v2.2.0 待发布构建基于 `master` 提交 `294a32e`（已合入 v2.1.0 发布提交 `98d51b6` 及 `feat/v2.2.0` 全部改动）。源码 `python main.py --selfcheck` 通过；冻结单文件 EXE 的 `--selfcheck` 与 `--bootcheck` 均退出 0（`RESULT: ALL OK` / `BOOTCHECK: ALL OK`）。
+
+| 产物 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| `朝夕工作台-2.2.0.exe` | 168,799,506 | `921f574ae500c784d63b8fa9d5205af872b3074054eabf9100e09d3842dd149c` |
+| `朝夕工作台-2.2.0-安装向导.exe` | 169,644,043 | `787d57792cdbeda217b3c5dc15d1b8c9b142e3292e5446ef3c7bab412d010ecf` |
+
+`dist/transcript-lens.exe` 与 `release/朝夕工作台-2.2.0.exe` 逐字节一致，两个产物各自的 `.sha256` 均与实算值吻合。校验值已预填到 `update/manifest.json` 的 `_candidate`；公开附件上传并通过直链校验后，再更新在线更新顶层字段。

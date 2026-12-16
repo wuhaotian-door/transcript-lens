@@ -112,8 +112,8 @@ Start-Sleep -Seconds 3          # 句柄释放有延迟，马上重打会被占�
 | 目标 | 路径 | 大小量级 | 给谁 |
 |---|---|---|---|
 | release 本地入口 | `dist\transcript-lens.exe` | ~230MB | 固定路径，供本地启动 |
-| release 发布包 | `release\朝夕工作台-2.1.0.exe` | 168,612,344 字节 | 单文件分发，双击运行 |
-| release 安装向导 | `release\朝夕工作台-2.1.0-安装向导.exe` | 169,457,707 字节 | 首次安装或覆盖升级 |
+| release 发布包 | `release\朝夕工作台-2.2.0.exe` | 168,799,506 字节 | 单文件分发，双击运行 |
+| release 安装向导 | `release\朝夕工作台-2.2.0-安装向导.exe` | 169,644,043 字节 | 首次安装或覆盖升级 |
 | debug | `dist\transcript-lens-debug\` | ~680MB | 自己排查用（带控制台） |
 
 发布包文件名从 `core/version.py` 读取版本号，例如 `朝夕工作台-2.0.0.exe`。
@@ -169,6 +169,17 @@ v2.1.0 待发布构建基于提交 `aa01be9`。 `dist/transcript-lens.exe` 与�
 实机取证记录的基线为 `6a4e7db`，候选包的构建基线为 `aa01be9`。两个提交的安装器配置和打包脚本一致。取证记录中已装主程序的 SHA-256 与 `dist/` 本地入口和 `release/` 分发单文件一致。
 
 校验值已预填到 `update/manifest.json` 的 `_candidate`。公开附件上传后，使用实际下载直链核对字节数与 SHA-256，再更新在线更新所用的顶层字段。
+
+#### v2.2.0 待发布产物核对
+
+v2.2.0 待发布构建基于 `master` 提交 `294a32e`（已合入 v2.1.0 发布提交 `98d51b6` 与 `feat/v2.2.0`）。 `dist/transcript-lens.exe` 与分发用单文件 EXE 逐字节一致，各产物 `.sha256` 均与实算值吻合。
+
+| 产物 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| `朝夕工作台-2.2.0.exe` | 168,799,506 | `921f574ae500c784d63b8fa9d5205af872b3074054eabf9100e09d3842dd149c` |
+| `朝夕工作台-2.2.0-安装向导.exe` | 169,644,043 | `787d57792cdbeda217b3c5dc15d1b8c9b142e3292e5446ef3c7bab412d010ecf` |
+
+冻结单文件 EXE 的 `--selfcheck`（`RESULT: ALL OK`）与 `--bootcheck`（`BOOTCHECK: ALL OK`）均退出 0，打包脚本 DLL 一致性校验通过，构建后无残留 `transcript-lens*` 进程。本轮未重新实跑安装矩阵与 Windows 150% DPI 真机像素验收，相关结论沿用 v2.1.0 记录。校验值已预填到 `update/manifest.json` 的 `_candidate`；公开附件上传后，使用实际下载直链核对字节数与 SHA-256，再更新在线更新所用的顶层字段。
 
 #### 从无法自动更新的旧版过渡
 

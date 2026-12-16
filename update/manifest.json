@@ -15,22 +15,22 @@
     "notes": "全工作台晨雾材质与低频呼吸动效；AI 界面流式「从模糊到清晰」、跨片段脱敏与锁库后停止并清屏；学生资料编辑、心理辅导与党员发展名单；切页回落到约 150ms。已安装 2.0.0 或更早版本的用户可退出后用安装向导覆盖安装，或手动替换单文件 EXE。"
   },
   "_candidate": {
-    "version": "2.1.0",
-    "source_commit": "aa01be9",
+    "version": "2.2.0",
+    "source_commit": "294a32e",
     "app": {
-      "filename": "朝夕工作台-2.1.0.exe",
-      "size": 168612344,
-      "sha256": "eaa3ba39ca976f17418bf25351281ff5a6d881a1c41dffed40f72b07cc76a870",
-      "notes": "个人中心展示名与登录名解耦、课表联动摇号、成绩透析表头排序、加密归档与脱敏汇总导出、工作台重布局。"
+      "filename": "朝夕工作台-2.2.0.exe",
+      "size": 168799506,
+      "sha256": "921f574ae500c784d63b8fa9d5205af872b3074054eabf9100e09d3842dd149c",
+      "notes": "党员发展多支部管理、党建组织架构批量导入与旧数据迁入、导师自核积分与六级称号、数据生命周期与脱敏导出联动及界面适配。"
     },
     "installer": {
-      "filename": "朝夕工作台-2.1.0-安装向导.exe",
-      "size": 169457707,
-      "sha256": "10f898d810db804ad66accbca12fa1aba99f6183b26578971902d7cf70b3284d"
+      "filename": "朝夕工作台-2.2.0-安装向导.exe",
+      "size": 169644043,
+      "sha256": "787d57792cdbeda217b3c5dc15d1b8c9b142e3292e5446ef3c7bab412d010ecf"
     },
     "verification": {
-      "frontend": "冻结单文件 EXE 的 --selfcheck 和 --bootcheck 均退出 0。按 #66 验收结论，Windows 150% DPI 真机常规与最大化像素抽检通过，侧栏无 emoji。",
-      "installer_matrix": "安装矩阵（#65）按方案 A 验收。用例 1–4 的干净安装、2.0.2 → 2.1.0 静默升级、同版本覆盖和静默降级拦截均通过实机验证。用例 11 采用默认路径安装后的 --selfcheck、--bootcheck 实机双通过及用例 02 的独立卸载清理日志收口。自定义路径安装及最终卸载未实跑。其余 6 项交互路径通过 Inno Setup 脚本静态等效验收。 实机取证记录的基线为 6a4e7db，候选包的构建基线为 aa01be9。两个提交的安装器配置和打包脚本一致。取证记录中已装主程序的 SHA-256 与 dist/ 本地入口和 release/ 分发单文件一致。"
+      "frontend": "冻结单文件 EXE 的 --selfcheck 与 --bootcheck 均退出 0（RESULT: ALL OK / BOOTCHECK: ALL OK）。本轮未重新执行 Windows 150% DPI 真机像素验收。",
+      "installer_matrix": "v2.2.0 构建基线为 294a32e，安装向导编译成功并生成对应 .sha256；本轮未重新实跑安装矩阵，安装与升级行为沿用 v2.1.0（#65 方案 A）的验收结论。dist/transcript-lens.exe 与 release/ 分发单文件逐字节一致。"
     }
   }
 }
