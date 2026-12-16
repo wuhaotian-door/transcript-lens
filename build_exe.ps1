@@ -559,6 +559,12 @@ if (($Both -or $Target -eq 'release') -and -not $ShowConsole) {
     $shaLine = "$sha  朝夕工作台-${version}.exe`n"
     [IO.File]::WriteAllText("$releaseExe.sha256", $shaLine, (New-Object System.Text.UTF8Encoding $false))
 
+    # 本地入口 dist\transcript-lens.exe 与分发包同源，校验文件同步写入，避免残留旧版哈希
+    $distExe = Join-Path $Root 'dist\transcript-lens.exe'
+    $distSha = (Get-FileHash -LiteralPath $distExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    $distShaLine = "$distSha  transcript-lens.exe`n"
+    [IO.File]::WriteAllText("$distExe.sha256", $distShaLine, (New-Object System.Text.UTF8Encoding $false))
+
     Get-ChildItem -LiteralPath $releaseDir -Force | ForEach-Object {
         if ($_.PSIsContainer -and $_.Name -like '*-备份') {
             Remove-Item -LiteralPath $_.FullName -Recurse -Force
