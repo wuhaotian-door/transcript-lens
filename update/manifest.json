@@ -1,44 +1,19 @@
 {
   "schema": 1,
-  "version": "2.0.2",
-  "published": "2026-11-30",
+  "version": "2.2.0",
+  "published": "2026-12-31",
   "_doc": [
     "GitHub 是主仓库。Gitee master 保存相同的清单，供现有客户端读取。客户端检查更新时先读 GitHub raw，读不到再回退 Gitee raw。",
     "用顶层 app 段提供经过公开下载验证的程序附件。单文件需要 url、size、sha256。分片时填写整包 size、sha256 和按拼接顺序排列的 parts。",
     "多镜像下载（校园网容错）：应用更新严格保持声明顺序，先下载 app.url，失败后按顺序回退 app.urls（或等价的 app.mirrors）；分片同理，先 part.url 再按顺序回退 part.urls/mirrors。它们必须与主地址指向同一文件、同 size、同 sha256。客户端只使用清单中显式声明并经发版核验的地址或分片，不会在运行期凭空推导未声明的 Gitee 镜像。",
     "Gitee 社区版单附件上限 100MB（104857600 字节）：托管在 Gitee 的附件超过上限时不可用；超过时请切成多片并在 parts 中按顺序填写。同时提供单文件与 parts 时，校验通过的分片优先，分片不合法会自动回退单文件。",
     "发布后通过公开直链下载并核对字节数与 SHA-256，再提交清单并检查客户端能够发现更新。不要填写未经实际下载验证的镜像链接或哈希。",
-    "截至 2026-12-30 实测：v2.0.2 附件仅发布在 GitHub Release，Gitee Release 最新为 1.9.3（未上传 2.0.x 单文件）；因此当前 app 只保留已验证的 GitHub 直链，后续发布需先在 Gitee 上传已核验附件再补 urls/parts。",
-    "_candidate 记录待发布构建的本地验收值。公开附件下载核验后更新顶层在线更新字段。"
+    "截至 2026-12-31 实测：v2.2.0 附件已发布至 GitHub Release 并完成公开直链下载核验（单文件版、安装向导版、绿色免安装便携版均通过 SHA-256 校验），Gitee Release 最新仍为 1.9.3（2.2.0 三份成品均超 100MB 上限且尚未上传分片）；因此当前 app 只保留已实测可用的 GitHub 直链，后续如需补充 Gitee 镜像需先切片上传并实测核验后再补 parts。"
   ],
   "app": {
-    "url": "https://github.com/wuhaotian-door/transcript-lens/releases/download/v2.0.2/zhaoxi-workbench-2.0.2.exe",
-    "size": 168423714,
-    "sha256": "0c54b67a0562170af4d2d3cd17b6f70adbe8f2c2fcc699f76c07a7a62be90b95",
-    "notes": "全工作台晨雾材质与低频呼吸动效；AI 界面流式「从模糊到清晰」、跨片段脱敏与锁库后停止并清屏；学生资料编辑、心理辅导与党员发展名单；切页回落到约 150ms。已安装 2.0.0 或更早版本的用户可退出后用安装向导覆盖安装，或手动替换单文件 EXE。"
-  },
-  "_candidate": {
-    "version": "2.2.0",
-    "source_commit": "4282f47+stage4",
-    "app": {
-      "filename": "朝夕工作台-2.2.0.exe",
-      "size": 168926780,
-      "sha256": "ccf492e645a52a9efa13dd84b053b1c938d8eb228fcbff62611c16466fb37d9d",
-      "notes": "党员发展多支部与组织架构导入、旧版待迁入修复与弹窗加人防覆盖；导师自核积分称号与升级动效；开屏覆盖层与 200ms 纯 QPainter 丝滑切页；随机选人去跳过；GitHub→Gitee 清单回退、显式镜像/分片更新下载与模型下载前置 SHA-256 校验；方案 1A 安装向导主推与绿色免安装便携版。"
-    },
-    "portable_zip": {
-      "filename": "朝夕工作台-2.2.0-便携版.zip",
-      "size": 170104733,
-      "sha256": "4dfac1dc8133becfab736f8c8fc8ecdeaeb5785fb198e434e0d152f771103b8b"
-    },
-    "installer": {
-      "filename": "朝夕工作台-2.2.0-安装向导.exe",
-      "size": 148863468,
-      "sha256": "aa1b11720181d58f535c668fab0ac483d3146406166620e081e7e672698fad9d"
-    },
-    "verification": {
-      "frontend": "阶段 4 源码 --selfcheck（RESULT: ALL OK）、--bootcheck（BOOTCHECK: ALL OK）及三份本地成品实机验收已通过；覆盖方案 1A 分发策略、党建待迁入修复与底部弹窗加人锁内防覆盖、200ms 纯 QPainter 丝滑切页、随机选人去跳过、导师自测升级动效及 GitHub→Gitee 清单回退、显式镜像/分片下载与模型下载前置 SHA-256 校验。",
-      "installer_matrix": "最新三份候选产物（朝夕工作台-2.2.0.exe、朝夕工作台-2.2.0-便携版.zip、朝夕工作台-2.2.0-安装向导.exe）字节数与 SHA-256 已与本地实机验收成品及同名 .sha256 核对一致，dist/transcript-lens.exe 与 release/朝夕工作台-2.2.0.exe 逐字节一致；待上传附件并核验公开直链后切换顶层在线更新字段。"
-    }
+    "url": "https://github.com/wuhaotian-door/transcript-lens/releases/download/v2.2.0/zhaoxi-workbench-2.2.0.exe",
+    "size": 168926780,
+    "sha256": "ccf492e645a52a9efa13dd84b053b1c938d8eb228fcbff62611c16466fb37d9d",
+    "notes": "党员发展多支部与组织架构导入、旧版待迁入修复与弹窗加人防覆盖；导师自核积分称号与升级动效；开屏覆盖层与 200ms 纯 QPainter 丝滑切页；随机选人去跳过；GitHub→Gitee 清单回退、显式镜像/分片更新下载与模型下载前置 SHA-256 校验；方案 1A 安装向导主推与绿色免安装便携版。已使用安装向导版或绿色免安装便携版的用户，请退出旧程序后通过新版安装向导覆盖安装或手动替换便携目录；单文件版支持应用内自动更新。"
   }
 }
