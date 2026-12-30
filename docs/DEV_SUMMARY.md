@@ -12,7 +12,7 @@
 > `ACTIVATION_REMOVAL.md`。文末第 20 节有旧引用对照表。
 >
 > 对应版本：**v2.2.0**（`core/version.py` 的 `CURRENT_VERSION`）
-> 最后更新：2026-12-16
+> 最后更新：2026-12-29
 
 ---
 
@@ -55,6 +55,8 @@ v1.9 系列及 2.0.0 历次版本已完成以下主要能力：
 | 2.0.2 验收期迭代（对话回车、悬停零抖动、双边气泡、看板重排、党员发展占位、心理辅导） | `ui/widgets/chat_bubbles.py`、`ui/pages/party_page.py`、`core/psych_counseling.py`、`ui/psych_counseling_dialog.py`（§32.5） |
 | 2.1.0 迭代（个人中心展示名、课表联动摇号、成绩透析排序、加密归档与脱敏汇总导出、工作台重布局） | `core/lottery.py`、`core/full_export.py`、`ui/pages/account_page.py`、`ui/pages/analysis_page.py`、`ui/pages/workbench_page.py`（§32.8） |
 | 2.2.0 迭代（党员发展多支部、组织架构导入、导师自核积分与称号） | `core/party.py`、`core/party_branch_parser.py`、`core/mentor_points.py`、`ui/pages/party_page.py`、`ui/dialogs/party_branch_import_dialog.py`（§32.9） |
+| 2.2.x 阶段 1 开屏与转场覆盖层动画 | `ui/startup_intro.py`、`ui/anim.py`、`ui/materials.py`、`ui/pages/settings_page.py`、`main.py`（§32.10） |
+| 2.2.x 阶段 2 前端体验升级（党建组织树形下拉、摇号过渡动画、导师自测引导与连对庆祝） | `core/party.py`、`ui/pages/party_page.py`、`ui/pages/lottery_page.py`、`ui/mentor_practice_dialog.py`（§32.11） |
 
 ★ **升版本必须补迁移跳**（闸门在 `tests/test_version_migration.py`）：
 程序版本号 `CURRENT_VERSION` 每次递增，都必须在 `core/migrator.py` 的 `_STEPS` 中补齐对应迁移跳，以免已安装用户启动或在线更新时缺少迁移路径。
@@ -510,30 +512,38 @@ minRamGb, defaultCheck, …} ]}`。
 ### 10.2 启动流程
 
 ```
-启动 → splash（0.8s）→ 检查 session token
-   ├─ 有效 → 欢迎页（1.5s 时间问候）→ 主界面
-   └─ 无效 → 登录窗 → 登录成功 → 淡出 → 欢迎页 → 主界面
+启动 → 验证 session token
+   ├─ 有效 → MainWindow + StartupIntro 覆盖层 → 主界面
+   └─ 无效 → LoginWindow + LoginIntro 覆盖层 → 登录成功 → 登录窗淡出 → MainWindow + StartupIntro → 主界面
 ```
 
-问候时段：**05:00-11:59 早上好 / 12:00-17:59 下午好 / 18:00-04:59 晚上好**，
-显示 `"{时段}，{用户名}"`。`HOLD_MS = 1500` 在 `ui/welcome.py`。
-
-> ★ 这 1500ms 是**文档定义值**，不是手感调的。要动先问 AGENTS.md §25c。
+- **覆盖层动画（`ui/startup_intro.py`）**：开屏改由工作台或登录窗之上的覆盖层绘制，底层是已经显示的真实窗口。`StartupIntro` 以侧栏 34×34 品牌图标为唯一落点（`window.intro_anchor is window.brand_icon`），一叶入水、落锤定音、Logo 归位；`LoginIntro` 以晨光由左向右揭开登录表单。
+- **时长与跳过**：`StartupIntro.duration_ms = 4250`、`LoginIntro.duration_ms = 1450`；点击或 Esc / Space / Enter 立即调用 `skip_to_end()`，另有 `duration_ms + 750ms` 兜底定时器。结束或异常都发 `finished` 并 `deleteLater`；绘制异常写 `intro` / `login_intro` 日志并直接收尾，不阻断启动。
+- **外观开关**：`AppearancePrefs.startup_animation`（`ui_state.ini` 的 `appearance/startup_animation`，默认 `True`）。关闭后 `AppFlow.greet_then_main()` 直接显示工作台、`LoginWindow.run()` 跳过 `LoginIntro`；设置页「外观与动效」卡片的「开屏动画（登录页与工作台，点击可跳过）」可即时切换并持久化（`ui/pages/settings_page.py` 的 `_intro_box`），偏好按数据根隔离（`load_appearance_prefs(root)`）。
+- **子页与表单转场**：`ui.anim.reveal_page()` 为同步切换的登录/注册页、智育/奖学金标签与学生详情进出提供 `_PageCover` 柔光幕布（支持点击原点水波 `origin` 与反向 `reverse`），全程零 `QGraphicsOpacityEffect`；主窗切页仍走 `StackSwitcher`。
+- **旧模块保留**：`ui/splash.py` 的 `SplashScreen` 与 `ui/welcome.py` 的 `WelcomeWindow` 保留为独立组件（材质与称号回归仍在用），不在 `AppFlow` 启动链路中。`ui/welcome.py` 的 `HOLD_MS = 1500`、问候时段（**05:00-11:59 早上好 / 12:00-17:59 下午好 / 18:00-04:59 晚上好**）与 `"{时段}，{用户名}"` 文案仍是该独立组件的文档定义值（AGENTS.md §25c）。
 
 ★ **次序有讲究，两步都不许挪到开屏后面**（AGENTS.md §26g）：
 `run_pending_update()` → `run_startup_migration()` → `flow.start()`。
 "先换程序、再迁数据"这个次序是确定的。
 
-Windows 分发版在开屏前检查内置依赖和数据目录。可选 AI 组件在进入主界面后检查，
+Windows 分发版在启动动画前检查内置依赖和数据目录。可选 AI 组件在进入主界面后检查，
 缺项时仅显示一次可关闭的安装提示。用户可随时从模型中心配置本地 AI。
 
 ### 10.3 切页
 
-- `QStackedWidget` + `QPropertyAnimation`；目标 **≤150ms**，现在 ~137ms
-  （2.0.2 晨雾材质与呼吸动效上线后另测一组：Windows 原生 150% DPI、窗口 1268×808、
-  开呼吸、无探针，全页循环中位 ~146–154ms，验收门槛 ≤165ms，见 §32.4。两组测试条件
-  不同，数字不能直接比较）
-- `FADE_OUT_MS = 0` / `FADE_IN_MS = 130`（淡出 180→0 是性能上最划算的一刀）
+- `QStackedWidget` + 纯 `QPainter` 双快照叠化过渡（v2.2.x 阶段 4 起，`ui/anim.py`）：
+  `SWITCH_DURATION_MS = 200`（`OutCubic`，旧页反向位移 ≤4px、新页进入位移 ≤12px，
+  位移与叠化**只绘在 `_PageCover` 覆盖层上**，目标页 `setCurrentIndex` 后保持最终几何原地绘制）；
+  关闭「启用轻呼吸动效」（`not is_breathing_enabled()`）时走极简无位移瞬切。
+  **验收门槛**：① 页面切换准备与首帧快照采集开销 ≤50ms；② 单次切页总耗时（含 200ms 动画）
+  ≤260ms；③ 保留 `LOCK_TIMEOUT_MS = 1500` 看门狗落位与防连点锁，严禁提前解锁规避指标。
+  **冷/热切页实测（任务 #168，2026-12-30）**：150% DPI 离屏、1280×820、空工作台、每轮独立进程；
+  首次冷切模型中心准备 182.2~237.7ms、总耗时 ≤254.0ms；热切与轻量页（返回工作台）准备
+  20.1~75.9ms、总耗时 ≤225.9ms。② 单次切页总耗时 ≤260ms 在全部样本满足；① 准备与首帧快照采集
+  ≤50ms 仅在部分热切/轻量页样本满足，首次冷切模型中心超过门槛（尚未全部达标），需负责人拍板
+  首切口径或另立优化项，完整条件与数据见 §32.12。
+  （2.0.2 时代的 `~137ms` / `≤165ms` 记录见 §32.4，已被阶段 4 的 200ms 视觉时长口径取代，见 §32.12。）
 - 切页锁 + **看门狗 1500ms** 强制作废（`LOCK_TIMEOUT_MS`），
   看门狗必须把页面**落到位**，不是只解锁
 - ★ **切页抖动正解是 `_PageCover` 幕布**，**不给页面挂透明度效果** ——
@@ -2617,7 +2627,7 @@ v1.9.2 发出去之后，现场报回来四个症状。四个都不是"功能没
   - **`AmbientSurfaceFrame` 与便捷工厂**：内置深浅双态 7 种变体（`sidebar`、`masthead`、`login_brand`、`welcome`、`page_hero`、`glass_card`、`ai_banner`）及 `make_page_hero()` / `make_glass_card()`，已全面重构覆盖主窗侧栏/顶栏、登录品牌区、欢迎页、开屏画面以及全部工作台页面（工作台、成绩透析、奖学金测算、成长档案、跨学期侧写、单学期侧写、学生资料、导师自核、模型中心、设置、个人中心、侧写组件）；贴边容器实时同步 `tlMaximized="true"` 取消圆角。
   - **`RevealHighlightFilter` 与 `BreathingIndicator`**：Fluent 风格卡片鼠标微光跟随与低频呼吸状态光点全面接入各工作台玻璃卡片、功能瓷砖、解锁状态、模型状态与 AI 抬头；工作台分布圆环（`ui/widgets/workbench_ring.py`）增加外圈与高亮扇区轻呼吸微光；开屏（`ui/splash.py`）升级为纯 `QPainter` 晨雾双核微光与双色流光进度条（零 emoji）。
   - **`StreamingClarityController` 与 AI 界面改造**：通过 `ExtraSelection` 字符聚焦显影与视口零交互柔白晨雾层实现流式输出「从模糊到清晰」，接入 `ProfileDocument.stream_chunk()`、`GroundedChatDialog`、`ChatDialog`、`SemesterSideProfile` 与 `ProfilePage`；全部 AI 使用界面移除「查看制度」/「查看依据」按钮与直列制度原文逻辑，改为后台静默检索规章并要求模型将学校制度自然融入辅导分析与建议。
-- **外观开关持久化（`ui_state.ini`）**：设置页新增「外观与动效」卡片，支持独立开关「启用晨雾材质与微光高光」与「启用轻呼吸动效」，通过显式 `QSettings(..., IniFormat)` 持久化至 `<数据根>/ui_state.ini`（绝不写注册表），即时全局生效。
+- **外观开关持久化（`ui_state.ini`）**：设置页新增「外观与动效」卡片，支持独立开关「启用晨雾材质与微光高光」与「启用轻呼吸动效」，通过显式 `QSettings(..., IniFormat)` 持久化至 `<数据根>/ui_state.ini`（绝不写注册表），即时全局生效。（v2.2.x 阶段 1 新增第三个开关「开屏动画」，见 §32.10。）
 - **测试判据**：`tests/test_v202_materials.py` 与 `tests/test_inference.py` 覆盖 import 零副作用、`ui_state.ini` 持久化、时钟离屏静止与隐藏/关开关自动停转、7 种材质变体离屏渲染与 `tlMaximized` 圆角同步、真实 `QTest.mouseMove()` 鼠标微光跟随、`StreamingClarityController` 模糊到清晰生命周期、全工作台页面高级材质与呼吸光点覆盖、AI 界面零「查看制度」按钮与结合规章自然作答提示词，以及零 `QGraphicsOpacityEffect` / 零版本号字面量 / 零 Markdown 文案红线。
 - **AI 流式输出的安全行为（任务 #7，`ui/grounded_chat_dialog.py` / `ui/materials.py`）**：
   - 跨片段脱敏：`_GroundedStreamWorker` 改为逐段流式输出后，邮箱、手机号这类号码可能被模型拆到相邻两段里，逐段各自套 `_redact()` 会漏掉。现在用 `_StreamingRedactor` 做尾部缓冲：每段只放行到最后一个「不可能属于敏感串」的字符为止，末尾可能还没写完的字母、数字、`@`、`.`、`+`、括号、短横线和空格先扣在缓冲里，等下一段拼上再判；流结束时 `flush()` 把剩下的整体脱敏。判据：任意切分方式下，各段拼起来的结果都和整段一次 `_redact()` 完全相同。
@@ -2640,6 +2650,7 @@ v1.9.2 发出去之后，现场报回来四个症状。四个都不是"功能没
   - 订阅者过滤：`_is_widget_effectively_visible()` 跳过隐藏页、滚出视口和最小化窗口里的订阅者，这三种情况重绘计数均为 0；`visible_subscriber_count` 可用于实测。同时清理了 `StreamingClarityController` 里误贴的 suspend/resume 死代码。
   - 实测（无探针、开呼吸）：开发自测全页循环 145.84 ms、工作台 ↔ 成长档案 154.09 ms；审查独立复测分别为 153.73 ms 和 150.38 ms，均低于 165 ms 门槛。
   - 回归：`tests/test_v202_materials.py`（切页暂停与恢复、看门狗恢复、`LOCK_TIMEOUT_MS` 常量、隐藏 / 滚出 / 最小化三类过滤）。
+  - ⚠️ 上述 `≤165ms` 门槛与 130ms 幕布仅适用于 2.0.2 时期；v2.2.x 阶段 4 改为 200ms 纯 `QPainter` 双快照叠化（含旧页/新页轻位移），验收门槛同步更新为「准备与首帧快照采集 ≤50ms、单次切页总耗时 ≤260ms、保留 1500ms 看门狗与防连点锁」（群主拍板 `#3689`），见 §10.3 与 §32.12。
 
 ### 32.5 2.0.2 验收期迭代一（A–G 首轮，同版本重新打包）
 
@@ -2967,3 +2978,79 @@ v2.1.0 待发布构建基于提交 `aa01be9`。
 
 - **三方预回填**：`dist/transcript-lens.exe` 与分发用单文件 EXE 逐字节一致，三个产物各自的 `.sha256` 均与实算值吻合；`update/manifest.json` 的 `_candidate` 段已更新为 `2.2.0`（`source_commit` = `294a32e`），`CHANGELOG_v2.2.0.md`、`docs/DEV_SUMMARY.md`、`docs/DISTRIBUTION.md` 与 `release/release_notes_v2.2.0.md` 的字节数与 SHA-256 一致。
 - **发布边界**：v2.2.0 仍处候选发布态，顶层在线更新字段 `version` / `published` / `app` 保持已发布的 2.0.2 不变；公开附件上传并通过直链校验后再更新，并执行打标与双端推送。
+
+---
+
+### 32.10 v2.2.x 阶段 1 开屏与转场覆盖层动画（任务 #129 / #130）
+
+- **新版开屏覆盖层（`ui/startup_intro.py`）**：
+  - `StartupIntro` 挂在 `MainWindow` 上（`host=MainWindow`、`anchor=window.intro_anchor`），以侧栏 34×34 品牌图标为唯一落点，绘制山脊、晨光、飞鸟与落锤水波；`duration_ms = 4250`，落锤 `strike()` 负责震动衰减。
+  - `LoginIntro` 继承同一绘制基类，`duration_ms = 1450`，以晨光由左向右揭开登录/注册表单。
+  - 两者均为普通子控件覆盖层（零 `QGraphicsOpacityEffect`），点击、Esc / Space / Enter 与 `duration_ms + 750ms` 兜底均可跳过；结束或异常发 `finished`、`deleteLater` 并恢复锚点图标，绘制异常写 `intro` / `login_intro` 日志后收尾。
+  - `main.py`：`AppFlow.start()` 先验证 session token，有效则 `greet_then_main()` 直接构建并显示 `MainWindow` 后播放 `StartupIntro`，无效则 `show_login()`；旧的 `_after_splash()` / `_prewarm_main()` / `_after_welcome()` / `_retiring_splash` 链路移除，模块头部启动顺序注释同步为新链路。`CHECK_MODULES` 登记 `ui.startup_intro`（自检共 62 个模块）。`run_bootcheck()` 断言同步为「外观偏好已隔离（开屏动画默认开启）」「有效令牌直接进入工作台动画」「动画结束、主窗可用」「未显示旧版开屏」「开屏覆盖层已清理」「侧栏品牌图标已恢复 34x34」；运行期把 `TL_UI_STATE` 指向临时 `work/ui_state.ini` 以隔离外层偏好，并在 `finally` 还原原环境变量。
+- **外观偏好开关（`ui/materials.py` / `ui/pages/settings_page.py`）**：
+  - `AppearancePrefs` 新增第三项 `startup_animation`，`INTRO_KEY = "appearance/startup_animation"` 持久化到 `<数据根>/ui_state.ini`（默认 `True`）；`set_appearance_prefs(startup_animation=...)` 即时更新全局状态。
+  - 设置页「外观与动效」新增 `_intro_box`「开屏动画（登录页与工作台，点击可跳过）」，切换即 `_save_intro()` 落盘并在状态行提示。
+  - 关闭后 `AppFlow.greet_then_main()` 直接显示工作台、`LoginWindow.run()` 跳过 `LoginIntro`；重新开启后下一次启动生效。
+- **转场与主窗锚点（`ui/anim.py` / `ui/main_window.py` / `ui/login_window.py`）**：
+  - `ui.anim.reveal_page(stack, origin=None, reverse=False)` 导出并复用 `_PageCover` 幕布：登录/注册切换带点击原点水波（420ms），智育/奖学金标签、学生详情进出与返回带方向光带；重复切换立即清理旧幕布并移除事件过滤器，栈缩放时幕布跟随并清理。
+  - `MainWindow.brand_icon`（34×34）同时作为 `intro_anchor`；顶栏不保留独立占位图标，`StartupIntro` 结束后恢复侧栏 34×34 品牌图标。
+- **兼容性回归收口（任务 #130）**：
+  - 定向排查仓库内对 `AppFlow`、`SplashScreen`、`WelcomeWindow`、`AppearancePrefs`、`startup_animation` 的测试引用：旧欢迎页、材质与称号测试继续覆盖独立组件 `WelcomeWindow` / `SplashScreen`，语义无需改动；新增 `tests/test_startup_intro.py` 覆盖落锤曲线、点击/Esc/等待跳过、登录各路由（不勾选记住、记住、过期令牌、关闭动画）、登录/注册与工作台子页柔光幕布、单 Logo 锚点 34×34 与像素尺寸、`reveal_page` 导出与事件过滤器清理、无 `_data_root` 时绘制异常兜底，以及 `CHECK_MODULES` 含 `ui.startup_intro` 与 `_live_startup_intro()` 覆盖层清理探测。
+  - 定向回归（`QT_QPA_PLATFORM=offscreen`，加载 `.deps\v200`）：`tests/test_startup_intro.py`、`tests/test_v202_materials.py`、`tests/test_account_page.py`、`tests/test_startup_robustness.py`、`tests/test_v199_first_run_and_overview.py`、`tests/test_v202_page_polish.py`、`tests/test_mentor_title_ui.py` 共 **70 passed / 0 failed**。
+  - 源码自检：`python main.py --selfcheck` 在临时副本按群主拍板的 #131 命名整改（`branch_activated` → `branch_selected` 等 9 处）后为 `RESULT: ALL OK`（`CHECK_MODULES` 62 个模块含 `ui.startup_intro`；主工作树全树复跑待 #131 落地该整改——该句为阶段 1 收口时点记录，#131 落地后的主工作树全树自检结果见 §32.11）。真实启动检查：`python main.py --bootcheck` → `BOOTCHECK: ALL OK`（自动登录 → 工作台动画 → 主窗可见、不透明、未残留旧版开屏、`StartupIntro` 已清理、侧栏 34×34 品牌图标已恢复；建 app 到主窗可见 5.51s）。另以内容为 `startup_animation=false` 的临时 `ui_state.ini` 预设 `TL_UI_STATE` 复跑 `--bootcheck`，结果仍为 `BOOTCHECK: ALL OK` 且原偏好文件逐字节未变，验证外层偏好隔离生效。
+
+---
+
+### 32.11 v2.2.x 阶段 2 前端体验升级（党建组织树形下拉 / 摇号过渡动画 / 导师自测引导与连对庆祝）
+
+- **党建组织树形下拉（任务 #131，`core/party.py` / `ui/pages/party_page.py`）**：
+  - `core/party.py` 新增 `PartyOrgNode`、`split_org_path()`、`build_party_org_tree()`、`flatten_party_org_tree()`：按 `org_path` 包含关系构建多级党组织树并保持支部输入顺序；同一路径前缀自动合并为同一个上级分组节点，`org_path` 为空的孤立支部直接置顶层，不同上级下的同名支部分别挂载并保留独立 `branch_id`；真实支部的完整路径恰好是另一支部上级前缀时合并为同一节点（兼任上级，既可选又含子节点）；异常情况下同路径不同 `branch_id` 保留两个独立节点避免丢失数据。
+  - `ui/pages/party_page.py` 新增 `PartyOrgComboBox` 与 `_PartyOrgTreeDelegate`：纯 `QPainter` 绘制层级缩进、展开箭头、选中勾与「N 个支部」计数；纯上层分组节点只保留展开/收起、不可选中，真实支部节点（含兼任上级、带子节点的支部）可点击选中并发出 `branch_selected`（信号命名沿用 #131 整改，不再使用 `branch_activated`）；带子节点的节点支持箭头独立折叠/展开，设置当前支部时自动展开祖先路径，重置/登出时清理节点映射与当前选中。
+  - 回归（`tests/test_party_page.py`）：新增组织树层级隔离与兼任上级节点构建、下拉纯分组不可选/兼任上级支部可选/箭头点击展开与折叠断言。
+- **摇号选人纯 QPainter 过渡动画（任务 #143，`ui/pages/lottery_page.py`）**：
+  - 新增 `_compute_roll_frame_state()` 与 `_LotteryRollCanvas`：总时长 1800ms 的纯 `QPainter` 过渡时间轴（0–160ms 入场淡入/纵向展开、160–900ms 线性高速滚动、900–1500ms 以 OutQuart 为主混合减速、1500–1660ms 定格峰值（文字放大与副标题淡入）、1660–1800ms OutBack 回弹落定，1560–1800ms 叠加主色扩散脉冲），不使用 `QGraphicsOpacityEffect` 与硬编码十六进制色值。
+  - 减速定格期间显示候选滚轮，支持点击/按钮跳过；防连点：动画播放中点击抽取不重复发起，`_preview` 与同名学生身份按学号区分；关闭动画（减弱动效偏好）时直接走原落盘抽取路径。
+  - 容错与清理：页面隐藏、子页关闭、登出或锁库时停止定时器并安全释放画布；预览候选失败时保留抽中卡片、唯一落盘记录与「候选预览失败」提示，清空旧候选表与旧人数胶囊并置为「可抽人数待刷新」，刷新恢复后自动清理提示并恢复按钮。
+  - 回归（`tests/test_lottery_page.py`）：新增时间轴自然结束与离屏像素、跳过/防连点/同名身份、隐藏与子页关闭清理/减弱动效、零硬编码色值与闸门合规、待落盘名册日志恢复、预览失败降级等用例。
+- **导师自测测前引导与连对粒子庆祝（任务 #144，`ui/mentor_practice_dialog.py`）**：
+  - 测前倒计时改为三段纯 `QPainter` 淡入淡出引导（`INTRO_STAGE_TEXTS = ("测试要开始了", "准备好了吗？", "开始")`，`INTRO_STAGE_DURATIONS_MS = (1050, 1050, 900)`，共 3000ms）：前两段淡入上移/缩放，末段「开始」爆发回弹并叠加径向光晕、扩散细环与文字微震；按钮为「跳过引导」与「关闭练习」：仅自然结束或点「跳过引导」进入答题页，关闭练习/关闭窗口/锁库不进入答题而走清理退出路径；各路径均只触发一次并安全清理定时器与画布、恢复呼吸时钟。
+  - 答题过程新增连对庆祝：`compute_trailing_correct_streak()` 从 `round["answers"]` 末尾统计连对，`streak_celebration_spec()` 在连对 2 次触发 24 粒 550ms 双侧彩花、连对 3 次及逢 5 倍数触发 48 粒 850ms 彩花+双侧放射烟花；粒子使用 20 槽色板与几何形状，`WA_TransparentForMouseEvents` 不阻塞答题，与页 2 结算 26 粒 1600ms 粒子物理隔离，答错或重开重置连对计数并响应减弱动效。
+  - 回归（`tests/test_mentor_practice_ui.py`）：覆盖三段引导顺序与清理、离屏像素与 150% DPI、减弱动效、连对彩花/烟花触发与重置等断言。
+- **阶段 2 收口验证基线（任务 #145，主工作树，加载 `.deps\v200`）**：
+  - 定向回归（`QT_QPA_PLATFORM=offscreen`）：`tests/test_party_page.py`、`tests/test_lottery_page.py`、`tests/test_mentor_practice_ui.py`、`tests/test_startup_intro.py` 共 **60 passed / 0 failed**。
+  - 源码自检：`python main.py --selfcheck` → `RESULT: ALL OK`（封板四文件 SHA-256 吻合、`docs/` 6 文件白名单通过、`_removed_gate_report` 全绿）。
+  - 真实启动检查：`python main.py --bootcheck` → `BOOTCHECK: ALL OK`（自动登录 → 工作台动画 → 主窗可见且不透明、未显示旧版开屏、`StartupIntro` 已清理、侧栏品牌图标 34×34 已恢复；建 app 到主窗可见 5.28s）。
+
+---
+
+### 32.12 v2.2.x 阶段 4：方案 1A 启动/便携策略、党建界面重塑、丝滑切页与校园网双源更新
+
+阶段 4（路线「阶段 4 · 党建界面重塑、丝滑切页动效、校园网双源更新与启动优化」）覆盖任务 #163–#170，版本仍为 `2.2.0`，不新增 `docs/` 白名单外文件。
+
+- **方案 1A 启动与分发策略（任务 #168，`build_exe.ps1` / `docs/DISTRIBUTION.md`）**：
+  - `-Target release` 产出三份产物：① 单文件便携版（onefile + asInvoker，解包到 `%LOCALAPPDATA%\SGMS_RunCache`）；② 安装版目录载荷（`dist\installed\transcript-lens\`，onedir + `--uac-admin`，内嵌 `requireAdministrator` 清单，供 Inno Setup 安装到 `{autopf}\朝夕工作台`）；③ 新增绿色免安装便携目录（`dist\portable\transcript-lens\`，`--onedir --windowed` + asInvoker，零临时目录解包），压成 `dist\portable\朝夕工作台-<版本>-便携版.zip` 并复制到 `release\`，同步生成同名 `.sha256`，重新构建时清理旧版便携包。
+  - 三份产物分别用 PE `RT_MANIFEST` 资源校验清单级别（单文件与绿色便携目录 `asInvoker`，安装版目录 `requireAdministrator`）；绿色便携目录同样跑 `--selfcheck`/`--bootcheck`，ZIP 内容校验必须包含主程序 `transcript-lens.exe` 与 `_internal` 依赖目录。`build_exe.ps1` 保持 UTF-8 BOM，PowerShell 5.1 解析 0 错误。
+  - 分发口径（`docs/DISTRIBUTION.md`）：**日常使用主推安装向导版**（onedir 零临时目录解包 + 默认管理员启动）；单文件便携版的解包目录由 `build_exe.ps1` 的 `--runtime-tmpdir`（默认 `%LOCALAPPDATA%\SGMS_RunCache`）固定，**与单文件 EXE 存放的盘符/目录无关**，把 EXE 移到非系统盘不会改变解包位置；若该解包目录被安全软件/临时目录策略拦截（`Could not create temporary directory!`），应改用安装向导版或绿色免安装便携版。绿色免安装便携版为 onedir（含 `_internal`），会被 `core.update_apply.is_installed_build()` 判为安装版目录、应用内更新拒绝单文件原地替换并提示安装向导；其升级方式为手动下载并核对新版 `朝夕工作台-<版本>-便携版.zip` 后退出旧进程、解压替换（步骤见 `docs/DISTRIBUTION.md`）。
+- **党建旧版待迁入与界面重塑（任务 #164 / #165 / #170，`core/party.py` / `ui/pages/party_page.py` / `ui/dialogs/party_branch_import_dialog.py`）**：
+  - 旧版待迁入口径统一：新增 `LegacyPartyRecord`、`legacy_pending_records()` 与 `PartyWorkspace.legacy_records`，`load_party_workspace`、页面横幅与导入弹窗共用同一真源；缺少学号（`name:` 键）记录保留并标记 `missing_sid`，不再出现“提示 N 条但点开空无一物”。
+  - 界面移除「全部名册」，改为底部/空阶段「新增成员」入口与 `PartyAddMembersDialog`（在册学生搜索、班级筛选、跨筛选保选、单选/多选、目标阶段、现有支部状态提示与学年度/确立日期校验），提交后刷新名册与阶段计数。
+  - 批量写入锁内原子防覆盖（#170）：`core/party.py` 新增并导出 `PartyMemberConflictError(ValueError)`（携带 `conflict_student_ids` / `existing_student_ids` / `archived_student_ids` / `branch_id`），`set_party_stage_bulk()` 新增默认 `False` 的 `reject_existing`、`require_active` 关键字参数；在 `ROSTER_WRITE_LOCK` 临界区内、落盘与审计之前完成非归档与当前支部防覆盖复核，任一冲突整批零落盘；旧主档路径（`branch_id=None`）传参数显式抛 `ValueError`。
+  - 旧版横幅与页 0 空态统一按 `migratable_count > 0` 显隐：仅剩缺学号记录时彻底隐藏待迁入横幅并恢复常规空态；手动打开导入弹窗仍可在明细表查看缺学号条目及原因。
+- **丝滑纯 `QPainter` 切页过渡（任务 #166，`ui/anim.py` / `ui/main_window.py`）**：
+  - `StackSwitcher` 改为 **200ms `OutCubic` 双快照叠化 + 轻微方向位移**（旧页反向位移 ≤4px、新页进入位移 ≤12px，`SWITCH_DURATION_MS = 200` / `SWITCH_OLD_SHIFT_PX = 4.0` / `SWITCH_NEW_SHIFT_PX = 12.0`），叠化与位移只绘在 `_PageCover` 覆盖层上，目标页 `setCurrentIndex` 后保持最终几何原地绘制，零 `QGraphicsOpacityEffect`、零真实页面几何位移；每次切页绑定唯一请求标识（token），过期回调与快照被拒绝清理；关闭「启用轻呼吸动效」（`not is_breathing_enabled()`）时走无位移瞬切。
+  - **验收门槛（群主拍板 `#3689`）**：① 页面切换准备与首帧快照采集 ≤50ms；② 单次切页总耗时 ≤260ms（含 200ms 动画）；③ 保留 `LOCK_TIMEOUT_MS = 1500` 看门狗落位与防连点锁，严禁提前解锁规避指标。同步修订 §10.3 / §32.4，旧 ≤165ms 口径作废。
+  - **时延门槛冷/热切页取证（任务 #168 复审补充）**：取证条件为 150% DPI 离屏（`QT_QPA_PLATFORM=offscreen`、`QT_SCALE_FACTOR=1.5`）、1280×820 逻辑窗口、空工作台（无成绩/档案数据）、每轮独立进程；冷切 = 主窗可见后首次进入模型中心（页 6），热切 = 返回工作台（页 0）后再次进入模型中心。指标取 `StackSwitcher.last_prepare_ms`（受理点击 → 双快照采集完成）与 `last_transition_ms`（受理点击 → 200ms 动画落定）。本机两轮实测（准备/总耗时）：第 1 轮冷切模型中心 237.7/254.0ms、返回工作台 23.4/211.1ms、热切模型中心 75.9/209.6ms；第 2 轮冷切模型中心 203.5/233.9ms、返回工作台 20.1/212.0ms、热切模型中心 32.1/212.1ms。独立审查同条件两轮抽测：冷切模型中心准备 182.2ms、热切准备 44.8ms，所有样本总耗时 ≤224.3ms。结论：② 单次切页总耗时 ≤260ms 在全部样本满足（最大 254.0ms）；① 准备与首帧快照采集 ≤50ms 仅在已预热的轻量页/部分热切样本满足（返回工作台 20.1~23.4ms、审查热切 44.8ms），模型中心首次冷切 182.2~237.7ms 且本机第 1 轮热切也出现 75.9ms，均超过 50ms 门槛，**尚未达标**；需负责人决定是否将 ≤50ms 限定到热切/轻量页，或另立模型中心首次构建优化项。现有 `tests/test_startup_intro.py` 的 200/250/120ms 与 450ms 断言只作防超时看门，不构成 ≤50ms / ≤260ms 门槛取证。
+- **选人去跳过与导师自测升级动效（任务 #167，`ui/pages/lottery_page.py` / `ui/mentor_practice_dialog.py`）**：
+  - 选人页彻底移除「跳过动画」按钮、底部占位、左键跳过与 `Esc`/`Space`/`Return`/`Enter` 主动跳过快捷键；保留 1800ms 5 阶段纯 `QPainter` 滚动定格、动画期防连点、减弱动效直接落位，以及隐藏/切子页/登出/关闭窗口的内部强制收尾。
+  - 导师自测：测前倒计时为 3000ms 四拍递增（3/2/1/开始，700/700/700/900ms，基准字号 48/64/82/96px，弹性缩放与递进光环）；连对升级为 2 连彩花（24 粒/550ms）、3 连烟花（48 粒/850ms）、5 连及倍数烟花+金色光波+连击徽标；结算为四档互斥（`first_max` 1800ms > `level_up` 1400ms > `perfect` 900ms > `normal` 650ms），首次满级/晋级有专属庆典，已满级重打不重播首满庆典；保留测前「跳过引导」按钮；全程零 emoji、零硬编码十六进制色值、零 `QGraphicsOpacityEffect`。
+- **校园网双源更新与模型下载容错（任务 #164 / #169，`core/updater.py` / `core/ai/model_downloader.py` / `ui/model_center_dialog.py` / `update/manifest.json`）**：
+  - 更新检查与下载顺序按负责人拍板为 **GitHub 首选、Gitee 备用自动回退**：短超时内 GitHub 不可达时自动无感回退读取 Gitee 清单及镜像/分片；`check_latest_version` / `check_for_update` 对外行为保持兼容。
+  - 清单支持多镜像 URL（`urls`/`mirrors`）与 Gitee 100MB 分片（`parts`）自动切换、有限次断流/瞬时错误重试，全程只写 `.part` 并验 SHA-256 后原子替换，失败不损坏已有文件；报错文案区分主/备源失败原因；成功落位只清理下载器自建的 `.part` / `.part.src` 记录，保留相邻无关文件；恢复断点前校验来源记录，归属不明从零开始。
+  - `core/ai/model_downloader.py` 严守零 HTTP import（复用 `core.updater`），模型多镜像回退与容错；模型中心把模型声明的 `expected_sha256` 与完整多源传入 `download_exe`，坏镜像在 `.part` 阶段即被拦截并自动切换备用镜像，已有模型与安装账本受保护。
+- **阶段 4 收口验证（任务 #168）**：
+  - 定向回归（`QT_QPA_PLATFORM=offscreen`，加载 `.deps\v200`）：党建核心+界面、更新/清单/模型下载、切页动画、选人、导师自测共 21 份测试分两批运行，**547 passed / 0 failed**。后端/网络/党建核心 14 份 425 项（`tests/test_party.py`、`test_party_branches.py`、`test_party_legacy_pending.py`、`test_party_lifecycle.py`、`test_party_export.py`、`test_party_branch_parser.py`、`test_update_install.py`、`test_manifest.py`、`test_updater_mirrors.py`、`test_updater_parts.py`、`test_update_tls.py`、`test_model_downloader_mirrors.py`、`test_model_center_enhanced.py`、`test_model_registry.py`）；界面/动效/选人/导师自测 7 份 122 项（`tests/test_party_page.py`、`test_v220_party_import_dialog.py`、`test_v220_party_widgets.py`、`test_startup_intro.py`、`test_v202_materials.py`、`test_lottery_page.py`、`test_mentor_practice_ui.py`）。
+  - 源码自检：`python main.py --selfcheck` → `RESULT: ALL OK`（`_docs_gate_report` 6 文件白名单通过）；真实启动检查：`python main.py --bootcheck` → `BOOTCHECK: ALL OK`（自动登录 → 主窗可见且不透明、未显示旧版开屏、`StartupIntro` 已清理、侧栏品牌图标 34×34 已恢复）。
+  - 本次未重新执行完整 release 打包（按任务约束不覆盖 `release\` 正式产物）；`build_exe.ps1` 通过 PowerShell 5.1 语法解析 0 错误与 UTF-8 BOM 校验，绿色便携版 ZIP 压缩与内容校验逻辑用临时目录探针验证通过，正式构建由后续打包流程执行。
+  - 阶段 4 时延门槛取证补记：冷/热切页实测条件、两轮样本与适用边界已写入本节「时延门槛冷/热切页取证」；结论为总耗时 ≤260ms 全部样本满足、准备 ≤50ms 仅部分热切/轻量页满足，模型中心首次冷切 182.2~237.7ms 尚未达标，留待负责人拍板口径或另立优化任务。
+  - 复审修复后复跑（2026-12-30）：`tests/test_update_install.py` **22 passed / 0 failed**；`python main.py --selfcheck` → `RESULT: ALL OK`（`docs/` 白名单 6 文件、无死链接）；`python main.py --bootcheck` → `BOOTCHECK: ALL OK`；`build_exe.ps1` 保留 UTF-8 BOM 且 PowerShell 5.1 解析 0 错误。

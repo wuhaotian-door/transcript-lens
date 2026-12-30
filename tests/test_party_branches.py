@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import pytest
 
 from core import crypto_store
+from core import party as party_module
 from core.crypto_store import CryptoStore, StoreCorruptError
 from core.database import STUDENTS_FILE, StudentStore
 from core.party import (
@@ -15,6 +16,7 @@ from core.party import (
     PartyBranchMigrationResult,
     PartyBranchNotFoundError,
     PartyLegacyReadOnlyError,
+    PartyMemberConflictError,
     PartyMembership,
     clear_party_stage,
     clear_party_stage_bulk,
@@ -632,3 +634,152 @@ def test_legacy_writes_rejected_during_partial_migration_while_resume_works(rost
         ("10001", "团员"),
         ("10009", "入党积极分子"),
     ]
+
+
+def test_bulk_reject_existing_rejects_whole_batch_and_keeps_original_member(roster, monkeypatch):
+    store = roster.store
+    first, _ = _two_branches(store)
+    set_party_stage(store, USER, "10001", "中共党员", "原备注", year="2024-2025", branch_id=first)
+    path = user_file(store, USER, PARTY_BRANCHES_FILE)
+    before = path.read_bytes()
+    audited = []
+    monkeypatch.setattr(party_module, "_audit", lambda *args, **kwargs: audited.append(args))
+
+    with pytest.raises(PartyMemberConflictError) as caught:
+        set_party_stage_bulk(
+            store, USER, ["sid:10001", "10002"], "团员", note="新备注", branch_id=first,
+            reject_existing=True,
+        )
+
+    error = caught.value
+    assert isinstance(error, ValueError)
+    assert error.conflict_student_ids == ("10001",)
+    assert error.existing_student_ids == ("10001",)
+    assert error.archived_student_ids == ()
+    assert error.branch_id == first
+    assert "已在当前支部" in str(error) and "10001" in str(error)
+    assert audited == []
+    assert path.read_bytes() == before, "冲突时整批零落盘，同批未冲突学生也不写入"
+    payload = _payload(store)
+    assert payload["members"][first]["sid:10001"]["stage"] == "中共党员"
+    assert payload["members"][first]["sid:10001"]["note"] == "原备注"
+    assert payload["members"][first]["sid:10001"]["year"] == "2024-2025"
+    assert "sid:10002" not in payload["members"][first]
+
+
+def test_bulk_require_active_rejects_archived_target_atomically(roster, monkeypatch):
+    store = roster.store
+    first, _ = _two_branches(store)
+    set_party_stage(store, USER, "10001", "团员", "在册原备注", branch_id=first)
+    roster.update("10003", archived=True)
+    path = user_file(store, USER, PARTY_BRANCHES_FILE)
+    before = path.read_bytes()
+    audited = []
+    monkeypatch.setattr(party_module, "_audit", lambda *args, **kwargs: audited.append(args))
+
+    with pytest.raises(PartyMemberConflictError) as caught:
+        set_party_stage_bulk(
+            store, USER, ["10001", "10003"], "发展对象", note="覆盖备注", branch_id=first,
+            require_active=True,
+        )
+
+    error = caught.value
+    assert error.conflict_student_ids == ("10003",)
+    assert error.existing_student_ids == ()
+    assert error.archived_student_ids == ("10003",)
+    assert error.branch_id == first
+    assert "已归档" in str(error) and "10003" in str(error)
+    assert audited == []
+    assert path.read_bytes() == before, "归档冲突时整批零落盘"
+    payload = _payload(store)
+    assert (payload["members"][first]["sid:10001"]["stage"], payload["members"][first]["sid:10001"]["note"]) == (
+        "团员", "在册原备注",
+    )
+    assert "sid:10003" not in payload["members"][first]
+
+
+def test_bulk_conflict_error_dedups_and_reports_existing_and_archived(roster):
+    store = roster.store
+    first, _ = _two_branches(store)
+    set_party_stage(store, USER, "10001", "团员", "原备注", branch_id=first)
+    set_party_stage(store, USER, "10003", "入党积极分子", "归档原备注", branch_id=first)
+    roster.update("10003", archived=True)
+    path = user_file(store, USER, PARTY_BRANCHES_FILE)
+    before = path.read_bytes()
+
+    with pytest.raises(PartyMemberConflictError) as caught:
+        set_party_stage_bulk(
+            store, USER, ["sid:10001", "10001", "10003", "sid:10003"], "中共党员",
+            branch_id=first, reject_existing=True, require_active=True,
+        )
+
+    error = caught.value
+    assert error.conflict_student_ids == ("10001", "10003")
+    assert error.existing_student_ids == ("10001", "10003")
+    assert error.archived_student_ids == ("10003",)
+    assert "已在当前支部" in str(error) and "已归档" in str(error)
+    assert path.read_bytes() == before
+
+
+def test_bulk_conflict_guards_are_scoped_to_target_branch_and_defaults_keep_overwrite(roster):
+    store = roster.store
+    first, second = _two_branches(store)
+    set_party_stage(store, USER, "10001", "团员", "第一支部备注", branch_id=first)
+    roster.update("10003", archived=True)
+
+    # 学生在其他支部已有身份，不妨碍加入当前支部
+    joined = set_party_stage_bulk(
+        store, USER, ["10001"], "预备党员", note="第二支部备注", branch_id=second,
+        reject_existing=True, require_active=True,
+    )
+    assert (joined[0].student_id, joined[0].stage, joined[0].note) == ("10001", "预备党员", "第二支部备注")
+    assert load_party_roster(store, USER, branch_id=first)[0].stage == "团员"
+
+    # 默认参数保持原有覆盖语义（已有成员与归档学生均按原行为更新）
+    overwritten = set_party_stage_bulk(store, USER, ["10001"], "发展对象", note="覆盖备注", branch_id=first)
+    assert (overwritten[0].stage, overwritten[0].note) == ("发展对象", "覆盖备注")
+    archived_write = set_party_stage_bulk(store, USER, ["10003"], "中共党员", branch_id=first)
+    assert (archived_write[0].student_id, archived_write[0].stage) == ("10003", "中共党员")
+    assert _payload(store)["members"][first]["sid:10003"]["stage"] == "中共党员"
+
+
+def test_bulk_conflict_guards_reject_legacy_master_path(roster):
+    store = roster.store
+    students_path = user_file(store, USER, STUDENTS_FILE)
+    before = students_path.read_bytes()
+    for call in (
+        lambda: set_party_stage_bulk(store, USER, ["10001"], "团员", reject_existing=True),
+        lambda: set_party_stage_bulk(store, USER, ["10001"], "团员", require_active=True),
+    ):
+        with pytest.raises(ValueError, match="branch_id"):
+            call()
+    assert students_path.read_bytes() == before
+    assert roster.get("10001")["party_stage"] == ""
+
+
+def test_bulk_reject_existing_serializes_concurrent_writers(roster):
+    store = roster.store
+    first, _ = _two_branches(store)
+
+    def _claim(stage):
+        return set_party_stage_bulk(
+            store, USER, ["10001"], stage, note=f"{stage}备注", branch_id=first,
+            reject_existing=True, require_active=True,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(_claim, "团员"), pool.submit(_claim, "预备党员")]
+        won, conflicts = [], []
+        for future in futures:
+            try:
+                won.append(future.result())
+            except PartyMemberConflictError as exc:
+                conflicts.append(exc)
+
+    assert len(won) == 1 and len(conflicts) == 1
+    assert conflicts[0].conflict_student_ids == ("10001",)
+    winner = won[0][0]
+    assert [(m.student_id, m.stage, m.note) for m in load_party_roster(store, USER, branch_id=first)] == [
+        ("10001", winner.stage, winner.note),
+    ]
+    assert len(_payload(store)["members"][first]) == 1

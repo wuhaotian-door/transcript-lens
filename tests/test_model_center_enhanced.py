@@ -37,7 +37,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import http.server
+import json
 import os
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator
@@ -58,6 +63,8 @@ from PySide6.QtWidgets import (  # noqa: E402
 
 from core.ai import model_registry as mr  # noqa: E402
 from core import system_info  # noqa: E402
+from core import updater as U  # noqa: E402
+from core.ai.model_downloader import MIN_MODEL_BYTES  # noqa: E402
 from core.ai.model_registry import (  # noqa: E402
     LOAD_COLORS,
     LOAD_EASY,
@@ -1019,3 +1026,532 @@ def test_对话框可以真的建起来(center: Any) -> None:
     assert center.windowTitle() == mcd.DIALOG_TITLE
     assert center._scroll is not None
     assert center._grid is not None
+
+
+# ---------------------------------------------------------------------------
+# 前置 SHA-256 校验与镜像自动切源回归（#169）
+# ---------------------------------------------------------------------------
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+@contextlib.contextmanager
+def _serve_model_mirrors(
+    routes: dict[str, bytes],
+    *,
+    on_request: Any = None,
+    support_range: bool = False,
+) -> Iterator[tuple[str, list[tuple[str, str]]]]:
+    hits: list[tuple[str, str]] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            range_header = self.headers.get("Range", "")
+            hits.append((self.path, range_header))
+            if on_request is not None:
+                on_request(self.path, range_header, self)
+            body = routes.get(self.path)
+            if body is None:
+                self.send_error(404)
+                return
+            if support_range and range_header.startswith("bytes="):
+                raw_start = range_header.split("=", 1)[1].split("-", 1)[0]
+                offset = int(raw_start or 0)
+                if offset >= len(body):
+                    self.send_error(416)
+                    return
+                slice_bytes = body[offset:]
+                self.send_response(206)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(slice_bytes)))
+                self.send_header(
+                    "Content-Range",
+                    f"bytes {offset}-{len(body) - 1}/{len(body)}",
+                )
+                self.end_headers()
+                self.wfile.write(slice_bytes)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: object) -> None:
+            return
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_port}", hits
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+def _run_download_and_wait(
+    center: Any,
+    app: QApplication,
+    _monkeypatch: pytest.MonkeyPatch,
+    *,
+    max_ms: int = 8000,
+) -> None:
+    finished: list[bool] = []
+    real_finish = center._finish
+
+    def _spy_finish() -> None:
+        try:
+            real_finish()
+        finally:
+            finished.append(True)
+
+    center._finish = _spy_finish
+    try:
+        center._on_download()
+        waited = 0
+        while not finished and waited < max_ms:
+            app.processEvents()
+            QTest.qWait(10)
+            waited += 10
+        app.processEvents()
+    finally:
+        center._finish = real_finish
+    assert finished, "模型下载后台任务一直未结束"
+
+
+def test_首镜像哈希不匹配时拦截part并切换备用镜像成功(
+    center: Any,
+    app: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    good_body = b"GGUF" + bytes((i * 17 + 3) % 251 for i in range(MIN_MODEL_BYTES + 256))
+    bad_body = b"BAD!" + b"\x55" * (len(good_body) - 4)
+    good_sha = _sha256_hex(good_body)
+    old_existing = b"EXISTING-OLD-MODEL-KEEP-INTACT"
+
+    model_id = "m-switch"
+    target = center._tl_models_dir / model_id / "model.gguf"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(old_existing)
+    mr.record_installed(
+        model_id,
+        sha256="b" * 64,
+        size=len(old_existing),
+        file="model.gguf",
+        dest_dir=center._tl_models_dir,
+    )
+
+    observed_before_backup: list[tuple[bytes | None, list[str]]] = []
+    download_calls: list[tuple[Any, str]] = []
+    verify_notes: list[str] = []
+    status_history: list[str] = []
+    real_download_exe = U.download_exe
+    real_verify = mcd._verify
+    real_set_text = center._status.setText
+
+    def _spy_download_exe(url: Any, dest: Path, *args: Any, **kwargs: Any) -> Path:
+        download_calls.append((url, kwargs.get("expected_sha256", "")))
+        return real_download_exe(url, dest, *args, **kwargs)
+
+    def _spy_verify(model: RemoteModel, path: Path) -> dict[str, Any]:
+        info = real_verify(model, path)
+        verify_notes.append(str(info.get("note", "")))
+        return info
+
+    def _spy_set_text(text: str) -> None:
+        status_history.append(text)
+        real_set_text(text)
+
+    monkeypatch.setattr(mcd, "download_exe", _spy_download_exe)
+    monkeypatch.setattr(mcd, "_verify", _spy_verify)
+    monkeypatch.setattr(center._status, "setText", _spy_set_text)
+    _MessageSpy(monkeypatch, answer=QMessageBox.StandardButton.Yes)
+
+    def _inspect_when_backup_hit(path: str, _range: str, _handler: Any) -> None:
+        if path == "/good/model.gguf":
+            content = target.read_bytes() if target.exists() else None
+            parts = [p.name for p in target.parent.glob("*.part*")]
+            observed_before_backup.append((content, parts))
+
+    with _serve_model_mirrors(
+        {"/bad/model.gguf": bad_body, "/good/model.gguf": good_body},
+        on_request=_inspect_when_backup_hit,
+    ) as (base, hits):
+        models, warnings = parse_model_list(
+            {
+                "schema": 1,
+                "models": [
+                    {
+                        "id": model_id,
+                        "label": "切换测试模型",
+                        "group": "推荐",
+                        "file": "model.gguf",
+                        "url": f"{base}/bad/model.gguf",
+                        "mirrors": [f"{base}/good/model.gguf"],
+                        "size": len(good_body),
+                        "sha256": good_sha,
+                        "minRamGb": 2,
+                    }
+                ],
+            }
+        )
+        assert warnings == []
+        _install(center, models)
+        card = _card(center, model_id)
+        assert card.choice.state == mr.STATE_OUTDATED
+        if not card.selected:
+            QTest.mouseClick(card, Qt.MouseButton.LeftButton)
+            app.processEvents()
+        assert card.selected is True
+
+        _run_download_and_wait(center, app, monkeypatch)
+
+    assert download_calls and download_calls[0][1] == good_sha
+    assert [p for p, _ in hits] == ["/bad/model.gguf", "/good/model.gguf"]
+    # 首镜像坏文件内容绝不可写入最终路径覆写已有文件，且坏 .part 已被立即丢弃
+    assert observed_before_backup == [(old_existing, [])]
+    assert target.read_bytes() == good_body
+    assert not list(target.parent.glob("*.part*"))
+    assert center._downloaded == [model_id]
+    assert center._failures == []
+    assert verify_notes and "SHA256 校验通过" in verify_notes[0]
+    assert any("装好了：SHA256 校验通过" in text for text in status_history)
+    assert center._status.text() == "成功 1 个 / 跳过 0 个 / 失败 0 个"
+    installed = mr.load_installed(center._tl_models_dir)
+    assert installed[model_id]["sha256"] == good_sha
+    assert installed[model_id]["size"] == len(good_body)
+    assert _card(center, model_id).badge.isVisibleTo(_card(center, model_id)) is True
+
+
+def test_全新下载首镜像哈希不匹配时不落最终路径并切源成功(
+    center: Any,
+    app: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    good_body = b"GGUF" + bytes((i * 19 + 7) % 251 for i in range(MIN_MODEL_BYTES + 256))
+    bad_body = b"BAD!" + b"\x33" * (len(good_body) - 4)
+    good_sha = _sha256_hex(good_body)
+    model_id = "m-fresh"
+    target = center._tl_models_dir / model_id / "fresh.gguf"
+    assert not target.exists()
+
+    existed_before_backup: list[bool] = []
+    _MessageSpy(monkeypatch, answer=QMessageBox.StandardButton.Yes)
+
+    def _inspect(path: str, _range: str, _handler: Any) -> None:
+        if path == "/good/fresh.gguf":
+            existed_before_backup.append(target.exists())
+
+    with _serve_model_mirrors(
+        {"/bad/fresh.gguf": bad_body, "/good/fresh.gguf": good_body},
+        on_request=_inspect,
+    ) as (base, hits):
+        models, warnings = parse_model_list(
+            {
+                "schema": 1,
+                "models": [
+                    {
+                        "id": model_id,
+                        "label": "全新下载模型",
+                        "group": "推荐",
+                        "file": "fresh.gguf",
+                        "url": f"{base}/bad/fresh.gguf",
+                        "urls": [f"{base}/good/fresh.gguf"],
+                        "size": len(good_body),
+                        "sha256": good_sha,
+                        "minRamGb": 2,
+                    }
+                ],
+            }
+        )
+        assert warnings == []
+        _install(center, models)
+        _run_download_and_wait(center, app, monkeypatch)
+
+    assert [p for p, _ in hits] == ["/bad/fresh.gguf", "/good/fresh.gguf"]
+    assert existed_before_backup == [False]
+    assert target.read_bytes() == good_body
+    assert center._downloaded == [model_id]
+    assert center._failures == []
+
+
+def test_全部镜像哈希均不匹配时保留已有文件且不更新账本(
+    center: Any,
+    app: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    good_body = b"GGUF" + b"\x11" * (MIN_MODEL_BYTES + 256)
+    bad_body_1 = b"BAD1" + b"\x22" * (len(good_body) - 4)
+    bad_body_2 = b"BAD2" + b"\x44" * (len(good_body) - 4)
+    good_sha = _sha256_hex(good_body)
+    old_existing = b"PRECIOUS-EXISTING-MODEL"
+    old_sha = "c" * 64
+
+    model_id = "m-all-bad"
+    target = center._tl_models_dir / model_id / "keep.gguf"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(old_existing)
+    mr.record_installed(
+        model_id,
+        sha256=old_sha,
+        size=len(old_existing),
+        file="keep.gguf",
+        dest_dir=center._tl_models_dir,
+    )
+
+    monkeypatch.setattr(U, "DEFAULT_RETRY_DELAY", 0.0)
+    _MessageSpy(monkeypatch, answer=QMessageBox.StandardButton.Yes)
+
+    with _serve_model_mirrors(
+        {"/bad1/keep.gguf": bad_body_1, "/bad2/keep.gguf": bad_body_2}
+    ) as (base, hits):
+        models, _ = parse_model_list(
+            {
+                "schema": 1,
+                "models": [
+                    {
+                        "id": model_id,
+                        "label": "全坏镜像模型",
+                        "group": "推荐",
+                        "file": "keep.gguf",
+                        "url": f"{base}/bad1/keep.gguf",
+                        "mirrors": [f"{base}/bad2/keep.gguf"],
+                        "size": len(good_body),
+                        "sha256": good_sha,
+                        "minRamGb": 2,
+                    }
+                ],
+            }
+        )
+        _install(center, models)
+        card = _card(center, model_id)
+        if not card.selected:
+            QTest.mouseClick(card, Qt.MouseButton.LeftButton)
+            app.processEvents()
+        _run_download_and_wait(center, app, monkeypatch)
+
+    assert len(hits) == mcd.MAX_ATTEMPTS * 2
+    assert target.read_bytes() == old_existing
+    assert not list(target.parent.glob("*.part*"))
+    assert center._downloaded == []
+    assert len(center._failures) == 1
+    assert "SHA256" in center._failures[0][1]
+    assert mr.load_installed(center._tl_models_dir)[model_id]["sha256"] == old_sha
+    assert "下载失败" in _card(center, model_id).status_label.text()
+    assert _card(center, model_id).copy_btn.isVisibleTo(_card(center, model_id)) is True
+
+
+def test_手写RemoteModel备用镜像也会传入多源并自动切源(
+    center: Any,
+    app: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    good_body = b"GGUF" + bytes((i * 23 + 11) % 251 for i in range(MIN_MODEL_BYTES + 256))
+    bad_body = b"BAD!" + b"\x77" * (len(good_body) - 4)
+    good_sha = _sha256_hex(good_body)
+    model_id = "m-manual"
+    target = center._tl_models_dir / model_id / "manual.gguf"
+    _MessageSpy(monkeypatch, answer=QMessageBox.StandardButton.Yes)
+
+    with _serve_model_mirrors(
+        {"/bad/manual.gguf": bad_body, "/good/manual.gguf": good_body}
+    ) as (base, hits):
+        manual_model = RemoteModel(
+            id=model_id,
+            label="手写模型",
+            group="推荐",
+            file="manual.gguf",
+            url=f"{base}/bad/manual.gguf",
+            urls=(f"{base}/good/manual.gguf",),
+            size=len(good_body),
+            sha256=good_sha,
+            min_ram_gb=2.0,
+        )
+        _install(center, [manual_model])
+        _run_download_and_wait(center, app, monkeypatch)
+
+    assert [p for p, _ in hits] == ["/bad/manual.gguf", "/good/manual.gguf"]
+    assert target.read_bytes() == good_body
+    assert center._downloaded == [model_id]
+
+
+def test_无sha256模型传入空预期哈希并保留大小校验(
+    center: Any,
+    app: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    good_body = b"GGUF" + b"\x12" * (MIN_MODEL_BYTES + 128)
+    model_id = "m-nosha"
+    target = center._tl_models_dir / model_id / "nosha.gguf"
+    seen_sha: list[str] = []
+    verify_notes: list[str] = []
+    real_download_exe = U.download_exe
+    real_verify = mcd._verify
+
+    def _spy(url: Any, dest: Path, *args: Any, **kwargs: Any) -> Path:
+        seen_sha.append(kwargs.get("expected_sha256", "<missing>"))
+        return real_download_exe(url, dest, *args, **kwargs)
+
+    def _spy_verify(model: RemoteModel, path: Path) -> dict[str, Any]:
+        info = real_verify(model, path)
+        verify_notes.append(str(info.get("note", "")))
+        return info
+
+    monkeypatch.setattr(mcd, "download_exe", _spy)
+    monkeypatch.setattr(mcd, "_verify", _spy_verify)
+    _MessageSpy(monkeypatch, answer=QMessageBox.StandardButton.Yes)
+
+    with _serve_model_mirrors({"/nosha.gguf": good_body}) as (base, _hits):
+        model = _model(
+            model_id,
+            file="nosha.gguf",
+            url=f"{base}/nosha.gguf",
+            size=len(good_body),
+            sha256="",
+            min_ram_gb=2.0,
+        )
+        _install(center, [model])
+        _run_download_and_wait(center, app, monkeypatch)
+
+    assert seen_sha == [""]
+    assert target.read_bytes() == good_body
+    assert verify_notes == ["这一条没有 SHA256，只校验了大小"]
+    assert center._status.text() == "成功 1 个 / 跳过 0 个 / 失败 0 个"
+
+
+def test_取消下载保留带哈希来源记录的断点并在下次续传完成(
+    center: Any,
+    app: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    good_body = b"GGUF" + bytes((i * 29 + 1) % 251 for i in range(MIN_MODEL_BYTES + 256))
+    good_sha = _sha256_hex(good_body)
+    old_existing = b"KEEP-UNTIL-COMPLETE"
+    model_id = "m-cancel-resume"
+    target = center._tl_models_dir / model_id / "resume.gguf"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(old_existing)
+    mr.record_installed(
+        model_id,
+        sha256="d" * 64,
+        size=len(old_existing),
+        file="resume.gguf",
+        dest_dir=center._tl_models_dir,
+    )
+
+    first_chunk = 256 * 1024
+    cancel_triggered = threading.Event()
+    server_hits: list[tuple[str, str]] = []
+
+    class _RangeCancelHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            range_header = self.headers.get("Range", "")
+            server_hits.append((self.path, range_header))
+            if not range_header:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(good_body)))
+                self.end_headers()
+                self.wfile.write(good_body[:first_chunk])
+                self.wfile.flush()
+                # 等待主线程处理完第一块进度并把 center._cancel 置为 True 后，
+                # 再发送一小段确保 download_exe 下一轮循环立刻命中 cancel()。
+                cancel_triggered.wait(timeout=3.0)
+                try:
+                    self.wfile.write(good_body[first_chunk : first_chunk + 1024])
+                    self.wfile.flush()
+                except OSError:
+                    pass
+                return
+
+            offset = int(range_header.split("=", 1)[1].split("-", 1)[0])
+            rest = good_body[offset:]
+            self.send_response(206)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(rest)))
+            self.send_header(
+                "Content-Range",
+                f"bytes {offset}-{len(good_body) - 1}/{len(good_body)}",
+            )
+            self.end_headers()
+            self.wfile.write(rest)
+
+        def log_message(self, *args: object) -> None:
+            return
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), _RangeCancelHandler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{httpd.server_port}"
+        models, _ = parse_model_list(
+            {
+                "schema": 1,
+                "models": [
+                    {
+                        "id": model_id,
+                        "label": "断点续传模型",
+                        "group": "推荐",
+                        "file": "resume.gguf",
+                        "url": f"{base}/resume.gguf",
+                        "size": len(good_body),
+                        "sha256": good_sha,
+                        "minRamGb": 2,
+                    }
+                ],
+            }
+        )
+        _install(center, models)
+        card = _card(center, model_id)
+        if not card.selected:
+            QTest.mouseClick(card, Qt.MouseButton.LeftButton)
+            app.processEvents()
+
+        _MessageSpy(monkeypatch, answer=QMessageBox.StandardButton.Yes)
+
+        real_on_progress = center._on_progress
+
+        def _cancel_on_first_chunk(done: int, total: int) -> None:
+            real_on_progress(done, total)
+            if done >= first_chunk and not cancel_triggered.is_set():
+                center._cancel_download()
+                cancel_triggered.set()
+
+        monkeypatch.setattr(center, "_on_progress", _cancel_on_first_chunk)
+        try:
+            _run_download_and_wait(center, app, monkeypatch)
+        finally:
+            cancel_triggered.set()
+
+        assert len(server_hits) == 1
+        assert target.read_bytes() == old_existing
+        part = target.with_name(target.name + ".part")
+        src = target.with_name(target.name + ".part.src")
+        assert part.exists() and 0 < part.stat().st_size < len(good_body)
+        assert src.exists()
+        assert json.loads(src.read_text(encoding="utf-8"))["sha256"] == good_sha
+        assert "已经中断" in center._status.text()
+
+        # 第二次恢复下载：带 Range 续传并校对完整哈希落盘
+        monkeypatch.setattr(center, "_on_progress", real_on_progress)
+        card = _card(center, model_id)
+        if not card.selected:
+            QTest.mouseClick(card, Qt.MouseButton.LeftButton)
+            app.processEvents()
+        _run_download_and_wait(center, app, monkeypatch)
+
+        assert len(server_hits) == 2
+        assert server_hits[1][1].startswith("bytes=")
+        assert target.read_bytes() == good_body
+        assert not list(target.parent.glob("*.part*"))
+        assert center._downloaded == [model_id]
+        assert mr.load_installed(center._tl_models_dir)[model_id]["sha256"] == good_sha
+    finally:
+        cancel_triggered.set()
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)

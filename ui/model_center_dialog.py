@@ -1662,16 +1662,23 @@ class ModelCenterDialog(QDialog):
         relay.progress.connect(self._on_progress)
         self._relay = relay
         target = _target_path(choice.model, model_dir(choice.model.id))
+        source = (
+            choice.model.download_urls or choice.model.url
+            if choice.model.urls and not hasattr(choice.model.url, "urls")
+            else choice.model.url
+        )
+        expected_sha256 = choice.model.sha256.strip() if choice.model.sha256 else ""
 
         def job() -> dict[str, Any]:
             download_exe(
-                choice.model.url,
+                source,
                 target,
                 lambda done, total: relay.progress.emit(
                     int(done), int(total or 0)
                 ),
                 resume=True,
                 cancel=lambda: self._cancel,
+                expected_sha256=expected_sha256,
                 min_bytes=MIN_MODEL_BYTES,
             )
             return _verify(choice.model, target)
@@ -1724,7 +1731,7 @@ class ModelCenterDialog(QDialog):
     def _on_one_error(
         self, choice: ModelChoice, attempt: int, exc: BaseException
     ) -> None:
-        if isinstance(exc, DownloadCancelled):
+        if isinstance(exc, DownloadCancelled) or self._cancel:
             self._cancel = True
             self._failures.append((choice.model.id, "用户中断了下载"))
             self._finish()

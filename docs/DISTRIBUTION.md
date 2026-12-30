@@ -3,7 +3,7 @@
 > 面向维护者。看完这一页你就知道：**怎么发一版、文件放哪、
 > 程序里那个「检查更新 → 下载 → 重启」是怎么跟发行版对接的。**
 >
-> 对应版本：v1.8　　最后更新：2026-09-27
+> 对应版本：v2.2.0（含 v2.2.x 阶段 4 分发策略）　　最后更新：2026-12-30
 
 ---
 
@@ -60,6 +60,23 @@
 而是放**网盘**，Gitee 的发行版描述里只贴**直链**。
 程序只认描述里的链接，不关心文件实际存在哪。
 
+### 日常使用与分发策略（方案 1A）
+
+| 形态 | 产物 | 是否解包临时目录 | 权限清单 | 适用场景 |
+|---|---|---|---|---|
+| **安装向导版（日常使用主推）** | `release\朝夕工作台-<版本>-安装向导.exe`（由 `dist\installed\transcript-lens\` 的 onedir 载荷生成，安装到 `{autopf}\朝夕工作台`） | **否**（onedir 原地运行） | `requireAdministrator`（默认管理员启动） | 辅导员日常使用、首次安装或覆盖升级 |
+| 绿色免安装便携版 | `release\朝夕工作台-<版本>-便携版.zip`（解压后运行 `transcript-lens\transcript-lens.exe`） | **否**（onedir 原地运行） | `asInvoker` | 需要免安装时优先选它；解压到任意可写目录即可，升级需手动替换新版 ZIP |
+| 单文件便携版 | `release\朝夕工作台-<版本>.exe` | 是（固定解包到 `%LOCALAPPDATA%\SGMS_RunCache`，与 EXE 存放位置无关） | `asInvoker` | 单文件分发与在线更新替换；解包目录被策略拦截时改用安装向导版或绿色便携版 |
+
+- **日常使用主推「安装向导版」**：`onedir` 零临时目录解包 + 默认管理员启动。安装目录位于受保护的 `{autopf}\朝夕工作台`，主程序内嵌 `requireAdministrator` 清单，双击即走 UAC 提权，不经过单文件版的临时目录解包路径。
+- **单文件便携版**：`build_exe.ps1` 用 `--runtime-tmpdir $RuntimeTmpDir`（默认 `%LOCALAPPDATA%\SGMS_RunCache`）把单文件 EXE 的启动解包目录固定在当前用户的 `%LOCALAPPDATA%\SGMS_RunCache\_MEIxxxx`。**该解包目录与单文件 EXE 本身存放的盘符/目录无关**：把 EXE 移到非系统盘运行，启动时仍会解包到 `%LOCALAPPDATA%\SGMS_RunCache`，因此不能靠移动 EXE 绕开对解包目录的临时目录策略/安全软件拦截。若该目录被策略拦截（双击报 `Could not create temporary directory!`（无法创建临时目录）/ `Failed to create temporary directory`），请**改用安装向导版或绿色免安装便携版**。右键「以管理员身份运行」只在拦截源于当前用户对解包目录权限不足时可能有效；若拦截源于安全软件或组策略禁止在临时目录创建/执行文件，则管理员运行也无效，仍需改用 `onedir` 形态。维护者要改变单文件版的解包根目录，只能在构建时通过 `-RuntimeTmpDir` 指定新的可写路径并重新打包。
+- **绿色免安装便携版（方案 1A）**：`build_exe.ps1 -Target release` 额外构建 `asInvoker` 的 onedir 目录并压成 `release\朝夕工作台-<版本>-便携版.zip`（同名 `.sha256`）。解压到任意可写目录（建议非系统盘，减少系统盘清理与权限策略影响），直接运行其中的 `transcript-lens\transcript-lens.exe`；无需安装，也不会自解包临时目录。
+  - **免安装形态升级方式（手动替换 ZIP）**：绿色便携版解压后的程序目录包含 `_internal`，`core.update_apply.is_installed_build()` 会把含 `_internal`（或 `unins000.exe`/`unins000.dat`）的目录判定为安装版目录。应用内更新因此会拒绝用单文件便携包原地替换，并提示「下载并运行新版安装向导完成升级」。这条保护是**有意的**（防止把 onedir 程序目录换成单文件 EXE 后留下失配依赖），绿色便携版不支持应用内一键替换，升级按以下步骤手动完成：
+    1. 从发行版下载新版 `朝夕工作台-<版本>-便携版.zip` 与同名 `.sha256`，用 `certutil -hashfile 朝夕工作台-<版本>-便携版.zip SHA256` 核对校验值；
+    2. 完全退出正在运行的 `transcript-lens.exe`（确认任务管理器没有残留 `transcript-lens*` 进程）；
+    3. 把新版 ZIP 解压到一个新的空目录，先运行新版确认可以正常启动；确认无误后关闭新版，再删除或改名旧便携目录，并把新目录放到原来的使用位置；
+    4. 登录与成绩数据保存在 `%LOCALAPPDATA%\SGMS`，不随便携目录替换而变动；确认新版可用后再清理旧目录与旧 ZIP。
+
 ---
 
 ## 二、发版 SOP（六步）
@@ -107,25 +124,28 @@ Start-Sleep -Seconds 3          # 句柄释放有延迟，马上重打会被占�
 2. **打包后**：`exe --selfcheck`；
 3. **打包后**：`exe --bootcheck`（真实启动流程，退出码本身就是断言）。
 
+`-Target release` 一次构建三份产物：单文件便携版、安装版 onedir 目录载荷（`dist\installed\transcript-lens\`，供安装向导使用）和绿色免安装便携目录（`dist\portable\transcript-lens\`，压成 `dist\portable\朝夕工作台-<版本>-便携版.zip`）。三份产物分别校验 UAC 清单资源（详见下方「日常使用与分发策略」）。
+
 产物：
 
 | 目标 | 路径 | 大小量级 | 给谁 |
 |---|---|---|---|
-| release 本地入口 | `dist\transcript-lens.exe` | ~230MB | 固定路径，供本地启动 |
-| release 发布包 | `release\朝夕工作台-2.2.0.exe` | 168,799,506 字节 | 单文件分发，双击运行 |
-| release 安装向导 | `release\朝夕工作台-2.2.0-安装向导.exe` | 169,644,043 字节 | 首次安装或覆盖升级 |
+| release 安装向导（日常使用主推） | `release\朝夕工作台-<版本>-安装向导.exe` | ~170MB | 首次安装或覆盖升级；onedir 零临时目录解包 + 默认管理员启动 |
+| release 绿色免安装便携版 | `release\朝夕工作台-<版本>-便携版.zip` | ~170MB 压缩包 | 免安装使用；解压到非系统盘或任意可写目录直接运行 |
+| release 单文件便携版 | `release\朝夕工作台-<版本>.exe` | ~170MB | 单文件分发/在线更新替换；解包目录固定为 `%LOCALAPPDATA%\SGMS_RunCache`（移动 EXE 不改变解包位置），该目录被策略拦截时改用安装向导版或绿色免安装便携版 |
+| release 本地入口 | `dist\transcript-lens.exe` | ~170MB | 固定路径，供本地启动（与单文件发布包同源） |
 | debug | `dist\transcript-lens-debug\` | ~680MB | 自己排查用（带控制台） |
 
-发布包文件名从 `core/version.py` 读取版本号，例如 `朝夕工作台-2.0.0.exe`。
+发布包文件名从 `core/version.py` 读取版本号，例如 `朝夕工作台-2.2.0.exe`；绿色便携版压缩包为 `朝夕工作台-<版本>-便携版.zip`，二者均附带同名 `.sha256`。旧版本的发布包、安装向导与绿色便携版压缩包会在重新构建时从 `release\` 清理。
 程序窗口、Windows 可执行文件和安装向导使用新版品牌图标。安装向导页顶部显示新版品牌图片，安装后的快捷方式指向安装目录独立的 ICO 文件。覆盖安装会通知 Windows 刷新受影响的文件。
-单文件的解包目录位于当前用户的 %LOCALAPPDATA%/SGMS_RunCache。正常退出由启动器清理；应用可清理超期且确认进程退出的旧缓存。
+单文件的解包目录由构建参数 `--runtime-tmpdir` 固定为当前用户的 `%LOCALAPPDATA%\SGMS_RunCache`，与单文件 EXE 存放位置无关。正常退出由启动器清理；应用可清理超期且确认进程退出的旧缓存。绿色免安装便携版为 onedir，不解包到临时目录。
 
 > `dist/`、`build/`、`release/`、`*.spec` 都在 `.gitignore` 里。**绝不要 `git add` 它们** ——
 > `build_exe.ps1` 最后一步会显式检查这一点。
 
 ### Windows 安装向导
 
-先构建并验证单文件版，再用 [Inno Setup](https://jrsoftware.org/inno-setup/downloads) 打包。
+先构建并验证 release 产物（安装版目录载荷、绿色便携版与单文件版），再用 [Inno Setup](https://jrsoftware.org/inno-setup/downloads) 打包。
 
 ```powershell
 .\build_exe.ps1 -Target release
@@ -134,8 +154,8 @@ Start-Sleep -Seconds 3          # 句柄释放有延迟，马上重打会被占�
 
 `-LanguageFile` 可传入 Inno Setup 对应版本的 `ChineseSimplified.isl`，用来生成中文向导。
 安装包输出为 `release\朝夕工作台-<版本>-安装向导.exe`。适用于 64 位 Windows 10/11，
-默认安装在当前用户的程序目录，无需管理员权限。向导默认安装程序文件，可选建开始菜单快捷方式；安装会登记到 Windows 应用列表，便于卸载和版本检测。
-默认安装完成后，从所选目录启动 `transcript-lens.exe` 或运行 `unins000.exe` 卸载。
+以管理员权限安装到 `{autopf}\朝夕工作台`（Program Files），主程序为 onedir 并内嵌 `requireAdministrator` 清单，默认管理员启动（双击触发 UAC），日常使用请优先选择安装向导版。向导默认安装程序文件，可选建开始菜单快捷方式；安装会登记到 Windows 应用列表，便于卸载和版本检测。
+默认安装完成后，从安装目录启动 `transcript-lens.exe` 或运行 `unins000.exe` 卸载。
 安装或运行遇到错误时，请右键点击对应的 EXE，选择「以管理员身份运行」。
 卸载器只移除安装的程序文件和快捷方式，成绩库仍使用 `%LOCALAPPDATA%\SGMS`。
 
@@ -143,7 +163,7 @@ Start-Sleep -Seconds 3          # 句柄释放有延迟，马上重打会被占�
 检测到同版或旧版本时，欢迎页会显示版本，并询问覆盖安装（推荐）或先卸载旧版本再全新安装。选择先卸载再装时：先核验卸载器路径特征、配套 `.dat`、目录一致性与程序/品牌归属（归属不明或卸载器缺失则禁止自动卸载并提示先手动卸载）；确认后若旧程序仍在运行会提示先正常退出旧程序；卸载返回 `0` 后会轮询核验旧安装记录、原卸载器与主程序均已彻底清理（防 Inno Setup 二阶段删卸载器竞争），并检查 `PendingFileRenameOperations` 确认目标路径无待重启删除残留。卸载或清理校验未通过会中止安装，不会继续覆盖旧版本。
 检测到本机已安装更高版本时，交互模式会明确警示「旧版本程序可能无法打开已由新版迁移的本地成绩库」并需二次确认后方可继续；静默模式（`/SILENT` / `/VERYSILENT`）检测到降级则默认中止退出（返回非零退出码），禁止静默覆盖降级。上述过程均不改动 `%LOCALAPPDATA%\SGMS` 中的登录与成绩数据。
 
-安装向导用于首次安装、覆盖升级，或先卸载旧版本后重新安装；单文件版不写安装记录，向导无法发现另行保存的单文件副本，升级时请直接替换同名 EXE。在线更新清单中的 `app` 仍指向可直接启动的单文件 EXE 或它的分片。
+安装向导用于首次安装、覆盖升级，或先卸载旧版本后重新安装；单文件版不写安装记录，向导无法发现另行保存的单文件副本，升级时请直接替换同名 EXE。在线更新清单中的 `app` 仍指向可直接启动的单文件 EXE 或它的分片。安装版目录（onedir，主程序内嵌 requireAdministrator 清单）不会被应用内更新用 asInvoker 单文件便携包原地替换：检测到 `_internal` 目录或 `unins000.exe`/`unins000.dat` 时，更新界面与启动交接都会拒绝替换，并提示下载运行新版安装向导完成升级。绿色免安装便携版同样是 onedir（程序目录含 `_internal`），也会命中这条保护并显示安装向导提示；它不执行应用内单文件替换，升级请按上文「日常使用与分发策略（方案 1A）」手动下载并核对新版 `朝夕工作台-<版本>-便携版.zip` 后退出旧进程、解压替换。
 更新清单应在相应程序附件可下载且校验值确认后修改。
 
 #### 2.0.2（2026-12-02）本地同版重打包交付核对记录

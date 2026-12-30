@@ -3,9 +3,12 @@
   "version": "2.0.2",
   "published": "2026-11-30",
   "_doc": [
-    "GitHub 是主仓库。Gitee master 保存相同的清单，供现有客户端读取。",
+    "GitHub 是主仓库。Gitee master 保存相同的清单，供现有客户端读取。客户端检查更新时先读 GitHub raw，读不到再回退 Gitee raw。",
     "用顶层 app 段提供经过公开下载验证的程序附件。单文件需要 url、size、sha256。分片时填写整包 size、sha256 和按拼接顺序排列的 parts。",
-    "发布后通过公开直链下载并核对字节数与 SHA-256，再提交清单并检查客户端能够发现更新。",
+    "多镜像下载（校园网容错）：应用更新严格保持声明顺序，先下载 app.url，失败后按顺序回退 app.urls（或等价的 app.mirrors）；分片同理，先 part.url 再按顺序回退 part.urls/mirrors。它们必须与主地址指向同一文件、同 size、同 sha256。客户端只使用清单中显式声明并经发版核验的地址或分片，不会在运行期凭空推导未声明的 Gitee 镜像。",
+    "Gitee 社区版单附件上限 100MB（104857600 字节）：托管在 Gitee 的附件超过上限时不可用；超过时请切成多片并在 parts 中按顺序填写。同时提供单文件与 parts 时，校验通过的分片优先，分片不合法会自动回退单文件。",
+    "发布后通过公开直链下载并核对字节数与 SHA-256，再提交清单并检查客户端能够发现更新。不要填写未经实际下载验证的镜像链接或哈希。",
+    "截至 2026-12-30 实测：v2.0.2 附件仅发布在 GitHub Release，Gitee Release 最新为 1.9.3（未上传 2.0.x 单文件）；因此当前 app 只保留已验证的 GitHub 直链，后续发布需先在 Gitee 上传已核验附件再补 urls/parts。",
     "_candidate 记录待发布构建的本地验收值。公开附件下载核验后更新顶层在线更新字段。"
   ],
   "app": {
@@ -16,21 +19,26 @@
   },
   "_candidate": {
     "version": "2.2.0",
-    "source_commit": "294a32e",
+    "source_commit": "4282f47+stage4",
     "app": {
       "filename": "朝夕工作台-2.2.0.exe",
-      "size": 168799506,
-      "sha256": "921f574ae500c784d63b8fa9d5205af872b3074054eabf9100e09d3842dd149c",
-      "notes": "党员发展多支部管理、党建组织架构批量导入与旧数据迁入、导师自核积分与六级称号、数据生命周期与脱敏导出联动及界面适配。"
+      "size": 168926780,
+      "sha256": "ccf492e645a52a9efa13dd84b053b1c938d8eb228fcbff62611c16466fb37d9d",
+      "notes": "党员发展多支部与组织架构导入、旧版待迁入修复与弹窗加人防覆盖；导师自核积分称号与升级动效；开屏覆盖层与 200ms 纯 QPainter 丝滑切页；随机选人去跳过；GitHub→Gitee 清单回退、显式镜像/分片更新下载与模型下载前置 SHA-256 校验；方案 1A 安装向导主推与绿色免安装便携版。"
+    },
+    "portable_zip": {
+      "filename": "朝夕工作台-2.2.0-便携版.zip",
+      "size": 170104733,
+      "sha256": "4dfac1dc8133becfab736f8c8fc8ecdeaeb5785fb198e434e0d152f771103b8b"
     },
     "installer": {
       "filename": "朝夕工作台-2.2.0-安装向导.exe",
-      "size": 169644043,
-      "sha256": "787d57792cdbeda217b3c5dc15d1b8c9b142e3292e5446ef3c7bab412d010ecf"
+      "size": 148863468,
+      "sha256": "aa1b11720181d58f535c668fab0ac483d3146406166620e081e7e672698fad9d"
     },
     "verification": {
-      "frontend": "冻结单文件 EXE 的 --selfcheck 与 --bootcheck 均退出 0（RESULT: ALL OK / BOOTCHECK: ALL OK）。本轮未重新执行 Windows 150% DPI 真机像素验收。",
-      "installer_matrix": "v2.2.0 构建基线为 294a32e，安装向导编译成功并生成对应 .sha256；本轮未重新实跑安装矩阵，安装与升级行为沿用 v2.1.0（#65 方案 A）的验收结论。dist/transcript-lens.exe 与 release/ 分发单文件逐字节一致。"
+      "frontend": "阶段 4 源码 --selfcheck（RESULT: ALL OK）、--bootcheck（BOOTCHECK: ALL OK）及三份本地成品实机验收已通过；覆盖方案 1A 分发策略、党建待迁入修复与底部弹窗加人锁内防覆盖、200ms 纯 QPainter 丝滑切页、随机选人去跳过、导师自测升级动效及 GitHub→Gitee 清单回退、显式镜像/分片下载与模型下载前置 SHA-256 校验。",
+      "installer_matrix": "最新三份候选产物（朝夕工作台-2.2.0.exe、朝夕工作台-2.2.0-便携版.zip、朝夕工作台-2.2.0-安装向导.exe）字节数与 SHA-256 已与本地实机验收成品及同名 .sha256 核对一致，dist/transcript-lens.exe 与 release/朝夕工作台-2.2.0.exe 逐字节一致；待上传附件并核验公开直链后切换顶层在线更新字段。"
     }
   }
 }

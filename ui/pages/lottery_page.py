@@ -10,13 +10,24 @@
 from __future__ import annotations
 
 import logging
+import math
+import random
 import re
+from dataclasses import dataclass
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QDate, QRectF, QSignalBlocker, Qt, QTime, Signal
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QDate, QElapsedTimer, QRectF, QSignalBlocker, Qt, QTime, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -61,7 +72,28 @@ from core.lottery import (
     TimetableImportPreview,
     TimetableKind,
 )
-from ui.materials import BreathingIndicator, make_glass_card, make_page_hero
+from ui.materials import (
+    BreathingIndicator,
+    is_breathing_enabled,
+    make_glass_card,
+    make_page_hero,
+    resume_breathing_clock,
+    suspend_breathing_clock,
+)
+from ui.tokens import (
+    COLOR_DANGER_TEXT,
+    COLOR_INK_HEADING,
+    COLOR_INK_MUTED,
+    COLOR_INK_SUBTLE,
+    COLOR_LINE_DARK,
+    COLOR_PRIMARY,
+    COLOR_PRIMARY_BORDER,
+    COLOR_PRIMARY_LIGHT,
+    COLOR_SURFACE,
+    COLOR_WB_ACCENT_DARK,
+    COLOR_WB_PRIMARY_DARK,
+    COLOR_WB_SECONDARY_DARK,
+)
 from ui.widgets.date_input import ThemedDateEdit, style_calendar_popup
 from ui.widgets.profile_reading import profile_scroll
 from ui.workbench_widgets import button, label
@@ -72,6 +104,14 @@ __all__ = [
     "CANDIDATE_COLUMNS",
     "DEFAULT_COMMON_SLOTS",
     "DISABLED_COLUMNS",
+    "DRAW_ANIM_DECEL_END_MS",
+    "DRAW_ANIM_DURATION_MS",
+    "DRAW_ANIM_FAST_END_MS",
+    "DRAW_ANIM_INTRO_END_MS",
+    "DRAW_ANIM_PEAK_END_MS",
+    "DRAW_ANIM_PULSE_START_MS",
+    "DRAW_ANIM_TICK_MS",
+    "DRAW_CANVAS_MIN_HEIGHT",
     "EXCEPTION_COLUMNS",
     "IMPORT_PREVIEW_COLUMNS",
     "LotteryPage",
@@ -168,6 +208,19 @@ ISSUE_MSG_COL = IMPORT_ISSUE_COLUMNS.index("问题说明")
 _ROW_HEIGHT = 48
 _ROW_BUTTON_HEIGHT = 26
 _ACTION_COL_WIDTH = 96
+
+#: 摇号过渡动画时间轴参数（毫秒，总长 1800ms）
+DRAW_ANIM_DURATION_MS: int = 1800
+DRAW_ANIM_TICK_MS: int = 16
+DRAW_ANIM_INTRO_END_MS: int = 160
+DRAW_ANIM_FAST_END_MS: int = 900
+DRAW_ANIM_DECEL_END_MS: int = 1500
+DRAW_ANIM_PEAK_END_MS: int = 1660
+DRAW_ANIM_PULSE_START_MS: int = 1560
+DRAW_CANVAS_MIN_HEIGHT: int = 156
+_ROLL_FAST_STEPS: int = 10
+_ROLL_DECEL_STEPS: int = 4
+_ROLL_TOTAL_STEPS: int = _ROLL_FAST_STEPS + _ROLL_DECEL_STEPS
 
 _WEEKDAY_LABELS: dict[int, str] = {
     1: "周一",
@@ -359,7 +412,9 @@ class _FloatingCardHost(QWidget):
         base = QRectF(card_geo)
         for spread, dy, alpha in ((3.0, 4.0, 8), (2.0, 2.5, 11), (1.0, 1.5, 14)):
             shadow_rect = base.adjusted(-spread, -spread + dy, spread, spread + dy)
-            painter.setBrush(QColor(15, 23, 42, alpha))
+            shadow_color = QColor(COLOR_INK_HEADING)
+            shadow_color.setAlpha(alpha)
+            painter.setBrush(shadow_color)
             painter.drawRoundedRect(shadow_rect, self._radius + spread, self._radius + spread)
 
 
@@ -385,13 +440,14 @@ class _LotteryAvatarBadge(QWidget):
 
         grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
         if self._active:
-            grad.setColorAt(0.0, QColor("#3B82F6"))
-            grad.setColorAt(1.0, QColor("#1D4ED8"))
-            border_color = QColor(191, 219, 254, 210)
+            grad.setColorAt(0.0, QColor(COLOR_PRIMARY))
+            grad.setColorAt(1.0, QColor(COLOR_WB_PRIMARY_DARK))
+            border_color = QColor(COLOR_PRIMARY_BORDER)
         else:
-            grad.setColorAt(0.0, QColor("#94A3B8"))
-            grad.setColorAt(1.0, QColor("#64748B"))
-            border_color = QColor(203, 213, 225, 210)
+            grad.setColorAt(0.0, QColor(COLOR_INK_SUBTLE))
+            grad.setColorAt(1.0, QColor(COLOR_INK_MUTED))
+            border_color = QColor(COLOR_LINE_DARK)
+        border_color.setAlpha(210)
 
         path = QPainterPath()
         path.addEllipse(rect)
@@ -403,8 +459,410 @@ class _LotteryAvatarBadge(QWidget):
         font.setPixelSize(22)
         font.setWeight(QFont.Weight.Bold)
         painter.setFont(font)
-        painter.setPen(QColor("#FFFFFF"))
+        painter.setPen(QColor(COLOR_SURFACE))
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._initial)
+
+
+@dataclass(frozen=True)
+class _RollCandidateItem:
+    """摇号滚动画布中的单条候选展示项（按学号 sid 唯一标识）。"""
+
+    student_id: str
+    name: str
+    class_name: str
+
+    @property
+    def bare_id(self) -> str:
+        return _display_sid(self.student_id)
+
+
+@dataclass(frozen=True)
+class _RollFrameState:
+    """摇号过渡动画单帧视觉状态快照。"""
+
+    phase: str
+    box_alpha: float
+    box_scale_y: float
+    track_position: float
+    neighbor_alpha: float
+    center_scale: float
+    center_font_px: float
+    sub_alpha: float
+    pulse_progress: float | None
+    pulse_spread_px: float
+    pulse_alpha: float
+
+
+def _clamp01(value: float) -> float:
+    return max(0.0, min(1.0, float(value)))
+
+
+def _ease_out_cubic(u: float) -> float:
+    t = _clamp01(u)
+    return 1.0 - (1.0 - t) ** 3
+
+
+def _ease_out_quart(u: float) -> float:
+    t = _clamp01(u)
+    return 1.0 - (1.0 - t) ** 4
+
+
+def _ease_out_back(u: float) -> float:
+    t = _clamp01(u)
+    c1 = 1.70158
+    c3 = c1 + 1.0
+    shifted = t - 1.0
+    return 1.0 + c3 * (shifted ** 3) + c1 * (shifted ** 2)
+
+
+def _compute_roll_frame_state(
+    elapsed_ms: float,
+    total_steps: int,
+    *,
+    single_candidate: bool,
+) -> _RollFrameState:
+    """根据当前流逝毫秒计算 1800ms 摇号动画各阶段精确视觉状态。"""
+    t = max(0.0, min(float(DRAW_ANIM_DURATION_MS), float(elapsed_ms)))
+
+    if t <= float(DRAW_ANIM_INTRO_END_MS):
+        u = _clamp01(t / float(DRAW_ANIM_INTRO_END_MS))
+        eased = _ease_out_cubic(u)
+        return _RollFrameState(
+            phase="intro",
+            box_alpha=eased,
+            box_scale_y=0.78 + 0.22 * eased,
+            track_position=0.0,
+            neighbor_alpha=0.0 if single_candidate else 0.32 * eased,
+            center_scale=1.0,
+            center_font_px=26.0,
+            sub_alpha=0.0,
+            pulse_progress=None,
+            pulse_spread_px=0.0,
+            pulse_alpha=0.0,
+        )
+
+    if t <= float(DRAW_ANIM_FAST_END_MS):
+        span = float(DRAW_ANIM_FAST_END_MS - DRAW_ANIM_INTRO_END_MS)
+        u = _clamp01((t - float(DRAW_ANIM_INTRO_END_MS)) / span)
+        fast_steps = 0.0 if single_candidate else float(min(_ROLL_FAST_STEPS, total_steps))
+        return _RollFrameState(
+            phase="fast",
+            box_alpha=1.0,
+            box_scale_y=1.0,
+            track_position=fast_steps * u,
+            neighbor_alpha=0.0 if single_candidate else 0.32,
+            center_scale=1.0,
+            center_font_px=26.0,
+            sub_alpha=0.0,
+            pulse_progress=None,
+            pulse_spread_px=0.0,
+            pulse_alpha=0.0,
+        )
+
+    if t <= float(DRAW_ANIM_DECEL_END_MS):
+        span = float(DRAW_ANIM_DECEL_END_MS - DRAW_ANIM_FAST_END_MS)
+        u = _clamp01((t - float(DRAW_ANIM_FAST_END_MS)) / span)
+        if single_candidate or total_steps <= 0:
+            track_pos = 0.0
+        else:
+            fast_steps = float(min(_ROLL_FAST_STEPS, total_steps))
+            decel_steps = float(max(0, total_steps - int(fast_steps)))
+            # 以 OutQuart 为主平滑减速：初速衔接线性段约 66ms/人，末段延至 ~258ms/人
+            decel_ratio = 0.58 * u + 0.42 * _ease_out_quart(u)
+            track_pos = fast_steps + decel_steps * decel_ratio
+        return _RollFrameState(
+            phase="decel",
+            box_alpha=1.0,
+            box_scale_y=1.0,
+            track_position=track_pos,
+            neighbor_alpha=0.0 if single_candidate else 0.32,
+            center_scale=1.0,
+            center_font_px=26.0,
+            sub_alpha=0.0,
+            pulse_progress=None,
+            pulse_spread_px=0.0,
+            pulse_alpha=0.0,
+        )
+
+    # 1500ms ~ 1800ms：定格阶段（含 1560 ~ 1800ms 的 240ms 主色扩散脉冲）
+    pulse_progress: float | None = None
+    pulse_spread_px = 0.0
+    pulse_alpha = 0.0
+    if t >= float(DRAW_ANIM_PULSE_START_MS):
+        pulse_span = float(DRAW_ANIM_DURATION_MS - DRAW_ANIM_PULSE_START_MS)
+        pulse_u = _clamp01((t - float(DRAW_ANIM_PULSE_START_MS)) / pulse_span)
+        pulse_progress = pulse_u
+        pulse_spread_px = 6.0 * _ease_out_cubic(pulse_u)
+        pulse_alpha = max(0.0, 1.0 - pulse_u)
+
+    if t <= float(DRAW_ANIM_PEAK_END_MS):
+        span = float(DRAW_ANIM_PEAK_END_MS - DRAW_ANIM_DECEL_END_MS)
+        u = _clamp01((t - float(DRAW_ANIM_DECEL_END_MS)) / span)
+        eased = _ease_out_cubic(u)
+        return _RollFrameState(
+            phase="lock_peak",
+            box_alpha=1.0,
+            box_scale_y=1.0,
+            track_position=0.0 if single_candidate else float(total_steps),
+            neighbor_alpha=0.0 if single_candidate else 0.32 * (1.0 - eased),
+            center_scale=1.0 + 0.08 * eased,
+            center_font_px=26.0 + 2.0 * eased,
+            sub_alpha=eased,
+            pulse_progress=pulse_progress,
+            pulse_spread_px=pulse_spread_px,
+            pulse_alpha=pulse_alpha,
+        )
+
+    span = float(DRAW_ANIM_DURATION_MS - DRAW_ANIM_PEAK_END_MS)
+    u = _clamp01((t - float(DRAW_ANIM_PEAK_END_MS)) / span)
+    back = _ease_out_back(u)
+    return _RollFrameState(
+        phase="settle",
+        box_alpha=1.0,
+        box_scale_y=1.0,
+        track_position=0.0 if single_candidate else float(total_steps),
+        neighbor_alpha=0.0,
+        center_scale=1.08 - 0.08 * back,
+        center_font_px=28.0,
+        sub_alpha=1.0,
+        pulse_progress=pulse_progress,
+        pulse_spread_px=pulse_spread_px,
+        pulse_alpha=pulse_alpha,
+    )
+
+
+def _build_roll_reel(
+    winner: _RollCandidateItem,
+    pool: list[_RollCandidateItem],
+    *,
+    rng: random.Random | None = None,
+) -> tuple[list[_RollCandidateItem], bool]:
+    """生成纵向滚动轨道序列；确保候选人按 sid 区分且相邻槽位不重复。"""
+    unique_by_sid: dict[str, _RollCandidateItem] = {winner.student_id: winner}
+    for item in pool:
+        if item.student_id not in unique_by_sid:
+            unique_by_sid[item.student_id] = item
+    others = [item for sid, item in unique_by_sid.items() if sid != winner.student_id]
+    if not others:
+        return [winner], True
+
+    chooser = rng if rng is not None else random.SystemRandom()
+    all_candidates = [winner, *others]
+    if len(all_candidates) == 2:
+        other = others[0]
+        return [
+            winner if (_ROLL_TOTAL_STEPS - idx) % 2 == 0 else other
+            for idx in range(_ROLL_TOTAL_STEPS + 1)
+        ], False
+
+    reel: list[_RollCandidateItem] = []
+    for step in range(_ROLL_TOTAL_STEPS):
+        prev_sid = reel[-1].student_id if reel else None
+        # 目标槽位之前一个位置绝不与中签者相同，确保最后一步有明显切入感
+        forbidden = {prev_sid} if prev_sid is not None else set()
+        if step == _ROLL_TOTAL_STEPS - 1:
+            forbidden.add(winner.student_id)
+        choices = [item for item in all_candidates if item.student_id not in forbidden]
+        if not choices:
+            choices = others
+        reel.append(chooser.choice(choices))
+    reel.append(winner)
+    return reel, False
+
+
+class _LotteryRollCanvas(QWidget):
+    """纯 QPainter 原位摇号滚动画布（零 QGraphicsOpacityEffect，零硬编码色值）。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._reel: list[_RollCandidateItem] = []
+        self._single_candidate: bool = False
+        self._elapsed_ms: float = 0.0
+        self._frame_state: _RollFrameState = _compute_roll_frame_state(0.0, 0, single_candidate=True)
+        self.setMinimumHeight(DRAW_CANVAS_MIN_HEIGHT)
+        self.setAccessibleName("摇号过程动画区域")
+
+    @property
+    def frame_state(self) -> _RollFrameState:
+        return self._frame_state
+
+    def start(self, reel: list[_RollCandidateItem], *, single_candidate: bool) -> None:
+        self._reel = list(reel)
+        self._single_candidate = bool(single_candidate or len(self._reel) <= 1)
+        self.set_elapsed(0.0)
+
+    def set_elapsed(self, elapsed_ms: float) -> None:
+        self._elapsed_ms = max(0.0, float(elapsed_ms))
+        total_steps = max(0, len(self._reel) - 1)
+        self._frame_state = _compute_roll_frame_state(
+            self._elapsed_ms,
+            total_steps,
+            single_candidate=self._single_candidate,
+        )
+        self.update()
+
+    def reset(self) -> None:
+        self._reel = []
+        self._single_candidate = False
+        self._elapsed_ms = 0.0
+        self._frame_state = _compute_roll_frame_state(0.0, 0, single_candidate=True)
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802 - Qt API
+        width = float(self.width())
+        height = float(self.height())
+        if width <= 4.0 or height <= 4.0:
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+        state = self._frame_state
+        locked = state.phase in ("lock_peak", "settle")
+
+        # 顶部状态字
+        header_font = QFont(self.font())
+        header_font.setPixelSize(12)
+        header_font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(header_font)
+        header_color = QColor(COLOR_WB_PRIMARY_DARK if locked else COLOR_INK_MUTED)
+        header_color.setAlpha(int(round(255.0 * max(0.35, state.box_alpha))))
+        painter.setPen(header_color)
+        header_rect = QRectF(12.0, 6.0, max(20.0, width - 24.0), 18.0)
+        painter.drawText(header_rect, Qt.AlignmentFlag.AlignCenter, "已定格" if locked else "正在抽取")
+
+        clip_rect = QRectF(10.0, 24.0, max(40.0, width - 20.0), max(48.0, height - 34.0))
+        cx = clip_rect.center().x()
+        cy = clip_rect.top() + clip_rect.height() * 0.48
+
+        max_box_w = max(140.0, width - 160.0) if width >= 300.0 else max(110.0, width - 24.0)
+        box_w = min(320.0, max_box_w)
+        base_box_h = 54.0 + 12.0 * state.sub_alpha
+        box_h = base_box_h * state.box_scale_y
+        box_rect = QRectF(cx - box_w * 0.5, cy - box_h * 0.5, box_w, box_h)
+
+        # 扩散主色描边（1560 ~ 1800ms，向外扩散 6px 后消失）
+        if state.pulse_progress is not None and state.pulse_alpha > 0.01:
+            spread = state.pulse_spread_px
+            pulse_rect = box_rect.adjusted(-spread, -spread, spread, spread)
+            pulse_color = QColor(COLOR_PRIMARY)
+            pulse_color.setAlpha(int(round(195.0 * state.pulse_alpha)))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(pulse_color, 2.0))
+            painter.drawRoundedRect(pulse_rect, 12.0 + spread, 12.0 + spread)
+
+        # 中心圆角高亮框
+        fill_color = QColor(COLOR_PRIMARY_LIGHT)
+        fill_color.setAlpha(int(round(255.0 * state.box_alpha)))
+        border_color = QColor(COLOR_PRIMARY_BORDER)
+        border_color.setAlpha(int(round(255.0 * state.box_alpha)))
+        painter.setBrush(fill_color)
+        painter.setPen(QPen(border_color, 1.4))
+        painter.drawRoundedRect(box_rect, 12.0, 12.0)
+
+        if not self._reel:
+            return
+
+        painter.save()
+        painter.setClipRect(clip_rect)
+
+        slot_pitch = 40.0
+        center_pos = state.track_position
+        start_idx = max(0, int(math.floor(center_pos)) - 2)
+        end_idx = min(len(self._reel) - 1, int(math.ceil(center_pos)) + 2)
+        text_max_w = max(40.0, box_w - 24.0)
+
+        for idx in range(start_idx, end_idx + 1):
+            item = self._reel[idx]
+            delta = float(idx) - center_pos
+            y_center = cy + delta * slot_pitch
+            dist = abs(delta)
+            t_focus = max(0.0, 1.0 - min(1.0, dist))
+
+            if locked:
+                is_target = idx == len(self._reel) - 1
+                if not is_target and state.neighbor_alpha <= 0.005:
+                    continue
+                if is_target:
+                    painter.save()
+                    painter.translate(cx, cy)
+                    painter.scale(state.center_scale, state.center_scale)
+
+                    name_font = QFont(self.font())
+                    name_font.setPixelSize(int(round(state.center_font_px)))
+                    name_font.setWeight(QFont.Weight.DemiBold)
+                    painter.setFont(name_font)
+                    fm = QFontMetrics(name_font)
+                    shown_name = fm.elidedText(
+                        item.name or item.bare_id,
+                        Qt.TextElideMode.ElideRight,
+                        int(text_max_w),
+                    )
+                    name_color = QColor(COLOR_INK_HEADING)
+                    painter.setPen(name_color)
+                    name_shift = 9.0 * state.sub_alpha
+                    name_rect = QRectF(-box_w * 0.5 + 10.0, -22.0 - name_shift, box_w - 20.0, 34.0)
+                    painter.drawText(name_rect, Qt.AlignmentFlag.AlignCenter, shown_name)
+
+                    if state.sub_alpha > 0.01:
+                        sub_font = QFont(self.font())
+                        sub_font.setPixelSize(12)
+                        sub_font.setWeight(QFont.Weight.Normal)
+                        painter.setFont(sub_font)
+                        sub_fm = QFontMetrics(sub_font)
+                        meta_text = f"{item.bare_id} · {item.class_name or '未分班'}"
+                        shown_meta = sub_fm.elidedText(
+                            meta_text,
+                            Qt.TextElideMode.ElideRight,
+                            int(text_max_w),
+                        )
+                        sub_color = QColor(COLOR_INK_MUTED)
+                        sub_color.setAlpha(int(round(255.0 * state.sub_alpha)))
+                        painter.setPen(sub_color)
+                        sub_rect = QRectF(-box_w * 0.5 + 10.0, 8.0, box_w - 20.0, 20.0)
+                        painter.drawText(sub_rect, Qt.AlignmentFlag.AlignCenter, shown_meta)
+
+                    painter.restore()
+                    continue
+
+                alpha_f = state.neighbor_alpha
+                font_px = 16.0
+                weight = QFont.Weight.Normal
+            else:
+                alpha_f = state.neighbor_alpha + (1.0 - state.neighbor_alpha) * (t_focus ** 1.4)
+                alpha_f *= state.box_alpha
+                font_px = 16.0 + (state.center_font_px - 16.0) * t_focus
+                weight = QFont.Weight.DemiBold if t_focus >= 0.5 else QFont.Weight.Normal
+
+            alpha_int = int(round(255.0 * _clamp01(alpha_f)))
+            if alpha_int <= 1:
+                continue
+
+            item_font = QFont(self.font())
+            item_font.setPixelSize(max(12, int(round(font_px))))
+            item_font.setWeight(weight)
+            painter.setFont(item_font)
+            fm = QFontMetrics(item_font)
+            shown = fm.elidedText(
+                item.name or item.bare_id,
+                Qt.TextElideMode.ElideRight,
+                int(text_max_w),
+            )
+            txt_color = QColor(COLOR_INK_HEADING)
+            txt_color.setAlpha(alpha_int)
+            painter.setPen(txt_color)
+            item_rect = QRectF(cx - box_w * 0.5 + 10.0, y_center - 18.0, box_w - 20.0, 36.0)
+            painter.drawText(item_rect, Qt.AlignmentFlag.AlignCenter, shown)
+
+        painter.restore()
+
+
+def _release_clock_hold(hold_ref: list[bool]) -> None:
+    """成对释放动画持有的呼吸时钟暂停计数，避免跨销毁周期误用 self。"""
+    if hold_ref and hold_ref[0]:
+        hold_ref[0] = False
+        resume_breathing_clock()
 
 
 class _TimetableEntryDialog(QDialog):
@@ -772,16 +1230,33 @@ class LotteryPage(QWidget):
         self._service: LotteryService | None = None
         self._snapshot: LotterySnapshot | None = None
         self._preview: CandidatePreview | None = None
+        self._preview_failed: bool = False
         self._student_map: dict[str, dict[str, str]] = {}
         self._slot_draft: list[TimeSlot] = []
         self._last_drawn_sid: str = ""
         self._last_drawn_event_id: str = ""
         self._clock_override: Callable[[], datetime] | None = None
+        self._draw_anim_active: bool = False
+        self._draw_anim_duration_ms: int = DRAW_ANIM_DURATION_MS
+        self._draw_anim_pending_event: DrawEvent | None = None
+        self._draw_anim_elapsed = QElapsedTimer()
+        self._draw_anim_timer = QTimer(self)
+        self._draw_anim_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._draw_anim_timer.setInterval(DRAW_ANIM_TICK_MS)
+        self._draw_anim_timer.timeout.connect(self._on_draw_anim_tick)
+        self._anim_clock_hold: list[bool] = [False]
 
         self._build()
+        hold_ref = self._anim_clock_hold
+        self.destroyed.connect(lambda _obj=None, ref=hold_ref: _release_clock_hold(ref))
         self._apply_logged_out_state()
 
+    def is_draw_animating(self) -> bool:
+        """当前是否正在播放摇号选人过渡动画。"""
+        return bool(self._draw_anim_active)
+
     def set_user(self, username: str) -> None:
+        self._finish_draw_animation(commit_refresh=False)
         self._username = (username or "").strip()
         self._last_drawn_sid = ""
         self._last_drawn_event_id = ""
@@ -789,6 +1264,7 @@ class LotteryPage(QWidget):
             self._service = None
             self._snapshot = None
             self._preview = None
+            self._preview_failed = False
             self._student_map = {}
             self._slot_draft = []
             self._apply_logged_out_state()
@@ -858,9 +1334,21 @@ class LotteryPage(QWidget):
         outer.addWidget(self._sub_stack, 1)
 
     def _switch_subpage(self, index: int) -> None:
+        if index != 0 and self._draw_anim_active:
+            self._finish_draw_animation(commit_refresh=True)
         self._sub_stack.setCurrentIndex(index)
         if 0 <= index < len(self._sub_buttons):
             self._sub_buttons[index].setChecked(True)
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().hideEvent(event)
+        if self._draw_anim_active:
+            self._finish_draw_animation(commit_refresh=True)
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if self._draw_anim_active:
+            self._finish_draw_animation(commit_refresh=False)
+        super().closeEvent(event)
 
     def _build_draw_subpage(self) -> QWidget:
         page = QWidget()
@@ -934,18 +1422,33 @@ class LotteryPage(QWidget):
 
         result_panel = QFrame()
         result_panel.setObjectName("LotteryInsetPanel")
-        r_row = QHBoxLayout(result_panel)
+        result_panel.setMinimumHeight(DRAW_CANVAS_MIN_HEIGHT)
+        panel_box = QVBoxLayout(result_panel)
+        panel_box.setContentsMargins(0, 0, 0, 0)
+        panel_box.setSpacing(0)
+
+        self._result_stack = QStackedWidget()
+        self._result_static_page = QWidget()
+        r_row = QHBoxLayout(self._result_static_page)
         r_row.setContentsMargins(16, 14, 16, 14)
         r_row.setSpacing(14)
         self._winner_avatar = _LotteryAvatarBadge()
         r_row.addWidget(self._winner_avatar, 0, Qt.AlignmentFlag.AlignVCenter)
         r_col = QVBoxLayout()
         r_col.setSpacing(4)
+        r_col.addStretch(1)
         self._winner_name_label = _wrap_label(label("等待抽签", "LotteryWinnerName"))
         self._winner_meta_label = _wrap_label(label("确认范围与课表避让条件后，点击左侧开始抽签。", "Muted"))
         r_col.addWidget(self._winner_name_label)
         r_col.addWidget(self._winner_meta_label)
+        r_col.addStretch(1)
         r_row.addLayout(r_col, 1)
+
+        self._roll_canvas = _LotteryRollCanvas()
+        self._result_stack.addWidget(self._result_static_page)
+        self._result_stack.addWidget(self._roll_canvas)
+        self._result_stack.setCurrentWidget(self._result_static_page)
+        panel_box.addWidget(self._result_stack)
         d_body.addWidget(result_panel, 6)
 
         d_box.addLayout(d_body)
@@ -1212,6 +1715,11 @@ class LotteryPage(QWidget):
 
     # ---------------------------------------------------------------- 状态刷新
     def _apply_logged_out_state(self, reason: str = "") -> None:
+        self._finish_draw_animation(commit_refresh=False)
+        self._preview = None
+        self._preview_failed = False
+        self._roll_canvas.reset()
+        self._result_stack.setCurrentWidget(self._result_static_page)
         self._hero_dot.set_tone("muted")
         self._round_pill.setText("第 1 轮")
         self._eligible_pill.setText("可抽 0 / 0 人")
@@ -1245,6 +1753,14 @@ class LotteryPage(QWidget):
 
     def reload(self) -> None:
         """从 StudentStore 与 LotteryService 重新读取最新唯一数据，刷新全部视图。"""
+        if self._draw_anim_active:
+            pending = self._draw_anim_pending_event
+            self._finish_draw_animation(commit_refresh=False)
+            if pending is not None:
+                self._last_drawn_sid = pending.student_id
+                self._last_drawn_event_id = pending.event_id
+                bare, name, _ = self._student_display(pending.student_id)
+                self._draw_status.setText(f"已抽中：{name}（{bare}）")
         if self._service is None or not self._username:
             self._apply_logged_out_state()
             return
@@ -1346,6 +1862,10 @@ class LotteryPage(QWidget):
             return
         class_name = self._draw_class_combo.currentData()
         force = self._force_check.isChecked()
+        has_active_event = any(
+            event.withdrawn_at is None for event in self._snapshot.current_round.events
+        )
+        self._round_pill.setText(f"第 {self._snapshot.current_round.number} 轮")
         try:
             self._preview = self._service.preview_candidates(
                 at=self._now(),
@@ -1353,9 +1873,23 @@ class LotteryPage(QWidget):
                 force=force,
             )
         except (CryptoError, ValueError, OSError) as exc:
+            self._preview = None
+            self._preview_failed = True
+            self._eligible_pill.setText("可抽人数待刷新")
+            self._first_monday_banner.setVisible(False)
+            self._cand_summary_label.setText(
+                f"候选状态刷新失败：{exc}，请点击「刷新状态」重试。"
+            )
+            _clear_table_widgets(self._candidates_table, CAND_ACTION_COL)
             self._draw_status.setText(f"候选预览失败：{exc}")
             self._draw_btn.setEnabled(False)
+            self._withdraw_last_btn.setEnabled(has_active_event)
             return
+
+        was_failed = self._preview_failed
+        self._preview_failed = False
+        if was_failed and self._draw_status.text().startswith("候选预览失败："):
+            self._draw_status.setText("")
 
         preview = self._preview
         eligible_count = len(preview.eligible)
@@ -1380,9 +1914,6 @@ class LotteryPage(QWidget):
         self._render_candidates_table(preview)
 
         # 同步最近一次抽签撤回按钮状态
-        has_active_event = any(
-            event.withdrawn_at is None for event in self._snapshot.current_round.events
-        )
         self._withdraw_last_btn.setEnabled(has_active_event)
 
     def _refresh_winner_panel(self) -> None:
@@ -1403,10 +1934,15 @@ class LotteryPage(QWidget):
         if target_event is None:
             self._winner_avatar.set_student("", active=False)
             self._winner_name_label.setText("等待抽签")
-            eligible_n = len(self._preview.eligible) if self._preview else 0
-            self._winner_meta_label.setText(
-                f"当前第 {self._snapshot.current_round.number} 轮，共有 {eligible_n} 名可抽取学生。"
-            )
+            if self._preview_failed:
+                self._winner_meta_label.setText(
+                    f"当前第 {self._snapshot.current_round.number} 轮，候选状态刷新失败，请点击「刷新状态」重试。"
+                )
+            else:
+                eligible_n = len(self._preview.eligible) if self._preview else 0
+                self._winner_meta_label.setText(
+                    f"当前第 {self._snapshot.current_round.number} 轮，共有 {eligible_n} 名可抽取学生。"
+                )
             return
 
         bare, name, cls_name = self._student_display(target_event.student_id)
@@ -1427,13 +1963,13 @@ class LotteryPage(QWidget):
             status_text = _EXCLUSION_LABELS.get(cand.exclusion, str(cand.exclusion or ""))
             status_item = _text_item(status_text)
             if cand.exclusion is None:
-                status_item.setForeground(QColor("#15803D"))
+                status_item.setForeground(QColor(COLOR_WB_SECONDARY_DARK))
             elif cand.exclusion == "disabled":
-                status_item.setForeground(QColor("#B91C1C"))
+                status_item.setForeground(QColor(COLOR_DANGER_TEXT))
             elif cand.exclusion in ("in_class", "next_class"):
-                status_item.setForeground(QColor("#B45309"))
+                status_item.setForeground(QColor(COLOR_WB_ACCENT_DARK))
             else:
-                status_item.setForeground(QColor("#1D4ED8"))
+                status_item.setForeground(QColor(COLOR_WB_PRIMARY_DARK))
             self._candidates_table.setItem(idx, CAND_STATUS_COL, status_item)
 
             is_disabled = cand.exclusion == "disabled"
@@ -1485,9 +2021,9 @@ class LotteryPage(QWidget):
                 status_text = "有效"
             status_item = _text_item(status_text)
             if ev.withdrawn_at is not None:
-                status_item.setForeground(QColor("#64748B"))
+                status_item.setForeground(QColor(COLOR_INK_MUTED))
             else:
-                status_item.setForeground(QColor("#15803D"))
+                status_item.setForeground(QColor(COLOR_WB_SECONDARY_DARK))
             self._events_table.setItem(idx, EVENT_STATUS_COL, status_item)
 
             if is_current and ev.withdrawn_at is None:
@@ -1595,7 +2131,9 @@ class LotteryPage(QWidget):
             )
             self._timetable_table.setItem(idx, TT_SLOT_COL, _text_item(entry.slot_key))
             status_item = _text_item("明确无课" if entry.no_class else "有课")
-            status_item.setForeground(QColor("#15803D" if entry.no_class else "#1D4ED8"))
+            status_item.setForeground(
+                QColor(COLOR_WB_SECONDARY_DARK if entry.no_class else COLOR_WB_PRIMARY_DARK)
+            )
             self._timetable_table.setItem(idx, TT_STATUS_COL, status_item)
             self._timetable_table.setItem(
                 idx,
@@ -1666,7 +2204,9 @@ class LotteryPage(QWidget):
             self._exceptions_table.setItem(idx, EXC_DAY_COL, _text_item(item.day.isoformat()))
             self._exceptions_table.setItem(idx, EXC_SLOT_COL, _text_item(item.slot_key))
             status_item = _text_item("明确无课" if item.no_class else "临时有课")
-            status_item.setForeground(QColor("#15803D" if item.no_class else "#B45309"))
+            status_item.setForeground(
+                QColor(COLOR_WB_SECONDARY_DARK if item.no_class else COLOR_WB_ACCENT_DARK)
+            )
             self._exceptions_table.setItem(idx, EXC_STATUS_COL, status_item)
             self._exceptions_table.setItem(
                 idx,
@@ -1702,18 +2242,161 @@ class LotteryPage(QWidget):
             self._disabled_table.setCellWidget(idx, DIS_ACTION_COL, holder)
 
     # ---------------------------------------------------------------- 动作处理
+    def _acquire_anim_clock_suspend(self) -> None:
+        if not self._anim_clock_hold[0]:
+            self._anim_clock_hold[0] = True
+            suspend_breathing_clock()
+
+    def _release_anim_clock_suspend(self) -> None:
+        _release_clock_hold(self._anim_clock_hold)
+
+    def _set_draw_controls_locked(self, locked: bool) -> None:
+        if locked:
+            for widget in (
+                self._draw_btn,
+                self._draw_class_combo,
+                self._force_check,
+                self._withdraw_last_btn,
+                self._next_round_btn,
+                self._refresh_btn,
+            ):
+                widget.setEnabled(False)
+        else:
+            self._draw_class_combo.setEnabled(True)
+            self._force_check.setEnabled(True)
+            self._refresh_btn.setEnabled(True)
+            self._next_round_btn.setEnabled(self._service is not None)
+
+    def _build_animation_reel(
+        self,
+        event: DrawEvent,
+        display_preview: CandidatePreview | None,
+    ) -> tuple[list[_RollCandidateItem], bool]:
+        bare, name, cls_name = self._student_display(event.student_id)
+        winner_item = _RollCandidateItem(
+            student_id=event.student_id,
+            name=name or bare,
+            class_name=cls_name,
+        )
+        if display_preview is None:
+            return [winner_item], True
+
+        eligible_items: list[_RollCandidateItem] = []
+        all_items: list[_RollCandidateItem] = []
+        for cand in display_preview.candidates:
+            item = _RollCandidateItem(
+                student_id=cand.student_id,
+                name=(cand.name or "").strip() or _display_sid(cand.student_id),
+                class_name=(cand.class_name or "").strip() or "未分班",
+            )
+            if cand.student_id == event.student_id:
+                winner_item = item
+            all_items.append(item)
+            # 展示预览可能在 draw() 落盘后读取，本次刚中签学生仍计入本轮陪跑可抽池
+            if cand.exclusion is None or cand.student_id == event.student_id:
+                eligible_items.append(item)
+
+        if len(eligible_items) >= 2:
+            pool = eligible_items
+        elif len(all_items) >= 2:
+            pool = all_items
+        else:
+            pool = [winner_item]
+        return _build_roll_reel(winner_item, pool)
+
+    def _read_animation_preview(
+        self,
+        *,
+        at: datetime,
+        class_name: str | None,
+        force: bool,
+    ) -> CandidatePreview | None:
+        """获取动画陪跑所需的只读候选预览；失败时安全降级为单卡展示。"""
+        if self._service is None:
+            return None
+        try:
+            return self._service.preview_candidates(
+                at=at,
+                class_name=class_name,
+                force=force,
+            )
+        except (CryptoError, ValueError, OSError) as exc:
+            logger.debug("抽签动画候选预览降级为单卡模式: %s", exc)
+            return None
+
+    def _start_draw_animation(
+        self,
+        event: DrawEvent,
+        display_preview: CandidatePreview | None,
+    ) -> None:
+        self._draw_anim_active = True
+        self._draw_anim_pending_event = event
+        self._set_draw_controls_locked(True)
+        self._draw_status.setText("正在随机抽取候选学生…")
+        # 遮罩底层静态卡片文本，防止切换前后闪现未定格结果
+        self._winner_avatar.set_student("", active=False)
+        self._winner_name_label.setText("正在抽取")
+        self._winner_meta_label.setText("请稍候，即将揭晓本次抽签结果。")
+
+        reel, single_candidate = self._build_animation_reel(event, display_preview)
+        self._roll_canvas.start(reel, single_candidate=single_candidate)
+        self._result_stack.setCurrentWidget(self._roll_canvas)
+        self._acquire_anim_clock_suspend()
+        self._draw_anim_elapsed.restart()
+        self._draw_anim_timer.start()
+
+    def _on_draw_anim_tick(self) -> None:
+        if not self._draw_anim_active:
+            self._draw_anim_timer.stop()
+            return
+        elapsed = float(self._draw_anim_elapsed.elapsed())
+        self._roll_canvas.set_elapsed(elapsed)
+        if elapsed >= float(self._draw_anim_duration_ms):
+            self._finish_draw_animation(commit_refresh=True)
+
+    def _commit_draw_result(self, event: DrawEvent) -> None:
+        self._last_drawn_sid = event.student_id
+        self._last_drawn_event_id = event.event_id
+        self.reload()
+        if self._preview is not None and not self._preview_failed:
+            bare, name, _ = self._student_display(event.student_id)
+            self._draw_status.setText(f"已抽中：{name}（{bare}）")
+        self.lottery_changed.emit()
+
+    def _finish_draw_animation(self, *, commit_refresh: bool) -> None:
+        was_active = self._draw_anim_active
+        self._draw_anim_active = False
+        self._draw_anim_timer.stop()
+        self._release_anim_clock_suspend()
+
+        event = self._draw_anim_pending_event
+        self._draw_anim_pending_event = None
+        if not was_active:
+            return
+
+        self._roll_canvas.reset()
+        self._result_stack.setCurrentWidget(self._result_static_page)
+        self._set_draw_controls_locked(False)
+
+        if commit_refresh and event is not None and self._service is not None:
+            self._commit_draw_result(event)
+
     def draw_once(
         self,
         *,
         class_name: str | None = None,
         force: bool = False,
+        animate: bool = True,
     ) -> DrawEvent | None:
-        """执行一次原子抽签并刷新界面（供按钮及工作台卡片复用）。"""
+        """执行一次原子抽签并按需播放过渡动画（供按钮及工作台卡片复用）。"""
+        if self._draw_anim_active:
+            return None
         if self._service is None or self._snapshot is None:
             return None
+        now = self._now()
         try:
             event = self._service.draw(
-                at=self._now(),
+                at=now,
                 class_name=class_name,
                 force=force,
                 expected_round=self._snapshot.current_round.number,
@@ -1730,21 +2413,27 @@ class LotteryPage(QWidget):
             QMessageBox.warning(self, "抽签未完成", str(exc))
             return None
 
-        self._last_drawn_sid = event.student_id
-        self._last_drawn_event_id = event.event_id
-        bare, name, _ = self._student_display(event.student_id)
-        self._draw_status.setText(f"已抽中：{name}（{bare}）")
-        self.reload()
-        self.lottery_changed.emit()
+        if animate and is_breathing_enabled():
+            display_preview = self._read_animation_preview(
+                at=now,
+                class_name=class_name,
+                force=force,
+            )
+            self._start_draw_animation(event, display_preview)
+            return event
+
+        self._commit_draw_result(event)
         return event
 
     def _on_draw_clicked(self) -> None:
+        if self._draw_anim_active:
+            return
         class_name = self._draw_class_combo.currentData()
         force = self._force_check.isChecked()
         self.draw_once(class_name=class_name, force=force)
 
     def _on_withdraw_latest(self) -> None:
-        if self._snapshot is None:
+        if self._draw_anim_active or self._snapshot is None:
             return
         active = [ev for ev in self._snapshot.current_round.events if ev.withdrawn_at is None]
         if not active:
@@ -1752,7 +2441,7 @@ class LotteryPage(QWidget):
         self._withdraw_event(active[-1].event_id)
 
     def _withdraw_event(self, event_id: str) -> None:
-        if self._service is None:
+        if self._draw_anim_active or self._service is None:
             return
         try:
             changed = self._service.withdraw(event_id, at=self._now())
@@ -1770,7 +2459,7 @@ class LotteryPage(QWidget):
         self.reload()
 
     def _on_next_round(self) -> None:
-        if self._service is None or self._snapshot is None:
+        if self._draw_anim_active or self._service is None or self._snapshot is None:
             return
         current_num = self._snapshot.current_round.number
         answer = QMessageBox.question(
@@ -1802,7 +2491,7 @@ class LotteryPage(QWidget):
         self.lottery_changed.emit()
 
     def _toggle_disabled(self, sid: str, disabled: bool) -> None:
-        if self._service is None:
+        if self._draw_anim_active or self._service is None:
             return
         try:
             self._service.set_disabled(sid, disabled=disabled)

@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.party import LegacyPartyRecord
 from core.party_branch_parser import BranchDraft, parse_branch_text
 from ui.materials import BreathingIndicator, make_glass_card, make_page_hero
 from ui.tokens import (
@@ -78,6 +79,7 @@ from ui.tokens import (
 __all__ = [
     "ACTION_COLUMN",
     "COLUMN_TITLES",
+    "LEGACY_COLUMN_TITLES",
     "NAME_COLUMN",
     "ORG_PATH_COLUMN",
     "PartyBranchImportDialog",
@@ -92,6 +94,14 @@ NAME_COLUMN: int = COLUMN_TITLES.index("支部名称")
 ORG_PATH_COLUMN: int = COLUMN_TITLES.index("所属上级路径")
 STATUS_COLUMN: int = COLUMN_TITLES.index("状态与说明")
 ACTION_COLUMN: int = COLUMN_TITLES.index("操作")
+
+#: 旧版待迁入明细表列标题（唯一来源）
+LEGACY_COLUMN_TITLES: tuple[str, ...] = ("姓名", "学号", "阶段", "学年", "状态说明")
+_LEGACY_NAME_COL: int = LEGACY_COLUMN_TITLES.index("姓名")
+_LEGACY_SID_COL: int = LEGACY_COLUMN_TITLES.index("学号")
+_LEGACY_STAGE_COL: int = LEGACY_COLUMN_TITLES.index("阶段")
+_LEGACY_YEAR_COL: int = LEGACY_COLUMN_TITLES.index("学年")
+_LEGACY_STATE_COL: int = LEGACY_COLUMN_TITLES.index("状态说明")
 
 _DEFAULT_DIALOG_SIZE = (980, 620)
 _MIN_DIALOG_SIZE = (780, 520)
@@ -211,6 +221,29 @@ def _dialog_stylesheet() -> str:
         f"  color: {COLOR_INK_HEADING};"
         f"  font-size: {FONT_BASE}px;"
         f"  font-weight: 600;"
+        f"}}"
+        f"QLabel#LegacyDetailHint {{"
+        f"  color: {COLOR_INK_MUTED};"
+        f"  font-size: {FONT_XS}px;"
+        f"}}"
+        f"QTableWidget#PartyLegacyDetailTable {{"
+        f"  background: {COLOR_SURFACE};"
+        f"  alternate-background-color: {COLOR_SURFACE_ALT};"
+        f"  border: 1px solid {COLOR_LINE};"
+        f"  border-radius: 6px;"
+        f"  gridline-color: {COLOR_LINE};"
+        f"  outline: none;"
+        f"  font-size: {FONT_SM}px;"
+        f"}}"
+        f"QTableWidget#PartyLegacyDetailTable QHeaderView::section {{"
+        f"  background: {COLOR_SURFACE_ALT};"
+        f"  color: {COLOR_INK_HEADING};"
+        f"  border: none;"
+        f"  border-right: 1px solid {COLOR_LINE};"
+        f"  border-bottom: 1px solid {COLOR_LINE_DARK};"
+        f"  padding: 4px 6px;"
+        f"  font-size: {FONT_XS}px;"
+        f"  font-weight: 700;"
         f"}}"
         f"QComboBox#LegacyMigrateCombo {{"
         f"  background: {COLOR_SURFACE};"
@@ -402,6 +435,7 @@ class PartyBranchImportDialog(QDialog):
         *,
         has_legacy_data: bool = False,
         legacy_count: int = 0,
+        legacy_records: Sequence[LegacyPartyRecord] | None = None,
         existing_branches: Sequence[tuple[str, str]] = (),
         on_submit: Callable[[list[BranchDraft], str], Any] | None = None,
         initial_text: str = "",
@@ -415,8 +449,20 @@ class PartyBranchImportDialog(QDialog):
         self.resize(_initial_dialog_size(parent))
         self.setStyleSheet(_dialog_stylesheet())
 
-        self._has_legacy_data = bool(has_legacy_data)
-        self._legacy_count = max(0, int(legacy_count))
+        if legacy_records is not None:
+            self._legacy_records: tuple[LegacyPartyRecord, ...] = tuple(legacy_records)
+            self._legacy_count = len(self._legacy_records)
+            self._has_legacy_data = bool(self._legacy_records)
+            self._legacy_migratable_count = sum(
+                1 for r in self._legacy_records if not bool(getattr(r, "missing_sid", False))
+            )
+            self._legacy_missing_sid_count = self._legacy_count - self._legacy_migratable_count
+        else:
+            self._legacy_records = ()
+            self._has_legacy_data = bool(has_legacy_data)
+            self._legacy_count = max(0, int(legacy_count))
+            self._legacy_migratable_count = self._legacy_count
+            self._legacy_missing_sid_count = 0
         self._existing_branches = _normalize_existing_branches(existing_branches)
         self._on_submit = on_submit
         self._debounce_ms = max(0, int(debounce_ms))
@@ -496,15 +542,19 @@ class PartyBranchImportDialog(QDialog):
         self._splitter = splitter
         root.addWidget(splitter, 1)
 
-        # 3. 历史迁入区（仅当 has_legacy_data=True 时展示）
+        # 3. 历史迁入区（仅当 has_legacy_data=True 时展示；若传入 legacy_records 则直接展示明细表）
         self._legacy_panel = QFrame(self)
         self._legacy_panel.setObjectName("LegacyMigratePanel")
-        legacy_layout = QHBoxLayout(self._legacy_panel)
-        legacy_layout.setContentsMargins(14, 10, 14, 10)
+        legacy_outer = QVBoxLayout(self._legacy_panel)
+        legacy_outer.setContentsMargins(14, 10, 14, 10)
+        legacy_outer.setSpacing(8)
+
+        legacy_layout = QHBoxLayout()
+        legacy_layout.setContentsMargins(0, 0, 0, 0)
         legacy_layout.setSpacing(10)
 
         self._legacy_label = _make_plain_label(
-            f"将历史党建记录（{self._legacy_count} 条）迁入",
+            self._legacy_title_text(),
             "LegacyMigrateLabel",
         )
         legacy_layout.addWidget(self._legacy_label)
@@ -518,8 +568,36 @@ class PartyBranchImportDialog(QDialog):
         self._legacy_combo.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
-        self._legacy_combo.currentIndexChanged.connect(self._sync_legacy_combo_tooltip)
+        self._legacy_combo.currentIndexChanged.connect(self._on_legacy_combo_changed)
         legacy_layout.addWidget(self._legacy_combo, 1)
+        legacy_outer.addLayout(legacy_layout)
+
+        self._legacy_detail_hint = _make_plain_label("", "LegacyDetailHint", word_wrap=True)
+        self._legacy_detail_hint.setVisible(False)
+        legacy_outer.addWidget(self._legacy_detail_hint)
+
+        self._legacy_detail_table = QTableWidget(0, len(LEGACY_COLUMN_TITLES), self._legacy_panel)
+        self._legacy_detail_table.setObjectName("PartyLegacyDetailTable")
+        self._legacy_detail_table.setHorizontalHeaderLabels(list(LEGACY_COLUMN_TITLES))
+        self._legacy_detail_table.setAlternatingRowColors(True)
+        self._legacy_detail_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._legacy_detail_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self._legacy_detail_table.verticalHeader().setVisible(False)
+        self._legacy_detail_table.verticalHeader().setDefaultSectionSize(28)
+        legacy_header = self._legacy_detail_table.horizontalHeader()
+        legacy_header.setMinimumHeight(28)
+        legacy_header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._legacy_detail_table.setColumnWidth(_LEGACY_NAME_COL, 100)
+        self._legacy_detail_table.setColumnWidth(_LEGACY_SID_COL, 110)
+        self._legacy_detail_table.setColumnWidth(_LEGACY_STAGE_COL, 118)
+        self._legacy_detail_table.setColumnWidth(_LEGACY_YEAR_COL, 98)
+        legacy_header.setSectionResizeMode(_LEGACY_NAME_COL, QHeaderView.ResizeMode.Interactive)
+        legacy_header.setSectionResizeMode(_LEGACY_SID_COL, QHeaderView.ResizeMode.Interactive)
+        legacy_header.setSectionResizeMode(_LEGACY_STAGE_COL, QHeaderView.ResizeMode.Interactive)
+        legacy_header.setSectionResizeMode(_LEGACY_YEAR_COL, QHeaderView.ResizeMode.Interactive)
+        legacy_header.setSectionResizeMode(_LEGACY_STATE_COL, QHeaderView.ResizeMode.Stretch)
+        self._populate_legacy_detail_table()
+        legacy_outer.addWidget(self._legacy_detail_table)
 
         self._legacy_panel.setVisible(self._has_legacy_data)
         root.addWidget(self._legacy_panel)
@@ -697,6 +775,13 @@ class PartyBranchImportDialog(QDialog):
     @property
     def legacy_panel(self) -> QWidget:
         return self._legacy_panel
+
+    @property
+    def legacy_detail_table(self) -> QTableWidget:
+        return self._legacy_detail_table
+
+    def legacy_records(self) -> tuple[LegacyPartyRecord, ...]:
+        return self._legacy_records
 
     @property
     def submit_button(self) -> QPushButton:
@@ -1141,28 +1226,122 @@ class PartyBranchImportDialog(QDialog):
         self._table.setRowHeight(row, needed)
 
     # ------------------------------------------------------------------ 历史迁入下拉与统计
+    def _legacy_title_text(self) -> str:
+        if not self._legacy_records:
+            return f"将历史党建记录（{self._legacy_count} 条）迁入"
+        if self._legacy_missing_sid_count > 0:
+            return (
+                f"待迁入旧版党建记录：可迁入 {self._legacy_migratable_count} 条"
+                f"（共 {self._legacy_count} 条，另有 {self._legacy_missing_sid_count} 条缺学号不可迁），迁入至"
+            )
+        return f"待迁入旧版党建记录（{self._legacy_migratable_count} 条可迁入），迁入至"
+
+    def _populate_legacy_detail_table(self) -> None:
+        records = self._legacy_records
+        if not records:
+            self._legacy_detail_hint.setVisible(False)
+            self._legacy_detail_table.setRowCount(0)
+            self._legacy_detail_table.setVisible(False)
+            return
+
+        if self._legacy_missing_sid_count > 0:
+            self._legacy_detail_hint.setText(
+                f"共检测到 {self._legacy_count} 条旧版待处理记录，其中 {self._legacy_migratable_count} 条可直接迁入；"
+                f"{self._legacy_missing_sid_count} 条因缺少学号暂不可迁入（请在学生档案补齐学号）。"
+            )
+        else:
+            self._legacy_detail_hint.setText(
+                f"共 {self._legacy_migratable_count} 条待迁入旧版党建记录（含归档学生），选择目标党支部即可一并迁入。"
+            )
+        self._legacy_detail_hint.setVisible(True)
+
+        table = self._legacy_detail_table
+        table.setRowCount(len(records))
+        for row, record in enumerate(records):
+            name = str(getattr(record, "name", "") or "").strip() or "—"
+            missing_sid = bool(getattr(record, "missing_sid", False))
+            sid = "缺少学号" if missing_sid else (str(getattr(record, "student_id", "") or "").strip() or "—")
+            stage = str(getattr(record, "stage", "") or "").strip() or "—"
+            year = str(getattr(record, "year", "") or "").strip() or "—"
+            archived = bool(getattr(record, "archived", False))
+            if missing_sid:
+                status_text = "不可迁入：缺少学号，补齐学号后可续迁"
+            elif archived:
+                status_text = "归档学生 · 可迁入"
+            else:
+                status_text = "在册学生 · 可迁入"
+
+            cells = (
+                (_LEGACY_NAME_COL, name),
+                (_LEGACY_SID_COL, sid),
+                (_LEGACY_STAGE_COL, stage),
+                (_LEGACY_YEAR_COL, year),
+                (_LEGACY_STATE_COL, status_text),
+            )
+            for col, text in cells:
+                item = QTableWidgetItem(text)
+                item.setToolTip(text)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                table.setItem(row, col, item)
+            table.setRowHeight(row, 28)
+
+        visible_rows = min(3, len(records))
+        table_h = 32 + visible_rows * 28 + 4
+        table.setMinimumHeight(min(table_h, 120))
+        table.setMaximumHeight(124)
+        table.setVisible(True)
+
+    def _on_legacy_combo_changed(self) -> None:
+        self._sync_legacy_combo_tooltip()
+        self._sync_submit_button_text()
+
+    def _sync_submit_button_text(self) -> None:
+        if not hasattr(self, "_submit_button"):
+            return
+        if self._can_migrate_existing_only():
+            self._submit_button.setText("确认迁入旧记录")
+        else:
+            self._submit_button.setText("确认创建支部")
+
+    def _can_migrate_existing_only(self) -> bool:
+        if self._parse_error or self._entries or not self._has_legacy_data:
+            return False
+        if self._legacy_records and self._legacy_migratable_count <= 0:
+            return False
+        target = self.migrate_target()
+        existing_ids = {b[0] for b in self._existing_branches}
+        return bool(target and target in existing_ids)
+
     def _refresh_legacy_combo(self) -> None:
         if not self._has_legacy_data:
             self._legacy_panel.setVisible(False)
+            self._sync_submit_button_text()
             return
         self._legacy_panel.setVisible(True)
-        self._legacy_label.setText(f"将历史党建记录（{self._legacy_count} 条）迁入")
+        self._legacy_label.setText(self._legacy_title_text())
 
         previous_id = str(self._legacy_combo.currentData() or "")
-        options: list[tuple[str, str, str]] = [
-            ("暂不迁入", "", "仅创建党支部，暂不迁移旧版党建阶段记录"),
-        ]
-        for draft in self.checked_drafts():
-            label_text = (
-                f"新建 · {draft.name}（{draft.org_path}）"
-                if draft.org_path
-                else f"新建 · {draft.name}"
-            )
-            options.append((label_text, draft.temp_id, f"迁入本次新建支部：{label_text}"))
+        if self._legacy_records and self._legacy_migratable_count <= 0:
+            options: list[tuple[str, str, str]] = [
+                ("当前无可迁入记录（均缺少学号）", "", "请先在学生档案中补齐学号后再迁入"),
+            ]
+            self._legacy_combo.setEnabled(False)
+        else:
+            self._legacy_combo.setEnabled(True)
+            options = [
+                ("暂不迁入", "", "仅创建党支部，暂不迁移旧版党建阶段记录"),
+            ]
+            for draft in self.checked_drafts():
+                label_text = (
+                    f"新建 · {draft.name}（{draft.org_path}）"
+                    if draft.org_path
+                    else f"新建 · {draft.name}"
+                )
+                options.append((label_text, draft.temp_id, f"迁入本次新建支部：{label_text}"))
 
-        for branch_id, branch_label in self._existing_branches:
-            label_text = f"已有 · {branch_label}"
-            options.append((label_text, branch_id, f"迁入已有支部：{branch_label}"))
+            for branch_id, branch_label in self._existing_branches:
+                label_text = f"已有 · {branch_label}"
+                options.append((label_text, branch_id, f"迁入已有支部：{branch_label}"))
 
         blocker = QSignalBlocker(self._legacy_combo)
         try:
@@ -1178,6 +1357,7 @@ class PartyBranchImportDialog(QDialog):
         finally:
             blocker.unblock()
         self._sync_legacy_combo_tooltip()
+        self._sync_submit_button_text()
 
     def _sync_legacy_combo_tooltip(self) -> None:
         idx = self._legacy_combo.currentIndex()
@@ -1212,6 +1392,7 @@ class PartyBranchImportDialog(QDialog):
         has_checked = checked > 0
         self._select_valid_button.setEnabled(has_valid_choices)
         self._clear_selection_button.setEnabled(has_checked)
+        self._sync_submit_button_text()
 
     # ------------------------------------------------------------------ 提交与错误提示
     def _show_error(self, message: str) -> None:
@@ -1237,7 +1418,8 @@ class PartyBranchImportDialog(QDialog):
             return False
 
         confirmed = self.checked_drafts()
-        if not confirmed:
+        migrate_existing_only = self._can_migrate_existing_only()
+        if not confirmed and not migrate_existing_only:
             if not self._entries:
                 self._show_error("请先粘贴组织架构文本并解析出至少一个党支部。")
             else:

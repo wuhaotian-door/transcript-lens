@@ -20,10 +20,12 @@ Spec 八：``fade_in`` / ``fade_out`` / ``switch_stack``。
 
 from __future__ import annotations
 
+from math import hypot
 import sys
 import time
 import traceback
 from typing import Callable
+import weakref
 
 from PySide6.QtCore import (
     Property,
@@ -31,17 +33,23 @@ from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
     QObject,
+    QPoint,
+    QPointF,
     QPropertyAnimation,
+    QRect,
     Qt,
     QTimer,
 )
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPixmap, QRadialGradient, QRegion
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QGraphicsDropShadowEffect,
     QGraphicsOpacityEffect,
     QWidget,
 )
+
+from ui.tokens import COLOR_INK_HEADING, COLOR_PAGE_BG
 
 __all__ = [
     "FADE_IN_MS",
@@ -49,13 +57,19 @@ __all__ = [
     "LOCK_TIMEOUT_MS",
     "SHADOW_BLUR",
     "SHADOW_OFFSET",
+    "SWITCH_DURATION_MS",
+    "SWITCH_NEW_SHIFT_PX",
+    "SWITCH_OLD_SHIFT_PX",
     "StackSwitcher",
     "apply_shadow",
+    "cancel_reveal",
     "clear_effect",
     "effect_of",
     "fade_in",
     "fade_out",
+    "is_alive",
     "make_card",
+    "reveal_page",
     "set_opacity",
     "window_fade",
     "window_fade_in",
@@ -90,6 +104,13 @@ FADE_OUT_MS = 0
 #: 卡片阴影参数（Spec 一：blurRadius=18，offset=(0, 2)）
 SHADOW_BLUR = 18
 SHADOW_OFFSET = 2
+
+#: 切页双快照过渡时长（ms，OutCubic 缓动，180–220ms 丝滑区间）。
+SWITCH_DURATION_MS = 200
+
+#: 切页过渡中旧页反向位移上限与新页滑入位移（逻辑像素）。
+SWITCH_OLD_SHIFT_PX = 4.0
+SWITCH_NEW_SHIFT_PX = 12.0
 
 #: 切页锁的最长持有时间。超过就把这一页**直接落到位**（见 :meth:`StackSwitcher._force_finish`）。
 #:
@@ -202,7 +223,7 @@ def apply_shadow(
     *,
     blur: int = SHADOW_BLUR,
     dy: int = SHADOW_OFFSET,
-    color: str = "#0F172A",
+    color: str = COLOR_INK_HEADING,
     alpha: int = 26,
 ) -> QGraphicsDropShadowEffect:
     """给卡片挂一层**真阴影**。
@@ -317,12 +338,70 @@ def _resume_breathing_clock_safe() -> None:
         pass
 
 
-#: 切页幕布底色（与 ui/styles.qss 中 QFrame#WindowRoot / QWidget#PageCover 一致）
-_PAGE_COVER_RGB = (0xF1, 0xF5, 0xF9)
+def _cleanup_clock_guard(guard: list[bool]) -> None:
+    """StackSwitcher 析构时仅按布尔标记恢复未配对的呼吸时钟，不捕获实例强引用。"""
+    if guard[0]:
+        guard[0] = False
+        _resume_breathing_clock_safe()
+
+
+def _is_motion_enabled() -> bool:
+    """读取「减弱动效」开关状态（未关闭轻呼吸动效时返回 True）。"""
+    try:
+        from ui.materials import is_breathing_enabled
+
+        return bool(is_breathing_enabled())
+    except Exception:  # noqa: BLE001 - 材质模块异常时不阻断切页
+        return True
+
+
+def _resolve_stack_backdrop(stack: QWidget) -> QColor:
+    """解析内容区底色：显式自填底色的控件沿用调色板，其余统一使用令牌页面底色。"""
+    if stack.autoFillBackground():
+        col = stack.palette().color(stack.backgroundRole())
+        if col.isValid() and col.alpha() > 0:
+            return QColor(col.red(), col.green(), col.blue(), 255)
+    return QColor(COLOR_PAGE_BG)
+
+
+def _sync_layout(widget: QWidget) -> None:
+    """在抓取新页快照前同步刷新布局，避免首次切入时捕获未排版的控件几何。"""
+    widget.ensurePolished()
+    layout = widget.layout()
+    if layout is not None:
+        layout.update()
+    if QApplication.instance() is not None:
+        QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
+
+
+def _capture_snapshot(widget: QWidget, backdrop: QColor) -> QPixmap | None:
+    """按设备像素比采集内容区离屏快照（全程零 QGraphicsOpacityEffect）。"""
+    if not is_alive(widget):
+        return None
+    size = widget.size()
+    if size.width() <= 0 or size.height() <= 0:
+        return None
+    dpr = max(1.0, float(widget.devicePixelRatioF()))
+    phys_w = max(1, int(round(size.width() * dpr)))
+    phys_h = max(1, int(round(size.height() * dpr)))
+    pix = QPixmap(phys_w, phys_h)
+    pix.setDevicePixelRatio(dpr)
+    pix.fill(backdrop)
+    try:
+        widget.render(
+            pix,
+            QPoint(),
+            QRegion(),
+            QWidget.RenderFlag.DrawChildren,
+        )
+    except Exception:  # noqa: BLE001 - 快照失败交由上层退回瞬切落位
+        traceback.print_exc()
+        return None
+    return pix if not pix.isNull() else None
 
 
 class _PageCover(QWidget):
-    """切页时盖住内容区的一层**纯色幕布**。
+    """切页时盖住内容区的纯 QPainter 过渡覆盖层。
 
     ★★ 为什么要有这个东西（这是"切页后界面略微抖动"的正解）★★
 
@@ -331,24 +410,122 @@ class _PageCover(QWidget):
     **文字的光栅化方式不一样**（没有 ClearType，字形的次像素取整也不同）。
     动画跑完、效果一摘，整页**重新光栅化一遍** —— 所有字都换了个画法。
 
-    修法：**页面和幕布都不挂 QGraphicsOpacityEffect**。幕布直接用
-    ``QPainter.fillRect`` 绘制带透明度的纯色 ``#F1F5F9``，由
-    ``QPropertyAnimation`` 驱动 ``coverOpacity`` 从 1.0 过渡到 0.0：
-    零离屏 pixmap 分配、零二次光栅化、且动画结束无需额外摘除效果。
+    现行双方案均 **严禁给页面或幕布挂 QGraphicsOpacityEffect**：
+    1. ``StackSwitcher`` 主导航切页：切页前采集旧页快照、``setCurrentIndex`` 后
+       在原位采集新页快照，在覆盖层内以纯 ``QPainter`` 完成 ``200ms OutCubic``
+       双快照叠化与轻微方向位移（旧页反向 ≤4px、新页滑入 ≤12px），末帧原位撤罩，
+       真实控件始终静止于最终位置；
+    2. ``reveal_page()`` 子页/表单切换：无快照时沿用方向光带或点击水波自绘。
     """
 
-    def __init__(self, parent: QWidget) -> None:
+    def __init__(
+        self,
+        parent: QWidget,
+        *,
+        req_id: int = 0,
+        is_request_valid: Callable[[], bool] | None = None,
+    ) -> None:
         super().__init__(parent)
+        self.req_id: int = int(req_id)
+        self._is_request_valid: Callable[[], bool] | None = is_request_valid
+        self.origin = None
+        self.reverse = False
         self._cover_opacity: float = 1.0
+        self._progress: float = 0.0
+        self._old_snapshot: QPixmap | None = None
+        self._new_snapshot: QPixmap | None = None
+        self._layer_buf: QPixmap | None = None
+        self._backdrop: QColor = QColor(COLOR_PAGE_BG)
         self._anim: QPropertyAnimation | None = None
         self._deadline: QTimer | None = None
+        self._on_done_cb: Callable[[], None] | None = None
         self._done = False
+        self._anim_gen: int = 0
+        self._stale_cleanup_queued: bool = False
         self.setObjectName("PageCover")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setGeometry(parent.rect())
+
+    def _has_valid_request(self) -> bool:
+        """校验当前覆盖层是否仍归属于有效切页请求。"""
+        if self._is_request_valid is None:
+            return True
+        try:
+            return bool(self._is_request_valid())
+        except Exception:  # noqa: BLE001 - 校验异常视作过期，防止遮罩滞留
+            return False
+
+    def _dispose_if_stale(self) -> None:
+        self._stale_cleanup_queued = False
+        if is_alive(self) and not self._has_valid_request():
+            self.hide()
+            self.deleteLater()
+
+    def _retire_stale(self) -> None:
+        """过期覆盖层立即清空快照与动画，并在下一事件循环安全隐藏销毁。"""
+        self.cancel()
+        if not self._stale_cleanup_queued:
+            self._stale_cleanup_queued = True
+            QTimer.singleShot(0, self, self._dispose_if_stale)
+
+    def set_snapshots(
+        self,
+        old_snapshot: QPixmap,
+        new_snapshot: QPixmap,
+        *,
+        reverse: bool = False,
+        backdrop: QColor | None = None,
+    ) -> None:
+        """注入起止两帧离屏快照，切换为纯 QPainter 双快照叠化滑入模式。"""
+        self._old_snapshot = old_snapshot
+        self._new_snapshot = new_snapshot
+        self._layer_buf = None
+        self.reverse = bool(reverse)
+        if backdrop is not None:
+            self._backdrop = QColor(backdrop.red(), backdrop.green(), backdrop.blue(), 255)
+        self._progress = 0.0
+        self._cover_opacity = 1.0
+
+    def clear_snapshots(self) -> None:
+        """立即释放持有的页面离屏快照与复用缓冲引用。"""
+        self._old_snapshot = None
+        self._new_snapshot = None
+        self._layer_buf = None
+
+    def _ensure_layer_buf(self, template: QPixmap) -> QPixmap:
+        """按模板物理尺寸与设备像素比复用顶层合成缓冲。"""
+        buf = self._layer_buf
+        target_size = template.size()
+        target_dpr = template.devicePixelRatio()
+        if (
+            buf is None
+            or buf.isNull()
+            or buf.size() != target_size
+            or abs(buf.devicePixelRatio() - target_dpr) > 1e-6
+        ):
+            buf = QPixmap(target_size)
+            buf.setDevicePixelRatio(target_dpr)
+            self._layer_buf = buf
+        return buf
+
+    @staticmethod
+    def _draw_snapshot(painter: QPainter, pix: QPixmap | None, offset_x: float) -> None:
+        if pix is None or pix.isNull():
+            return
+        painter.save()
+        if abs(offset_x) > 1e-3:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.drawPixmap(QPointF(offset_x, 0.0), pix)
+        painter.restore()
+
+    def eventFilter(self, obj, event):
+        if not self._done and is_alive(self) and event.type() == QEvent.Type.Resize:
+            if self._old_snapshot is None and self._new_snapshot is None:
+                self.setGeometry(obj.rect())
+        return False
 
     def _get_cover_opacity(self) -> float:
         return self._cover_opacity
@@ -361,17 +538,102 @@ class _PageCover(QWidget):
 
     coverOpacity = Property(float, _get_cover_opacity, _set_cover_opacity)
 
-    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        alpha = int(round(self._cover_opacity * 255.0))
-        if alpha <= 0:
+    def _get_progress(self) -> float:
+        return self._progress
+
+    def _set_progress(self, value: float) -> None:
+        clamped = max(0.0, min(1.0, float(value)))
+        if clamped != self._progress:
+            self._progress = clamped
+            self._cover_opacity = 1.0 - clamped
+            self.update()
+
+    transitionProgress = Property(float, _get_progress, _set_progress)
+
+    def _paint_snapshots(self, painter: QPainter, dirty_rect: QRect) -> None:
+        p = max(0.0, min(1.0, float(self._progress)))
+        direction = -1.0 if self.reverse else 1.0
+        old_x = -direction * SWITCH_OLD_SHIFT_PX * p
+        new_x = direction * SWITCH_NEW_SHIFT_PX * (1.0 - p)
+        old_alpha = max(0.0, min(1.0, 1.0 - p))
+        new_alpha = max(0.0, min(1.0, p))
+
+        painter.fillRect(dirty_rect, self._backdrop)
+        if new_alpha <= 0.0:
+            self._draw_snapshot(painter, self._old_snapshot, old_x)
             return
-        painter = QPainter(self)
-        painter.fillRect(event.rect(), QColor(*_PAGE_COVER_RGB, alpha))
-        painter.end()
+        if old_alpha <= 0.0:
+            self._draw_snapshot(painter, self._new_snapshot, new_x)
+            return
+
+        # 底层全不透明绘制旧页快照，再将全不透明的“底色 + 新页快照”顶层缓冲按 opacity=p 叠画，
+        # 使双页重叠区严格保持 (1 - p) * old + p * new，避免半透明两层叠加混入底色。
+        self._draw_snapshot(painter, self._old_snapshot, old_x)
+        new_snap = self._new_snapshot
+        if new_snap is not None and not new_snap.isNull():
+            buf = self._ensure_layer_buf(new_snap)
+            buf.fill(self._backdrop)
+            with QPainter(buf) as layer_painter:
+                self._draw_snapshot(layer_painter, new_snap, new_x)
+            painter.save()
+            painter.setOpacity(new_alpha)
+            painter.drawPixmap(QPointF(0.0, 0.0), buf)
+            painter.restore()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if self._done or not self.width() or not self.height():
+            return
+        if not self._has_valid_request():
+            self._retire_stale()
+            return
+        if self._old_snapshot is not None and self._new_snapshot is not None:
+            with QPainter(self) as painter:
+                self._paint_snapshots(painter, event.rect())
+            return
+        remaining = self._cover_opacity
+        if remaining <= 0:
+            return
+        with QPainter(self) as painter:
+            if self.origin is not None:
+                self._water(painter, 1.0 - remaining)
+                return
+            # 光带随导航方向掠过，控件、滚动条和鼠标命中区始终在最终位置。
+            w, h = self.width(), self.height()
+            forward = -1 if self.reverse else 1
+            edge = (1 - remaining) * 1.8 - .4
+            x = w * (edge if forward > 0 else 1 - edge)
+            band = QLinearGradient(x - forward * w * .45, h * .4, x + forward * w * .45, h * .6)
+            bg = self._backdrop
+            band.setColorAt(0, QColor(bg.red(), bg.green(), bg.blue(), 0))
+            band.setColorAt(.45, QColor(217, 236, 249, 94))
+            band.setColorAt(.62, QColor(255, 248, 227, 130))
+            band.setColorAt(1, QColor(bg.red(), bg.green(), bg.blue(), 222))
+            painter.setOpacity(min(1., remaining * 3))
+            painter.fillRect(event.rect(), band)
+
+    def _water(self, painter, progress):
+        w, h = self.width(), self.height()
+        center = QPointF(self.origin.x()*w, self.origin.y()*h)
+        far = hypot(max(center.x(), w-center.x()), max(center.y(), h-center.y()))
+        radius = (far+55)*progress
+        wave = QRadialGradient(center, radius+45)
+        wave.setColorAt(max(0., (radius-50)/(radius+45)), QColor(235, 247, 255, 0))
+        wave.setColorAt(radius/(radius+45), QColor(157, 203, 231, 126))
+        wave.setColorAt((radius+5)/(radius+45), QColor(255, 238, 196, 198))
+        wave.setColorAt(1, QColor(255, 255, 255, 248))
+        painter.setOpacity(min(1., (1-progress)*5))
+        painter.fillRect(self.rect(), wave)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QColor(111, 176, 209, 88))
+        painter.drawEllipse(center, radius*.79, radius*.79)
 
     def _cleanup_anim(self) -> None:
-        if self._deadline is not None and is_alive(self._deadline) and self._deadline.isActive():
-            self._deadline.stop()
+        deadline = self._deadline
+        self._deadline = None
+        if deadline is not None and is_alive(deadline):
+            if deadline.isActive():
+                deadline.stop()
+            deadline.deleteLater()
         anim = self._anim
         self._anim = None
         if anim is not None and is_alive(anim):
@@ -384,52 +646,109 @@ class _PageCover(QWidget):
                 _KEEP.pop(id(self), None)
             anim.deleteLater()
 
-    def cancel(self) -> None:
-        """中止正在进行的淡出（如看门狗强行落位），阻止延迟回调再触发。"""
+    def cancel_callbacks(self) -> None:
+        """取消在途过渡动画与完成回调，保留快照直到目标页落位后再销毁。"""
+        self._anim_gen += 1
         self._done = True
+        self._on_done_cb = None
         self._cleanup_anim()
 
-    def fade_out(
+    def cancel(self) -> None:
+        """中止正在进行的过渡动画，清理回调并释放离屏快照。"""
+        self.cancel_callbacks()
+        self.clear_snapshots()
+
+    def _start_property_anim(
         self,
+        prop_name: bytes,
+        start_val: float,
+        end_val: float,
         ms: int,
-        on_done: Callable[[], None] | None = None,
+        easing: QEasingCurve.Type,
+        on_done: Callable[[], None] | None,
         *,
         started_at: float | None = None,
     ) -> None:
+        self._cleanup_anim()
+        self._anim_gen += 1
+        gen = self._anim_gen
+        if not self._has_valid_request():
+            self._retire_stale()
+            return
         t0 = time.monotonic() if started_at is None else started_at
         self._done = False
-        anim = QPropertyAnimation(self, b"coverOpacity", self)
+        self._on_done_cb = on_done
+
+        def _apply_end_value() -> None:
+            if not is_alive(self):
+                return
+            if prop_name == b"transitionProgress":
+                self._progress = float(end_val)
+                self._cover_opacity = 1.0 - self._progress
+            else:
+                self._cover_opacity = float(end_val)
+
+        def _finish() -> None:
+            if self._done or gen != self._anim_gen:
+                return
+            if not self._has_valid_request():
+                self._retire_stale()
+                return
+            self._done = True
+            cb = self._on_done_cb
+            self._on_done_cb = None
+            self._cleanup_anim()
+            _apply_end_value()
+            if cb is not None:
+                cb()
+
+        elapsed_ms = max(0, int((time.monotonic() - t0) * 1000.0))
+        if ms <= 0 or elapsed_ms >= ms:
+            # 时长已耗尽时不再创建未启动的 QPropertyAnimation，避免在 _KEEP 中残留僵尸引用
+            _apply_end_value()
+            self.update()
+            deadline = QTimer(self)
+            deadline.setSingleShot(True)
+            deadline.setTimerType(Qt.TimerType.PreciseTimer)
+            self._deadline = deadline
+            deadline.timeout.connect(_finish)
+            deadline.start(0)
+            return
+
+        anim = QPropertyAnimation(self, prop_name, self)
         anim.setDuration(ms)
-        anim.setStartValue(self._cover_opacity)
-        anim.setEndValue(0.0)
-        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.setStartValue(start_val)
+        anim.setEndValue(end_val)
+        anim.setEasingCurve(easing)
         self._anim = anim
 
         deadline = QTimer(self)
         deadline.setSingleShot(True)
+        deadline.setTimerType(Qt.TimerType.PreciseTimer)
         self._deadline = deadline
 
         syncing = False
-
-        def _finish() -> None:
-            if self._done:
-                return
-            self._done = True
-            self._cleanup_anim()
-            if is_alive(self):
-                self._set_cover_opacity(0.0)
-            if on_done is not None:
-                on_done()
+        finish_scheduled = False
 
         def _sync(_value=None) -> None:
-            nonlocal syncing
-            if self._done or syncing or not is_alive(anim):
+            nonlocal syncing, finish_scheduled
+            if (
+                self._done
+                or gen != self._anim_gen
+                or syncing
+                or finish_scheduled
+                or not is_alive(anim)
+            ):
+                return
+            if not self._has_valid_request():
+                self._retire_stale()
                 return
             if anim.state() != QAbstractAnimation.State.Running:
                 return
             elapsed = int((time.monotonic() - t0) * 1000.0)
             if elapsed >= ms:
                 # 延后一拍收尾，避开 QAbstractAnimationPrivate::setCurrentTime 栈帧内停表风险
+                finish_scheduled = True
                 QTimer.singleShot(0, self, _finish)
                 return
             if elapsed > anim.currentTime() + 2:
@@ -443,76 +762,164 @@ class _PageCover(QWidget):
         _retain(self, anim)
         anim.finished.connect(_finish)
         deadline.timeout.connect(_finish)
-        remaining_ms = max(1, ms - int((time.monotonic() - t0) * 1000.0))
-        deadline.start(remaining_ms)
+
+        deadline.start(max(1, ms - elapsed_ms))
         anim.start(QAbstractAnimation.DeletionPolicy.KeepWhenStopped)
+        if elapsed_ms >= 16 and not self._done and gen == self._anim_gen and is_alive(anim):
+            syncing = True
+            try:
+                anim.setCurrentTime(elapsed_ms)
+            finally:
+                syncing = False
+
+    def play_transition(
+        self,
+        ms: int = SWITCH_DURATION_MS,
+        on_done: Callable[[], None] | None = None,
+        *,
+        started_at: float | None = None,
+    ) -> None:
+        """播放 200ms OutCubic 双快照叠化位移过渡。"""
+        self._start_property_anim(
+            b"transitionProgress",
+            self._progress,
+            1.0,
+            ms,
+            QEasingCurve.Type.OutCubic,
+            on_done,
+            started_at=started_at,
+        )
+
+    def fade_out(
+        self,
+        ms: int,
+        on_done: Callable[[], None] | None = None,
+        *,
+        started_at: float | None = None,
+    ) -> None:
+        """播放无快照光带/水波覆盖层淡出（供 reveal_page 使用）。"""
+        self._start_property_anim(
+            b"coverOpacity",
+            self._cover_opacity,
+            0.0,
+            ms,
+            QEasingCurve.Type.OutQuad if self.origin is not None else QEasingCurve.Type.InOutSine,
+            on_done,
+            started_at=started_at,
+        )
+
+
+def cancel_reveal(stack: QWidget | None) -> None:
+    """取消并清理 ``reveal_page()`` 留在容器上的覆盖层与事件过滤器。"""
+    if stack is None or not is_alive(stack):
+        return
+    previous = getattr(stack, "_transition_cover", None)
+    if previous is not None and is_alive(previous):
+        stack.removeEventFilter(previous)
+        previous.cancel()
+        previous.hide()
+        previous.deleteLater()
+    stack._transition_cover = None
+
+
+def reveal_page(stack, *, origin=None, reverse=False):
+    """供同步切换的表单、子页使用。重复切换时只保留最后一道幕布。"""
+    cancel_reveal(stack)
+    if not stack.isVisible() or not _is_motion_enabled():
+        return
+    if stack.width() <= 0 or stack.height() <= 0:
+        return
+    cover = _PageCover(stack)
+    cover.origin = origin
+    cover.reverse = reverse
+    stack._transition_cover = cover
+    stack.installEventFilter(cover)
+
+    def finish():
+        if is_alive(stack):
+            if is_alive(cover):
+                stack.removeEventFilter(cover)
+            if getattr(stack, "_transition_cover", None) is cover:
+                stack._transition_cover = None
+        if is_alive(cover):
+            cover.cancel()
+            cover.hide()
+            cover.deleteLater()
+
+    cover.show()
+    cover.raise_()
+    cover.fade_out(420 if origin is not None else FADE_IN_MS, finish)
 
 
 class StackSwitcher(QObject):
-    """带淡入淡出的 QStackedWidget 切换器（Spec 八的 ``switch_stack``）。
+    """纯 QPainter 双快照叠化滑入的 QStackedWidget 切换器。
 
     用法::
 
         self.switcher = StackSwitcher(self.stack)
-        self.switcher.switch(2)      # 换页 → 幕布淡出 → 新页显现
+        self.switcher.switch(2)      # 抓旧快照 → 换页抓新快照 → 覆盖层 200ms OutCubic 过渡
 
-    ★ 转场做法见 :class:`_PageCover`：**不动页面的效果**，
-      改淡一层盖在上面的纯色幕布。这样页面永远走正常渲染路径，
-      不会在动画结束后被重新光栅化（那就是"抖动"的来源）。
+    ★ 转场做法见 :class:`_PageCover`：**不动真实页面的任何 graphicsEffect 或几何**，
+      全部叠化与微位移（旧页反向 ≤4px、新页滑入 ≤12px）仅在覆盖层 ``_PageCover``
+      上通过纯 ``QPainter`` 绘制；目标页始终原地渲染，末帧原位撤罩，消除重光栅化抖动。
 
-    ``_busy`` 锁是必须的：不加的话连点侧栏会让多段动画同时改同一个 widget 的
-    opacity，屏幕上就是一次闪黑。
-
-    ★★ 但锁必须**保证能松开**。踩过一次：某次运行里锁一直挂着，
-       之后所有切页全部失效（界面上表现就是"点侧栏没反应"），
-       而且它是间歇性的、跑十次只出一次。所以这里有三道保险：
-
-    1. **try/finally**：起动画时抛异常也一定把锁放开；
-    2. **看门狗**：锁持有超过 :data:`LOCK_TIMEOUT_MS` 就**把这一页直接落到位**
-       （不是只放锁）—— 宁可少一次淡入淡出，也绝不能让界面变成点不动的；
-    3. **异常不吞**：回调里出错会打 traceback 到 stderr，不静默。
+    ``_busy`` 锁防止动画中连点抢占，并保留 ``LOCK_TIMEOUT_MS=1500`` 看门狗与
+    缩放/锁库/异常统一收敛接口 :meth:`conclude`。
     """
 
     def __init__(self, stack, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._stack = stack
         self._busy = False
+        self._finishing = False
         self._clock_suspended = False
-        #: 这一趟要切到哪一页。看门狗靠它把转场直接做完。
+        # 用独立布尔箱体承接 destroyed 清理，避免信号槽捕获 self 形成强引用环
+        self._clock_guard: list[bool] = [False]
+        self._started_at: float | None = None
+        self.last_prepare_ms: float = 0.0
+        self.last_transition_ms: float = 0.0
+        #: 这一趟要切到哪一页。看门狗与外部收敛靠它把转场直接做完。
         self._pending: int | None = None
-        #: 正在淡出的幕布（同时最多一块）
+        #: 单调递增切页请求 ID，防止同步/异步重入切往同目标时旧请求冒充新请求
+        self._req_seq: int = 0
+        self._current_req_id: int | None = None
+        #: 正在绘制的过渡覆盖层（同时最多一块）
         self._cover: _PageCover | None = None
-        #: 切换完成后回调（主窗口用来同步侧栏选中态）
+        #: 切换完成后回调（主窗口用来同步侧栏选中态，每次成功切换仅通知一次）
         self._on_switched: Callable[[int], None] | None = None
         #: 看门狗：锁忘了放开时兜底
         self._watchdog = QTimer(self)
         self._watchdog.setSingleShot(True)
         self._watchdog.timeout.connect(self._force_finish)
-        # 幕布要跟着内容区一起变宽变高（窗口缩放、最大化）
+        # 窗口/内容区缩放时立即落位并销毁旧尺寸快照
         stack.installEventFilter(self)
-        self.destroyed.connect(lambda _obj=None: self._resume_clock())
+        clock_guard = self._clock_guard
+        self.destroyed.connect(lambda _obj=None, guard=clock_guard: _cleanup_clock_guard(guard))
 
-    # ------------------------------------------------------------------ 幕布
+    # ------------------------------------------------------------------ 覆盖层
     def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Qt 命名
         if obj is self._stack and event.type() == QEvent.Type.Resize:
-            if self._cover is not None and is_alive(self._cover):
+            if self._busy:
+                if not self._finishing:
+                    self._finish_now("内容区尺寸变化", log=False)
+            elif self._cover is not None and is_alive(self._cover):
                 self._cover.setGeometry(self._stack.rect())
         return False
 
-    def _raise_cover(self) -> _PageCover:
-        """造一块盖住内容区的幕布并置顶。"""
-        cover = _PageCover(self._stack)
-        cover.show()
-        cover.raise_()
-        self._cover = cover
-        return cover
+    def _cancel_active_callbacks(self) -> None:
+        """取消覆盖层与子页过渡在途动画/回调，等待落页后再销毁覆盖层。"""
+        cover = self._cover
+        if cover is not None and is_alive(cover):
+            cover.cancel_callbacks()
+        if is_alive(self._stack):
+            reveal = getattr(self._stack, "_transition_cover", None)
+            if reveal is not None and is_alive(reveal):
+                reveal.cancel_callbacks()
 
     def _drop_cover(self) -> None:
-        """把幕布收掉。
+        """收掉过渡覆盖层并销毁其离屏快照。
 
-        ★ 用 ``deleteLater`` 而**不是**直接 ``deleteLater`` 之外的任何同步销毁：
-          幕布身上挂着正在跑的动画，同步删它就是 AGENTS.md §4k 那个
-          use-after-free（进程 0xC0000409 静默消失）。
+        ★ 用 ``deleteLater`` 延迟销毁，避开在动画信号栈帧内同步析构。
         """
         cover = self._cover
         self._cover = None
@@ -520,6 +927,44 @@ class StackSwitcher(QObject):
             cover.cancel()
             cover.hide()
             cover.deleteLater()
+        if is_alive(self._stack):
+            for child in self._stack.children():
+                if (
+                    isinstance(child, _PageCover)
+                    and child is not cover
+                    and child.req_id > 0
+                    and child.req_id != self._current_req_id
+                    and is_alive(child)
+                ):
+                    child.cancel()
+                    child.hide()
+                    child.deleteLater()
+
+    def _next_req_id(self) -> int:
+        self._req_seq += 1
+        return self._req_seq
+
+    def _is_cover_request_valid(self, req_id: int) -> bool:
+        """校验过渡覆盖层是否仍归属于当前有效切页请求。"""
+        if req_id <= 0:
+            return False
+        return (
+            self._busy
+            and not self._finishing
+            and self._current_req_id == req_id
+            and is_alive(self._stack)
+            and self._cover is not None
+            and is_alive(self._cover)
+            and self._cover.req_id == req_id
+        )
+
+    def _can_animate(self) -> bool:
+        return (
+            is_alive(self._stack)
+            and self._stack.isVisible()
+            and self._stack.width() > 0
+            and self._stack.height() > 0
+        )
 
     @property
     def busy(self) -> bool:
@@ -532,15 +977,28 @@ class StackSwitcher(QObject):
     def on_switched(self, callback: Callable[[int], None]) -> None:
         self._on_switched = callback
 
+    def conclude(self, reason: str = "切页外部收敛", *, log: bool = False) -> bool:
+        """统一收敛在途切页（锁库/退出/异常等）：取消旧回调、落目标、毁快照、恢复时钟并解锁，仅通知一次。"""
+        if not self._busy:
+            self._cancel_active_callbacks()
+            self._drop_cover()
+            cancel_reveal(self._stack)
+            self._resume_clock()
+            return False
+        self._finish_now(reason, log=log)
+        return True
+
     # ------------------------------------------------------------------ 内部
     def _suspend_clock(self) -> None:
         if not self._clock_suspended:
             self._clock_suspended = True
+            self._clock_guard[0] = True
             _suspend_breathing_clock_safe()
 
     def _resume_clock(self) -> None:
         if self._clock_suspended:
             self._clock_suspended = False
+            self._clock_guard[0] = False
             _resume_breathing_clock_safe()
 
     def _acquire(self) -> None:
@@ -552,66 +1010,81 @@ class StackSwitcher(QObject):
         self._watchdog.stop()
         self._busy = False
         self._pending = None
+        self._current_req_id = None
+        self._started_at = None
         self._resume_clock()
 
     def _force_finish(self) -> None:
         """看门狗到点：把这一次转场直接做完。"""
-        self._finish_now("切页超时未完成")
+        self._finish_now("切页超时未完成", log=True)
 
-    def _finish_now(self, reason: str) -> None:
-        """**把这一次转场直接做完**，而不是只把锁放开。
-
-        ★ 只放锁的写法（``self._busy = False``）留下两个真实的坑：
-
-        1. 正在跑的动画**还在继续**。用户这时再点侧栏，两段动画会同时改
-           同一个 opacity —— 正是 ``_busy`` 本来要防的闪黑；
-        2. 界面会停在一个**自相矛盾**的状态：侧栏亮着 A，内容还是 B，
-           而且永远不会自愈（把锁放开不等于把页切过去）。
-
-        所以这里干脆把 index 落到位、把残留的透明度效果摘干净、再放开锁。
-        宁可这一次没有淡入淡出，也不要一个会说谎、点不动的界面。
-        """
-        index = self._pending
-        self._watchdog.stop()
-        if not self._busy:  # pragma: no cover - _release 已经停了定时器
-            self._resume_clock()
+    def _finish_now(self, reason: str, *, log: bool = True) -> None:
+        """**把这一次转场直接做完**，而不是只把锁放开。"""
+        if self._finishing:
             return
-        print(
-            f"[StackSwitcher] {reason}，已直接把这一页落到位"
-            f"（跳过剩余动画，index={index}）。",
-            file=sys.stderr,
-        )
-        self._busy = False
-        self._pending = None
-        if index is None:  # pragma: no cover - 有 _busy 就一定有 _pending
+        self._finishing = True
+        valid_index = False
+        index: int | None = None
+        try:
+            self._watchdog.stop()
+            index = self._pending
+            if not self._busy:  # pragma: no cover - _release 已经停了定时器
+                self._current_req_id = None
+                self._cancel_active_callbacks()
+                self._drop_cover()
+                cancel_reveal(self._stack)
+                self._resume_clock()
+                return
+            if log:
+                print(
+                    f"[StackSwitcher] {reason}，已直接把这一页落到位"
+                    f"（跳过剩余动画，index={index}）。",
+                    file=sys.stderr,
+                )
+            self._pending = None
+            self._current_req_id = None
+            # 1. 取消旧回调
+            self._cancel_active_callbacks()
+            # 2. 落目标页
+            if is_alive(self._stack):
+                valid_index = index is not None and 0 <= index < self._stack.count()
+                if valid_index and index is not None:
+                    self._stack.setCurrentIndex(index)
+                for i in range(self._stack.count()):
+                    clear_effect(self._stack.widget(i))
+            # 3. 销毁快照与覆盖层
+            self._drop_cover()
+            cancel_reveal(self._stack)
+            if self._started_at is not None:
+                self.last_transition_ms = (time.monotonic() - self._started_at) * 1000.0
+            self._started_at = None
+            # 4. 恢复呼吸时钟
             self._resume_clock()
-            return
-        self._drop_cover()
-        self._stack.setCurrentIndex(index)
-        # 幕布方案下页面不该有透明度效果；这里再兜一遍，
-        # 免得以后有人改回"给页面挂效果"时留下"缓存 pixmap 不失效 → 整页空白"。
-        for i in range(self._stack.count()):
-            clear_effect(self._stack.widget(i))
-        self._resume_clock()
-        self._land(index)
+            # 5. 置 _busy=False
+            self._busy = False
+        finally:
+            self._finishing = False
+        # 6. 仅通知一次 _land
+        if valid_index and index is not None:
+            self._land(index)
 
-    def _run(self, what: str, fn: Callable[[], None]) -> None:
+    def _run(self, what: str, fn: Callable[[], None], *, req_id: int | None = None) -> None:
         """跑一步转场；出错就打 traceback 并把这一页落到位，绝不静默卡死。"""
+        if req_id is not None and self._current_req_id != req_id:
+            return
         try:
             fn()
         except BaseException:  # noqa: BLE001 - 转场失败不能让界面卡死
             traceback.print_exc()
-            self._finish_now(f"转场步骤「{what}」失败")
+            if req_id is None or self._current_req_id == req_id:
+                self._finish_now(f"转场步骤「{what}」失败", log=True)
 
     # ------------------------------------------------------------------ 切换
     def switch(self, index: int, *, animate: bool = True) -> bool:
         """切到 ``index``。返回是否真的执行了切换。
 
         正在动画中、或目标就是当前页 → 返回 ``False``（连点被吃掉）。
-
-        ★ ``FADE_OUT_MS == 0`` 时走**瞬时换页**分支：不挂透明度效果、
-          不建动画对象，直接换 index 再淡入新页。少掉的是一条
-          ``QGraphicsOpacityEffect`` 的建立/拆除 + 一段 180ms 的空等。
+        ``animate=False`` 或关闭轻呼吸动效（减弱动效）时免抓图直接落位，仅通知一次。
         """
         if self._busy or index == self._stack.currentIndex():
             return False
@@ -619,66 +1092,161 @@ class StackSwitcher(QObject):
             return False
 
         old = self._stack.currentWidget()
-        if not animate or old is None:
+        motion_on = animate and _is_motion_enabled() and self._can_animate()
+        if not motion_on or old is None:
+            self._current_req_id = None
             self._drop_cover()
+            cancel_reveal(self._stack)
             self._stack.setCurrentIndex(index)
+            for i in range(self._stack.count()):
+                clear_effect(self._stack.widget(i))
             self._land(index)
             return True
 
-        # ★ 先记下"要切到哪一页"：看门狗和异常兜底都靠它把转场做完。
+        # ★ 受理点击即开始计时，记 pending 与唯一 req_id、加锁、暂停呼吸时钟。
         started_at = time.monotonic()
+        req_id = self._next_req_id()
+        self._started_at = started_at
         self._pending = index
+        self._current_req_id = req_id
         self._acquire()
         try:
             if FADE_OUT_MS <= 0:
-                # 瞬时换页：旧页直接消失，新页淡入。
-                # 一样走 _run —— 出异常时它会调用 _finish_now 把页面落到位，
-                # 而不是把锁挂在半路上（见 _force_finish 的注释）。
-                self._run("瞬时换页", lambda: self._after_out(index, started_at=started_at))
+                self._run(
+                    "双快照切页",
+                    lambda rid=req_id: self._after_out(index, rid, started_at=started_at),
+                    req_id=req_id,
+                )
             else:
                 fade_out(
                     old,
                     FADE_OUT_MS,
-                    lambda: self._run("淡出旧页", lambda: self._after_out(index)),
+                    lambda rid=req_id: self._run(
+                        "淡出旧页",
+                        lambda: self._after_out(index, rid, started_at=started_at),
+                        req_id=rid,
+                    ),
                 )
         except BaseException:  # noqa: BLE001
             traceback.print_exc()
-            self._release()
+            if self._current_req_id == req_id:
+                self._finish_now("切页启动失败", log=True)
             raise
         return True
 
-    def _after_out(self, index: int, *, started_at: float | None = None) -> None:
-        """换页 + 盖幕布 + 幕布淡出。
+    def _is_transition_valid(self, index: int, req_id: int) -> bool:
+        """核验当前切换请求是否仍在有效在途状态（未被新请求取代或 Resize/外部收敛）。"""
+        return (
+            req_id > 0
+            and self._busy
+            and not self._finishing
+            and self._pending == index
+            and self._current_req_id == req_id
+            and is_alive(self._stack)
+        )
 
-        ★ 顺序是命门，三件事一件都不能挪：
-
-        1. **先换 index** —— 新页立刻以**正常渲染路径**画出来（这才是最终画面）；
-        2. **再盖幕布** —— 一块纯色挡在上面，用户此刻看到的是幕布；
-        3. **幕布淡出** —— 新页从背景里浮出来，视觉上就是"淡入"。
-
-        新页自始至终**没有 graphicsEffect**，所以永远不会有
-        "动画结束后整页重光栅化"那一下（见 :class:`_PageCover`）。
-
-        （旧写法是给新页挂 ``QGraphicsOpacityEffect`` 从 0 淡到 1 —— 功能一样，
-        但摘效果时整页会重画一遍，实测 17.4% 的像素变化、最大差 240。）
-        """
-        if self._pending != index:
-            # 看门狗已经替我们把这一页落到位了，别再动
+    def _after_out(
+        self,
+        index: int,
+        req_id: int,
+        *,
+        started_at: float | None = None,
+    ) -> None:
+        """采集旧页/新页双快照并在纯 QPainter 覆盖层内做 200ms OutCubic 过渡。"""
+        if not self._is_transition_valid(index, req_id):
             return
+        reverse = index < self._stack.currentIndex()
+        cancel_reveal(self._stack)
+        self._drop_cover()
+        if not self._is_transition_valid(index, req_id):
+            return
+
+        backdrop = _resolve_stack_backdrop(self._stack)
+        old_snapshot = _capture_snapshot(self._stack, backdrop)
+        # 旧页快照采集（render）期间可能同步触发容器 Resize、外部收敛或同目标重入，必须核验 req_id
+        if not self._is_transition_valid(index, req_id):
+            return
+
         self._stack.setCurrentIndex(index)
-        if self._stack.currentWidget() is None:  # pragma: no cover - 理论上不可达
-            self._release()
+        if not self._is_transition_valid(index, req_id):
             return
-        cover = self._raise_cover()
-        cover.fade_out(
-            FADE_IN_MS,
-            lambda: self._run("幕布淡出", lambda: self._after_in(index)),
+
+        target = self._stack.currentWidget()
+        if target is None:  # pragma: no cover - 理论上不可达
+            self._finish_now("目标页为空", log=False)
+            return
+        _sync_layout(target)
+        # LayoutRequest 可能同步触发容器 Resize 并经 eventFilter 完成落位收尾或触发重入切页
+        if not self._is_transition_valid(index, req_id):
+            return
+
+        new_snapshot = _capture_snapshot(self._stack, backdrop)
+        # 目标快照采集（render）期间也可能同步触发容器 Resize 或重入，必须核验 req_id
+        if not self._is_transition_valid(index, req_id):
+            return
+
+        self.last_prepare_ms = (
+            (time.monotonic() - started_at) * 1000.0 if started_at is not None else 0.0
+        )
+        if (
+            old_snapshot is None
+            or new_snapshot is None
+            or old_snapshot.size() != new_snapshot.size()
+        ):
+            self._finish_now("切页快照采集失败", log=False)
+            return
+
+        self_ref = weakref.ref(self)
+        cover = _PageCover(
+            self._stack,
+            req_id=req_id,
+            is_request_valid=lambda rid=req_id, ref=self_ref: (
+                (sw := ref()) is not None and sw._is_cover_request_valid(rid)
+            ),
+        )
+        cover.set_snapshots(old_snapshot, new_snapshot, reverse=reverse, backdrop=backdrop)
+        if not self._is_transition_valid(index, req_id):
+            if is_alive(cover):
+                cover.cancel()
+                cover.hide()
+                cover.deleteLater()
+            return
+        self._cover = cover
+        cover.show()
+        cover.raise_()
+        if (
+            not self._is_transition_valid(index, req_id)
+            or self._cover is not cover
+            or not is_alive(cover)
+        ):
+            if self._cover is cover:
+                self._drop_cover()
+            elif is_alive(cover):
+                cover.cancel()
+                cover.hide()
+                cover.deleteLater()
+            return
+        cover.play_transition(
+            SWITCH_DURATION_MS,
+            lambda rid=req_id: self._run(
+                "切页过渡",
+                lambda: self._after_in(index, rid),
+                req_id=rid,
+            ),
             started_at=started_at,
         )
 
-    def _after_in(self, index: int) -> None:
-        self._drop_cover()
-        self._release()
+    def _after_in(self, index: int, req_id: int) -> None:
+        if not self._is_transition_valid(index, req_id):
+            return
+        self._finishing = True
+        try:
+            if self._started_at is not None:
+                self.last_transition_ms = (time.monotonic() - self._started_at) * 1000.0
+            self._drop_cover()
+            self._release()
+        finally:
+            self._finishing = False
         self._land(index)
 
     def _land(self, index: int) -> None:

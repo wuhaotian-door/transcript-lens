@@ -824,6 +824,11 @@ class SettingsPage(QWidget):
         self._breathing_box.toggled.connect(self._on_appearance_changed)
         box.addWidget(self._breathing_box)
 
+        self._intro_box = QCheckBox("开屏动画（登录页与工作台，点击可跳过）")
+        self._intro_box.setChecked(prefs.startup_animation)
+        self._intro_box.toggled.connect(self._save_intro)
+        box.addWidget(self._intro_box)
+
         note = QLabel(
             "开启后在侧栏、工作台横幅与卡片呈现柔和材质层次和轻呼吸微光；"
             "窗口失焦、最小化或隐藏时动效自动暂停，不额外占用后台资源。"
@@ -851,6 +856,11 @@ class SettingsPage(QWidget):
             self._appearance_dot.set_tone("amber")
         else:
             self._appearance_dot.set_tone("muted")
+
+    def _save_intro(self, enabled: bool) -> None:
+        set_appearance_prefs(startup_animation=enabled, root=self._data_root)
+        self._appearance_status.setText("已开启登录页与工作台动画。" if enabled else "已关闭开屏动画。")
+        self._appearance_status.show()
 
     def _on_appearance_changed(self) -> None:
         ambient = self._ambient_box.isChecked()
@@ -1259,6 +1269,17 @@ class SettingsPage(QWidget):
 
     def _run_update_wizard(self, plan: Any) -> None:
         """选择、下载、准备安装并确认重启。"""
+        target = update_apply.current_exe()
+        if target is not None and update_apply.is_installed_build(target):
+            self._set_update_status(update_apply.INSTALLED_UPDATE_BLOCK_MESSAGE, error=True)
+            QMessageBox.information(
+                self,
+                "安装版更新提示",
+                "当前程序是安装版，不能使用单文件便携包原地替换主程序。\n\n"
+                "请下载并运行新版安装向导完成升级；登录与成绩数据会保留。",
+            )
+            return
+
         chooser = ModuleChoiceDialog(plan, self)
         if chooser.exec() != chooser.DialogCode.Accepted:
             self._set_update_status("已取消：没有下载任何内容。")
@@ -1268,7 +1289,6 @@ class SettingsPage(QWidget):
         destination = (
             update_apply.update_dir() / f"transcript-lens_v{plan.version}.exe"
         )
-        target = update_apply.current_exe()
         root = self._store.root
 
         def prepare(path: Path) -> None:

@@ -31,8 +31,8 @@
 所以贴着窗口边的两块 —— 左侧栏（左上/左下）和顶栏（右上）——
 在 QSS 里各自带了对应角的圆角；最大化时由 :mod:`ui.frameless` 统一取消。
 
-★ 切页动画走 :class:`ui.anim.StackSwitcher`：淡出旧页 → setCurrentIndex →
-  淡入新页，单次 ≤250ms，并带 ``_busy`` 锁防连点（Spec 四）。
+★ 切页动画走 :class:`ui.anim.StackSwitcher`：抓双快照 → setCurrentIndex →
+  覆盖层纯 QPainter 200ms OutCubic 叠化滑入，并带 ``_busy`` 锁防连点与 1500ms 看门狗。
 ★ 侧栏选中态由 QSS 的 ``QPushButton#NavButton:checked`` 负责 ——
   左侧 4px 蓝线 + 半透明浅蓝底。
 ★ 点侧栏「🎯 侧写辅导」**不会替你挑学生** —— 只落到名单上，看谁由你在名单里点。
@@ -81,7 +81,7 @@ from core.mentor_points import (
     get_practice_summary,
 )
 from core.version import APP_NAME, CURRENT_VERSION
-from ui.anim import StackSwitcher, window_fade_in
+from ui.anim import StackSwitcher, cancel_reveal, reveal_page, window_fade_in
 from ui.frameless import (
     SHADOW_MARGIN,
     WindowTitleBar,
@@ -395,6 +395,7 @@ class MainWindow(QMainWindow):
         self._data_root = root
         self._username = ""
         self.vault = None
+        self._grade_views: QStackedWidget | None = None
         self._details_return_index = ARCHIVE_PAGE_INDEX
         self.data_bus = DataBus(self)
         self._dirty: dict[QWidget, Any] = {}
@@ -508,13 +509,20 @@ class MainWindow(QMainWindow):
 
         tabs = QButtonGroup(page)
         views = QStackedWidget(page)
+        self._grade_views = views
+
+        def select_view(index):
+            if views.currentIndex() != index:
+                views.setCurrentIndex(index)
+                reveal_page(views, reverse=index == 0)
+
         self.analysis_page.set_embedded(True)
         self.scholarship_page.set_embedded(True)
         for index, (title, content) in enumerate((
             ("智育分析", self.analysis_page),
             ("奖学金测算", self.scholarship_page),
         )):
-            tab = button(title, lambda _=False, i=index: views.setCurrentIndex(i), "SegmentButton")
+            tab = button(title, lambda _=False, i=index: select_view(i), "SegmentButton")
             tab.setAccessibleName(title)
             tab.setCheckable(True)
             tabs.addButton(tab)
@@ -542,10 +550,13 @@ class MainWindow(QMainWindow):
         brand_box = QHBoxLayout(brand)
         brand_box.setContentsMargins(15, 20, 12, 16)
         brand_box.setSpacing(8)
-        brand_icon = QLabel()
-        brand_icon.setFixedSize(34, 34)
-        brand_icon.setPixmap(self.windowIcon().pixmap(34, 34))
-        brand_box.addWidget(brand_icon)
+        self.brand_icon = QLabel()
+        self.brand_icon.setFixedSize(34, 34)
+        self.brand_icon.setPixmap(self.windowIcon().pixmap(34, 34))
+        self.brand_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        brand_box.addWidget(self.brand_icon)
+        # 复用侧栏 34x34 品牌图标作为开屏动画唯一落点锚点，顶栏不额外占位
+        self.intro_anchor = self.brand_icon
         names = QVBoxLayout()
         names.setSpacing(2)
         title = QLabel(APP_NAME)
@@ -702,9 +713,18 @@ class MainWindow(QMainWindow):
         self.settings_page.library_cleared.connect(self._on_library_cleared)
         self.settings_page.gpa_scheme_changed.connect(self._refresh_gpa_scheme)
 
+    def _conclude_transitions(self, reason: str) -> None:
+        """在锁库、切号、清库或关窗时立即结束在途切页过渡并销毁快照。"""
+        switcher = getattr(self, "_switcher", None)
+        if switcher is not None:
+            switcher.conclude(reason, log=False)
+        cancel_reveal(getattr(self, "_stack", None))
+        cancel_reveal(getattr(self, "_grade_views", None))
+
     # ---------------------------------------------------------------- 对外
     def set_user(self, username: str) -> None:
         """设置当前用户并刷新各页的用户相关状态。"""
+        self._conclude_transitions("切换当前账号")
         if self.vault is not None:
             self.vault.lock()
         self.student_details.forget()
@@ -807,6 +827,7 @@ class MainWindow(QMainWindow):
 
     def _on_vault_state_changed(self) -> None:
         """任何页面或定时器触发敏感库锁态变化时，立即全工作台同步清理或刷新。"""
+        self._conclude_transitions("敏感资料锁状态变化")
         self.workbench_page.sync_vault_state()
         self.archive_page.refresh_psych_states()
         self.student_details.check_lock(emit_change=False)
@@ -906,6 +927,7 @@ class MainWindow(QMainWindow):
             profile_rows: 删掉了几份侧写。
             files: 删掉了几个文件。
         """
+        self._conclude_transitions("清空成绩库")
         # ★ 成长档案页是两级视图（档案概览 / 个人专属侧写二级页）。清库后用 reset_view 把两级都复位
         archive_reset = getattr(self.archive_page, "reset_view", None)
         if callable(archive_reset):
@@ -934,13 +956,21 @@ class MainWindow(QMainWindow):
         )
 
     def goto(self, index: int) -> None:
-        """切到第 ``index`` 页（带动画）。"""
-        if self._stack.currentWidget() is self.student_details and index != self._stack.currentIndex():
-            self.student_details.forget()
+        """切到第 ``index`` 页（统一走 StackSwitcher 过渡与防连点）。"""
+        if self._switcher.busy:
+            # 被 _busy 锁吃掉 —— 把导航选中态拨回当前目标页，别让界面说谎
+            self._sync_nav(self._stack.currentIndex())
+            return
+        if not (0 <= index < self._stack.count()) or index == self._stack.currentIndex():
+            self._sync_nav(self._stack.currentIndex())
+            return
+        was_details = self._stack.currentWidget() is self.student_details
         self._flush_dirty(index)
         if not self._switcher.switch(index):
-            # 被 _busy 锁吃掉或本来就在这页 —— 把选中态拨回去，别让界面说谎
             self._sync_nav(self._stack.currentIndex())
+            return
+        if was_details:
+            self.student_details.forget()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         if self.data_bus.busy:
@@ -954,6 +984,7 @@ class MainWindow(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
+        self._conclude_transitions("关闭主窗口")
         super().closeEvent(event)
 
     def show_and_fade_in(self, username: str) -> None:
@@ -970,6 +1001,7 @@ class MainWindow(QMainWindow):
           到点透明度还不到 0.99，就直接补成 1。
         """
         self.set_user(username)
+        self._conclude_transitions("显示主窗默认页")
         self._stack.setCurrentIndex(DEFAULT_PAGE)
         self._sync_nav(DEFAULT_PAGE)
         self.show()
@@ -1010,6 +1042,7 @@ class MainWindow(QMainWindow):
         self.goto(index)
 
     def _switch_account(self):
+        self._conclude_transitions("退出当前账号")
         if self.vault is not None:
             self.vault.lock()
         self.student_details.forget()
@@ -1023,15 +1056,21 @@ class MainWindow(QMainWindow):
     def _open_student_details(self, sid: str) -> bool:
         if not sid or self.vault is None:
             return False
+        self._switcher.conclude("跳转学生资料", log=False)
         if not self.student_details.open_student(self.vault, sid):
             return False
         if self._stack.currentWidget() is not self.student_details:
             self._details_return_index = self._stack.currentIndex()
-        return self._switcher.switch(self._stack.indexOf(self.student_details), animate=False)
+        changed = self._switcher.switch(self._stack.indexOf(self.student_details), animate=False)
+        if changed:
+            reveal_page(self._stack)
+        return changed
 
     def _return_from_details(self):
+        self._switcher.conclude("返回工作区", log=False)
         self.student_details.forget()
-        self._switcher.switch(self._details_return_index, animate=False)
+        if self._switcher.switch(self._details_return_index, animate=False):
+            reveal_page(self._stack, reverse=True)
 
     def _open_interview(self, sid: str):
         edit_interview(self, self.vault, sid)
@@ -1089,6 +1128,7 @@ class MainWindow(QMainWindow):
                 logger.exception("资料修改后恢复成长档案选中失败")
 
     def _on_all_student_data_cleared(self):
+        self._conclude_transitions("清空全部学生资料")
         if self.vault:
             self.vault.lock()
         self.student_details.forget()

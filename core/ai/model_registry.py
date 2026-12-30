@@ -51,7 +51,14 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from core.system_info import discrete_gpu_vram_gb, snapshot
-from core.updater import DEFAULT_TIMEOUT, _get_json, normalize_sha256
+from core.updater import (
+    DEFAULT_TIMEOUT,
+    DownloadSource,
+    _get_json,
+    download_source_urls,
+    normalize_sha256,
+    url_entries,
+)
 
 __all__ = [
     "DEFAULT_GROUP",
@@ -357,11 +364,19 @@ class RemoteModel:
     min_vram_gb: float | None = None
     default_check: bool = False
     note: str = ""
+    #: 备用镜像直链（清单里的 ``urls`` / ``mirrors``；与 ``url`` 同文件、同 sha256）。
+    urls: tuple[str, ...] = ()
 
     @property
     def display(self) -> str:
         """列表里显示的名字（``label`` 优先，空了用 ``id``）。"""
         return self.label or self.id
+
+    @property
+    def download_urls(self) -> tuple[str, ...]:
+        """候选下载源（主地址 + 清单显式声明的镜像），国内可达源优先。"""
+        sources = [self.url, *self.urls]
+        return download_source_urls([url for url in sources if url])
 
     @property
     def size_text(self) -> str:
@@ -421,9 +436,24 @@ def parse_model_list(payload: Any) -> tuple[list[RemoteModel], list[str]]:
             continue
 
         url = _text(item.get("url"))
+        extra_urls = url_entries(item.get("urls")) + url_entries(item.get("mirrors"))
+        if not url and extra_urls:
+            url, extra_urls = extra_urls[0], extra_urls[1:]
         if not url:
             warnings.append(f"第 {index} 条缺少 url，已跳过。")
             continue
+        mirrors = tuple(u for u in dict.fromkeys(extra_urls) if u != url)
+        # 带镜像的地址用 DownloadSource 承载：模型源策略单独按「国内可达源优先
+        # → 备用源回退」排序（应用更新清单的主/备顺序不套用这条策略）。
+        try:
+            source: str = DownloadSource([url, *mirrors], prefer_domestic=True)
+        except ValueError:
+            source = url  # 非法协议地址仍按原样保留，解析器永不抛异常
+        source_mirrors = (
+            tuple(u for u in source.urls if u != str(source))
+            if isinstance(source, DownloadSource)
+            else mirrors
+        )
 
         size = _positive_int(item.get("size"))
         if size is None:
@@ -477,7 +507,7 @@ def parse_model_list(payload: Any) -> tuple[list[RemoteModel], list[str]]:
                 label=_text(item.get("label")) or model_id,
                 group=_text(item.get("group")),
                 file=file_name,
-                url=url,
+                url=source,
                 size=size,
                 sha256=sha256,
                 min_ram_gb=min_ram_gb,
@@ -486,6 +516,7 @@ def parse_model_list(payload: Any) -> tuple[list[RemoteModel], list[str]]:
                     item.get("defaultCheck", item.get("default_check"))
                 ),
                 note=_text(item.get("note")),
+                urls=source_mirrors,
             )
         )
 

@@ -10,8 +10,16 @@
 
     * ``debug``   —— onedir + 控制台。**开发/自测用**：启动快、能看见 traceback，
                      出问题时改一行重打只要几十秒。
-    * ``release`` —— onefile + 窗口版。**给别人试用的**：单个 exe，双击就跑，
-                     代价是每次启动都要先把自己解包到 %LOCALAPPDATA%\SGMS_RunCache\_MEIxxxx。
+    * ``release`` —— 同时产出三份（A3 安全双模式 + 方案 1A 绿色便携目录）：
+                    1) 单文件便携版 ``dist\transcript-lens.exe``（onefile + 窗口版，
+                       asInvoker 清单，不请求管理员权限；启动时解包到
+                       %LOCALAPPDATA%\SGMS_RunCache\_MEIxxxx），并复制到 release/；
+                    2) 安装版目录载荷 ``dist\installed\transcript-lens\``（onedir +
+                       --uac-admin，内嵌 requireAdministrator 清单），供 Inno Setup
+                       安装到受保护的 {autopf}\朝夕工作台（日常使用主推，零临时目录解包）；
+                    3) 绿色免安装便携目录 ``dist\portable\transcript-lens\``（onedir +
+                       窗口版，asInvoker 清单，零临时目录解包），压缩为
+                       ``dist\portable\朝夕工作台-<版本>-便携版.zip`` 并复制到 release/。
 
     打完自动跑一次 ``--selfcheck``（不弹窗，只把"假数据 → 解析 → 算分 → 锚点校验"
     跑一遍），失败就报错退出。**不要跳过这一步** —— pandas / openpyxl 这类库有一堆
@@ -49,6 +57,19 @@
       Windows 运行时解包到当前用户的 LOCALAPPDATA\SGMS_RunCache。
       PyInstaller 启动器在运行时展开路径并创建目录，正常退出后删除本次解包目录。
       应用启动后另行清理有本应用标记的陈旧目录，保留仍由活动进程使用的目录。
+
+      ★ UAC：release 的单文件便携版与绿色免安装便携目录保持 asInvoker；安装版目录通过
+      --uac-admin 内嵌 requireAdministrator 清单。三份产物都会读取 PE 的 RT_MANIFEST
+      资源校验清单级别。安装版目录运行自检（--selfcheck / --bootcheck）必须在**已提权的
+      管理员终端**里执行：非提权终端直接拉起会触发 UAC 或 WinError 740。若当前终端未提权，
+      会在运行安装版自检前明确报错退出（不会静默跳过），可改用管理员终端重跑，或先
+      -SkipSelfCheck 打包后再手动提权自检。
+
+      ★ 方案 1A：日常使用主推安装向导版（onedir 零临时目录解包 + 默认管理员启动）。
+      单文件便携版的解包目录固定为 %LOCALAPPDATA%\SGMS_RunCache（与 EXE 存放位置无关），
+      若该目录被安全软件/临时目录策略拦截，请改用安装向导版；需要免安装时优先分发
+      绿色便携目录 ZIP（onedir，不需要自解包；其 _internal 会命中 onedir 更新保护，
+      应用内更新提示安装向导，升级需手动下载并解压新版便携 ZIP）。
 #>
 param(
     [ValidateSet('debug', 'release')]
@@ -147,6 +168,17 @@ function Invoke-Native {
     }
     finally {
         $ErrorActionPreference = $prev
+    }
+}
+
+# --- 判断当前 PowerShell 是否已提权（release EXE 内嵌 requireAdministrator）---
+function Test-ProcessElevated {
+    try {
+        $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+    catch {
+        return $false
     }
 }
 
@@ -343,53 +375,262 @@ $Common = @(
     '--exclude-module', 'doctest'
 )
 
+function Invoke-UacManifestCheck {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExePath,
+        [Parameter(Mandatory = $true)][ValidateSet('asInvoker', 'requireAdministrator')][string]$ExpectedLevel
+    )
+    # ★ 直接读取 EXE 的 RT_MANIFEST 资源并解析 XML，确认唯一 requestedExecutionLevel 节点。
+    #   不能对整个 EXE 搜字节串：那无法证明命中的是实际生效的启动清单资源。
+    $uacCheck = @"
+import ctypes
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+exe = Path(r'''$ExePath''')
+expected_level = '$ExpectedLevel'
+expected_ui_access = 'false'
+LOAD_LIBRARY_AS_DATAFILE = 0x00000002
+RT_MANIFEST = 24
+RESOURCE_ID = 1
+
+kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+kernel32.LoadLibraryExW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_uint32]
+kernel32.LoadLibraryExW.restype = ctypes.c_void_p
+kernel32.FindResourceW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+kernel32.FindResourceW.restype = ctypes.c_void_p
+kernel32.SizeofResource.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+kernel32.SizeofResource.restype = ctypes.c_uint32
+kernel32.LoadResource.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+kernel32.LoadResource.restype = ctypes.c_void_p
+kernel32.LockResource.argtypes = [ctypes.c_void_p]
+kernel32.LockResource.restype = ctypes.c_void_p
+kernel32.FreeLibrary.argtypes = [ctypes.c_void_p]
+kernel32.FreeLibrary.restype = ctypes.c_int
+
+
+def resource_id(value: int) -> ctypes.c_void_p:
+    return ctypes.c_void_p(value)
+
+
+module = kernel32.LoadLibraryExW(str(exe), None, LOAD_LIBRARY_AS_DATAFILE)
+if not module:
+    raise SystemExit(f'LoadLibraryExW failed: {ctypes.get_last_error()}')
+try:
+    handle = kernel32.FindResourceW(module, resource_id(RESOURCE_ID), resource_id(RT_MANIFEST))
+    if not handle:
+        raise SystemExit('RT_MANIFEST resource #1 not found in EXE')
+    size = kernel32.SizeofResource(module, handle)
+    if not size:
+        raise SystemExit('RT_MANIFEST resource is empty')
+    loaded = kernel32.LoadResource(module, handle)
+    pointer = kernel32.LockResource(loaded) if loaded else None
+    if not pointer:
+        raise SystemExit('failed to load RT_MANIFEST resource')
+    manifest = ctypes.string_at(pointer, size)
+finally:
+    kernel32.FreeLibrary(module)
+
+root = ET.fromstring(manifest)
+levels = []
+for elem in root.iter():
+    if elem.tag.rsplit('}', 1)[-1] != 'requestedExecutionLevel':
+        continue
+    levels.append((elem.get('level'), elem.get('uiAccess')))
+if len(levels) != 1:
+    raise SystemExit(f'expected exactly one requestedExecutionLevel, got {levels}')
+level, ui_access = levels[0]
+if level != expected_level or ui_access != expected_ui_access:
+    raise SystemExit(f'unexpected requestedExecutionLevel: level={level!r} uiAccess={ui_access!r} (expected {expected_level!r}/{expected_ui_access!r})')
+print(f'UAC manifest resource OK: level={level} uiAccess={ui_access}')
+"@
+    $uacCheck | & $PythonExe -B - | ForEach-Object { Write-Host $_ }
+    if ($LASTEXITCODE -ne 0) { throw "打包产物 UAC 清单校验失败（期望 $ExpectedLevel）：$ExePath" }
+}
+
+function Assert-FrozenSelfCheckElevated {
+    param([Parameter(Mandatory = $true)][string]$ExePath)
+    # ★ 提权版产物在非管理员终端直接 Start-Process 会弹 UAC 或抛 WinError 740，
+    #   在无人值守构建里表现为卡死或假失败。这里显式拦截并给出可执行指引，绝不静默跳过。
+    if (-not (Test-ProcessElevated)) {
+        throw ("打包产物已内嵌 requireAdministrator 清单，当前 PowerShell 未以管理员身份运行：" +
+               "直接拉起 EXE 会触发 UAC 或 WinError 740，无法完成 --selfcheck/--bootcheck。" +
+               '请用“以管理员身份运行”重开 PowerShell 后重新执行本脚本；或先用 -SkipSelfCheck 打包，' +
+               '再到管理员终端手动运行 "' + $ExePath + ' --selfcheck" 与 "' + $ExePath + ' --bootcheck"。' +
+               '已完成的 manifest 静态校验不能代替运行自检。')
+    }
+}
+
+function Invoke-FrozenExeChecks {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$ExePath,
+        [switch]$RequiresAdmin
+    )
+    if ($RequiresAdmin) {
+        Assert-FrozenSelfCheckElevated -ExePath $ExePath
+    }
+    Write-Host "=== 打包后自检：$Name --selfcheck ===" -ForegroundColor Cyan
+    # ★ exe 必须在**专用空临时目录**里跑：实测本机 %TEMP%（约 2000 个条目）下，
+    #   单文件 exe 每次解包都以 -1 退出、连报告都不写；换成一个新建的空目录立刻
+    #   正常（RESULT: ALL OK）。所以这里给 exe 单开一个 build\_selfcheck_tmp。
+    $exeTmp = Join-Path (Join-Path (Get-Location) 'build') '_selfcheck_tmp'
+    New-Item -ItemType Directory -Force -Path $exeTmp | Out-Null
+    $savedTemp = $env:TEMP
+    $savedTmp = $env:TMP
+    $env:TEMP = $exeTmp
+    $env:TMP = $exeTmp
+    $report = Join-Path $exeTmp 'transcript-lens-selfcheck.txt'
+    Remove-Item $report -Force -ErrorAction SilentlyContinue   # 免得读到上一次的旧报告
+
+    # ★ 必须用 Start-Process 而不是 `& $exe`：--windowed 的 exe 属于 GUI 子系统，
+    #   用 & 调用 PowerShell **不会等它跑完**，退出码也拿不到。
+    #
+    # ★ 必须带超时：窗口版 exe 启动期一崩，PyInstaller 只会弹一个标题为 "Error"
+    #   的原生对话框，而 --windowed 没有控制台 —— 那个框在无人值守的脚本里
+    #   永远不会被点掉，脚本就永久卡死（第一次打 release 就卡在这儿，
+    #   表现是"进程活着、CPU 0%、什么都不发生"）。
+    # ★ 必须带超时：单文件 exe 卡在"解包阶段"时不会有任何输出，
+    #   窗口版更只会弹一个标题为 "Error" 的原生对话框 —— 在无人值守的脚本里
+    #   那个框永远不会被点掉，脚本就永久卡死（第一次打 release 就卡在这儿，
+    #   表现是"进程活着、CPU 0%、什么都不发生"）。
+    $proc = Start-Process -FilePath $ExePath -ArgumentList '--selfcheck' -PassThru -WindowStyle Hidden
+    $finished = $true
+    try { Wait-Process -Id $proc.Id -Timeout 300 -ErrorAction Stop }
+    catch { $finished = $false }
+
+    if (-not $finished) {
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        Get-Process $Name -ErrorAction SilentlyContinue |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+        throw ("exe 自检超时 300s —— 单文件 exe 卡住基本等于**解包阶段就失败了**。" +
+               "用 -ShowConsole 重打一个带控制台的版本，真实报错会直接打在屏幕上：" +
+               "  .\build_exe.ps1 -Target release -ShowConsole")
+    }
+
+    $proc.Refresh()
+    $code = $proc.ExitCode
+
+    if (-not (Test-Path $report)) {
+        # 兜底：打包后的 exe 拿不到可用的 %TEMP% 时，main.run_selfcheck() 会退到
+        # “当前目录 → exe 所在目录”落盘（见那里注释）。三处都看一眼，免得报告
+        # 其实写出来了、脚本却只认 %TEMP% 一个位置而误判成“没找到报告”。
+        foreach ($alt in @((Join-Path (Get-Location) 'transcript-lens-selfcheck.txt'),
+                           (Join-Path (Split-Path $ExePath) 'transcript-lens-selfcheck.txt'))) {
+            if (Test-Path $alt) { $report = $alt; break }
+        }
+    }
+    if (Test-Path $report) {
+        Write-Host "--- exe 自检报告 ---"
+        Get-Content $report -Encoding UTF8 | ForEach-Object { Write-Host $_ }
+    }
+    else {
+        Write-Host "!! 没找到自检报告 $report" -ForegroundColor Red
+    }
+    if ($code -ne 0) { throw "exe 自检失败（退出码 $code），看上面的报告" }
+    Write-Host "exe 自检通过" -ForegroundColor Green
+
+    # --- ★ 真实启动流程自检 ---
+    #
+    # --selfcheck 是**无窗口**的：它把数据链路跑通了，但一行 GUI 代码都没碰。
+    # 而 --windowed 的 exe 没有 stdout/stderr —— 界面代码一旦在启动路径上
+    # 崩掉（不是 Python 异常，是 0xC0000409 那种直接把进程抹掉），
+    # 用户看到的就是"打完招呼就没反应了"，开发者这边一个字都拿不到。
+    #
+    # 踩过一次：欢迎页淡出 → 销毁窗口 → 动画被一起销毁 → Qt 发完 finished
+    # 还在用那个动画对象 → 进程消失。**当时 400 多项测试全绿、源码自检全绿、
+    # 两个 exe 都"自检通过"** —— 因为它栽在一条从来没被跑过的路径上。
+    Write-Host "=== 打包后：$Name --bootcheck（真实启动流程）===" -ForegroundColor Cyan
+    $bootReport = Join-Path $exeTmp 'transcript-lens-bootcheck.txt'
+    Remove-Item $bootReport -Force -ErrorAction SilentlyContinue
+    $boot = Start-Process -FilePath $ExePath -ArgumentList '--bootcheck' -PassThru -WindowStyle Hidden
+    $bootDone = $true
+    try { Wait-Process -Id $boot.Id -Timeout 180 -ErrorAction Stop }
+    catch { $bootDone = $false }
+
+    if (-not $bootDone) {
+        Stop-Process -Id $boot.Id -Force -ErrorAction SilentlyContinue
+        Get-Process $Name -ErrorAction SilentlyContinue |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+        throw "exe --bootcheck 超时 180s（启动流程卡住了）"
+    }
+    $boot.Refresh()
+    if (Test-Path $bootReport) {
+        Write-Host "--- exe 启动流程报告 ---"
+        Get-Content $bootReport -Encoding UTF8 | ForEach-Object { Write-Host $_ }
+    }
+    else {
+        Write-Host "!! 没找到启动流程报告 $bootReport" -ForegroundColor Red
+    }
+    # ★ 退出码是关键：崩溃（0xC0000409）会是一个很大的负数
+    if ($boot.ExitCode -ne 0) {
+        throw "exe --bootcheck 失败（退出码 $($boot.ExitCode)）—— 启动流程有问题，看上面的报告"
+    }
+    Write-Host "exe 启动流程自检通过" -ForegroundColor Green
+
+    # 收工：临时目录与两个环境变量都还原（否则后面的打包步骤会继续用它）
+    $env:TEMP = $savedTemp
+    $env:TMP = $savedTmp
+    $cleanupRoot = [IO.Path]::GetFullPath((Join-Path $Root 'build')) + [IO.Path]::DirectorySeparatorChar
+    $cleanupTarget = [IO.Path]::GetFullPath($exeTmp)
+    if (-not $cleanupTarget.StartsWith($cleanupRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "自检临时目录不在本次 build 目录内，已停止清理：$cleanupTarget"
+    }
+    Remove-Item -LiteralPath $cleanupTarget -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 function Build-One {
     param([ValidateSet('debug', 'release')][string]$Kind)
 
     if ($Kind -eq 'debug') {
         $name = 'transcript-lens-debug'
         $extra = @('--onedir', '--console')
-    }
-    elseif ($ShowConsole) {
-        # 诊断用：单文件但不隐藏控制台，启动期的报错能直接看见
-        $name = 'transcript-lens-console'
-        $extra = @('--onefile', '--console', '--runtime-tmpdir', $RuntimeTmpDir)
-    }
-    else {
-        $name = 'transcript-lens'
-        $extra = @('--onefile', '--windowed', '--runtime-tmpdir', $RuntimeTmpDir)
-    }
-
-    Write-Host "`n=== 打包 $Kind -> dist\$name$(if ($Kind -eq 'release') { '.exe' }) ===" -ForegroundColor Cyan
-    # 注意别用 $args 当变量名：那是 PowerShell 的自动变量
-    $pyArgs = $Common + $extra + @('--name', $name, 'main.py')
-    if ((Invoke-Native $PythonExe @pyArgs) -ne 0) { throw "PyInstaller 打包失败（$Kind）" }
-
-    if ($Kind -eq 'debug') {
+        Write-Host "`n=== 打包 debug -> dist\$name\$name.exe ===" -ForegroundColor Cyan
+        # 注意别用 $args 当变量名：那是 PowerShell 的自动变量
+        $pyArgs = $Common + $extra + @('--name', $name, 'main.py')
+        if ((Invoke-Native $PythonExe @pyArgs) -ne 0) { throw 'PyInstaller 打包失败（debug）' }
         $exe = Join-Path $Root "dist\$name\$name.exe"
-    }
-    else {
-        $exe = Join-Path $Root "dist\$name.exe"
-    }
-    if (-not (Test-Path $exe)) { throw "没找到打包产物：$exe" }
+        if (-not (Test-Path $exe)) { throw "没找到打包产物：$exe" }
 
-    if ($Kind -eq 'debug') {
         # onedir 的体积要看整个目录，光看那个 launcher 小 exe 会严重低估
         $folder = Get-ChildItem (Split-Path $exe) -Recurse -File
         $sizeMb = [math]::Round(($folder | Measure-Object Length -Sum).Sum / 1MB, 1)
         Write-Host "产物：$exe" -ForegroundColor Green
         Write-Host "      整个目录 $sizeMb MB（$($folder.Count) 个文件）" -ForegroundColor Green
+
+        Invoke-UacManifestCheck -ExePath $exe -ExpectedLevel 'asInvoker'
+        if (-not $SkipSelfCheck) { Invoke-FrozenExeChecks -Name $name -ExePath $exe }
+        return $exe
+    }
+
+    # --- release 模式 A3 双产物 ---
+    # 1) 单文件便携版：--onefile，不启用 --uac-admin（asInvoker），用于直接分发；
+    # 2) 安装版目录：--onedir + --uac-admin（requireAdministrator），供 Inno Setup
+    #    安装到受保护的 {autopf}\朝夕工作台，避免用户可写目录中提权解包的风险。
+    if ($ShowConsole) {
+        # 诊断用：单文件便携版带控制台，启动期的报错能直接看见
+        $portableName = 'transcript-lens-console'
+        $portableMode = @('--onefile', '--console', '--runtime-tmpdir', $RuntimeTmpDir)
     }
     else {
-        $sizeMb = [math]::Round((Get-Item $exe).Length / 1MB, 1)
-        Write-Host "产物：$exe  ($sizeMb MB，单文件)" -ForegroundColor Green
+        $portableName = 'transcript-lens'
+        $portableMode = @('--onefile', '--windowed', '--runtime-tmpdir', $RuntimeTmpDir)
+    }
 
-        $dllCheck = @"
+    Write-Host "`n=== 打包 release 单文件便携版（asInvoker）-> dist\$portableName.exe ===" -ForegroundColor Cyan
+    $portableArgs = $Common + $portableMode + @('--name', $portableName, 'main.py')
+    if ((Invoke-Native $PythonExe @portableArgs) -ne 0) { throw 'PyInstaller 打包失败（release 单文件便携版）' }
+    $portableExe = Join-Path $Root "dist\$portableName.exe"
+    if (-not (Test-Path $portableExe)) { throw "没找到打包产物：$portableExe" }
+    $sizeMb = [math]::Round((Get-Item $portableExe).Length / 1MB, 1)
+    Write-Host "产物：$portableExe  ($sizeMb MB，单文件便携版)" -ForegroundColor Green
+
+    $dllCheck = @"
 import hashlib
 from pathlib import Path
 from PyInstaller.archive.readers import CArchiveReader
 
-exe_path = r'''$exe'''
+exe_path = r'''$portableExe'''
 python_dir = Path(r'''$PythonDir''')
 search_dirs = [python_dir, python_dir / 'Library' / 'bin', python_dir / 'DLLs']
 reader = CArchiveReader(exe_path)
@@ -411,123 +652,91 @@ for dll in ('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'sqlite3.d
     checked.append(f'{dll}={packed_sha[:12]}')
 print('DLL check OK: ' + ', '.join(checked))
 "@
-        $dllCheck | & $PythonExe -B -
-        if ($LASTEXITCODE -ne 0) { throw "打包产物 DLL 一致性校验失败（$Kind）" }
+    $dllCheck | & $PythonExe -B - | ForEach-Object { Write-Host $_ }
+    if ($LASTEXITCODE -ne 0) { throw '打包产物 DLL 一致性校验失败（release 单文件便携版）' }
+
+    Invoke-UacManifestCheck -ExePath $portableExe -ExpectedLevel 'asInvoker'
+    if (-not $SkipSelfCheck) { Invoke-FrozenExeChecks -Name $portableName -ExePath $portableExe }
+
+    # 安装版目录载荷：只允许在受保护的安装目录中运行；带 requireAdministrator 清单。
+    $installedDistRoot = Join-Path $Root 'dist\installed'
+    $installedWork = Join-Path $Root 'build\installed_work'
+    $installedExe = Join-Path $installedDistRoot 'transcript-lens\transcript-lens.exe'
+    if (Test-Path -LiteralPath $installedDistRoot) {
+        Remove-Item -LiteralPath $installedDistRoot -Recurse -Force
     }
-
-    if (-not $SkipSelfCheck) {
-        Write-Host "=== 打包后自检：$name.exe --selfcheck ===" -ForegroundColor Cyan
-        # ★ exe 必须在**专用空临时目录**里跑：实测本机 %TEMP%（约 2000 个条目）下，
-        #   单文件 exe 每次解包都以 -1 退出、连报告都不写；换成一个新建的空目录立刻
-        #   正常（RESULT: ALL OK）。所以这里给 exe 单开一个 build\_selfcheck_tmp。
-        $exeTmp = Join-Path (Join-Path (Get-Location) 'build') '_selfcheck_tmp'
-        New-Item -ItemType Directory -Force -Path $exeTmp | Out-Null
-        $savedTemp = $env:TEMP
-        $savedTmp = $env:TMP
-        $env:TEMP = $exeTmp
-        $env:TMP = $exeTmp
-        $report = Join-Path $exeTmp 'transcript-lens-selfcheck.txt'
-        Remove-Item $report -Force -ErrorAction SilentlyContinue   # 免得读到上一次的旧报告
-
-        # ★ 必须用 Start-Process 而不是 `& $exe`：--windowed 的 exe 属于 GUI 子系统，
-        #   用 & 调用 PowerShell **不会等它跑完**，退出码也拿不到。
-        #
-        # ★ 必须带超时：窗口版 exe 启动期一崩，PyInstaller 只会弹一个标题为 "Error"
-        #   的原生对话框，而 --windowed 没有控制台 —— 那个框在无人值守的脚本里
-        #   永远不会被点掉，脚本就永久卡死（第一次打 release 就卡在这儿，
-        #   表现是"进程活着、CPU 0%、什么都不发生"）。
-        # ★ 必须带超时：单文件 exe 卡在"解包阶段"时不会有任何输出，
-        #   窗口版更只会弹一个标题为 "Error" 的原生对话框 —— 在无人值守的脚本里
-        #   那个框永远不会被点掉，脚本就永久卡死（第一次打 release 就卡在这儿，
-        #   表现是"进程活着、CPU 0%、什么都不发生"）。
-        $proc = Start-Process -FilePath $exe -ArgumentList '--selfcheck' -PassThru -WindowStyle Hidden
-        $finished = $true
-        try { Wait-Process -Id $proc.Id -Timeout 300 -ErrorAction Stop }
-        catch { $finished = $false }
-
-        if (-not $finished) {
-            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-            Get-Process $name -ErrorAction SilentlyContinue |
-                Stop-Process -Force -ErrorAction SilentlyContinue
-            throw ("exe 自检超时 300s —— 单文件 exe 卡住基本等于**解包阶段就失败了**。" +
-                   "用 -ShowConsole 重打一个带控制台的版本，真实报错会直接打在屏幕上：" +
-                   "  .\build_exe.ps1 -Target release -ShowConsole")
-        }
-
-        $proc.Refresh()
-        $code = $proc.ExitCode
-
-        if (-not (Test-Path $report)) {
-            # 兜底：打包后的 exe 拿不到可用的 %TEMP% 时，main.run_selfcheck() 会退到
-            # “当前目录 → exe 所在目录”落盘（见那里注释）。三处都看一眼，免得报告
-            # 其实写出来了、脚本却只认 %TEMP% 一个位置而误判成“没找到报告”。
-            foreach ($alt in @((Join-Path (Get-Location) 'transcript-lens-selfcheck.txt'),
-                               (Join-Path (Split-Path $exe) 'transcript-lens-selfcheck.txt'))) {
-                if (Test-Path $alt) { $report = $alt; break }
-            }
-        }
-        if (Test-Path $report) {
-            Write-Host "--- exe 自检报告 ---"
-            Get-Content $report -Encoding UTF8 | ForEach-Object { Write-Host $_ }
-        }
-        else {
-            Write-Host "!! 没找到自检报告 $report" -ForegroundColor Red
-        }
-        if ($code -ne 0) { throw "exe 自检失败（退出码 $code），看上面的报告" }
-        Write-Host "exe 自检通过" -ForegroundColor Green
-
-        # --- ★ 真实启动流程自检 ---
-        #
-        # --selfcheck 是**无窗口**的：它把数据链路跑通了，但一行 GUI 代码都没碰。
-        # 而 --windowed 的 exe 没有 stdout/stderr —— 界面代码一旦在启动路径上
-        # 崩掉（不是 Python 异常，是 0xC0000409 那种直接把进程抹掉），
-        # 用户看到的就是"打完招呼就没反应了"，开发者这边一个字都拿不到。
-        #
-        # 踩过一次：欢迎页淡出 → 销毁窗口 → 动画被一起销毁 → Qt 发完 finished
-        # 还在用那个动画对象 → 进程消失。**当时 400 多项测试全绿、源码自检全绿、
-        # 两个 exe 都"自检通过"** —— 因为它栽在一条从来没被跑过的路径上。
-        Write-Host "=== 打包后：$name.exe --bootcheck（真实启动流程）===" -ForegroundColor Cyan
-        $bootReport = Join-Path $exeTmp 'transcript-lens-bootcheck.txt'
-        Remove-Item $bootReport -Force -ErrorAction SilentlyContinue
-        $boot = Start-Process -FilePath $exe -ArgumentList '--bootcheck' -PassThru -WindowStyle Hidden
-        $bootDone = $true
-        try { Wait-Process -Id $boot.Id -Timeout 180 -ErrorAction Stop }
-        catch { $bootDone = $false }
-
-        if (-not $bootDone) {
-            Stop-Process -Id $boot.Id -Force -ErrorAction SilentlyContinue
-            Get-Process $name -ErrorAction SilentlyContinue |
-                Stop-Process -Force -ErrorAction SilentlyContinue
-            throw "exe --bootcheck 超时 180s（启动流程卡住了）"
-        }
-        $boot.Refresh()
-        if (Test-Path $bootReport) {
-            Write-Host "--- exe 启动流程报告 ---"
-            Get-Content $bootReport -Encoding UTF8 | ForEach-Object { Write-Host $_ }
-        }
-        else {
-            Write-Host "!! 没找到启动流程报告 $bootReport" -ForegroundColor Red
-        }
-        # ★ 退出码是关键：崩溃（0xC0000409）会是一个很大的负数
-        if ($boot.ExitCode -ne 0) {
-            throw "exe --bootcheck 失败（退出码 $($boot.ExitCode)）—— 启动流程有问题，看上面的报告"
-        }
-        Write-Host "exe 启动流程自检通过" -ForegroundColor Green
-
-        # 收工：临时目录与两个环境变量都还原（否则后面的打包步骤会继续用它）
-        $env:TEMP = $savedTemp
-        $env:TMP = $savedTmp
-        $cleanupRoot = [IO.Path]::GetFullPath((Join-Path $Root 'build')) + [IO.Path]::DirectorySeparatorChar
-        $cleanupTarget = [IO.Path]::GetFullPath($exeTmp)
-        if (-not $cleanupTarget.StartsWith($cleanupRoot, [StringComparison]::OrdinalIgnoreCase)) {
-            throw "自检临时目录不在本次 build 目录内，已停止清理：$cleanupTarget"
-        }
-        Remove-Item -LiteralPath $cleanupTarget -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $installedWork) {
+        Remove-Item -LiteralPath $installedWork -Recurse -Force
     }
+    $installedMode = @(
+        '--onedir', '--windowed', '--uac-admin',
+        '--distpath', $installedDistRoot,
+        '--workpath', $installedWork
+    )
+    Write-Host "`n=== 打包 release 安装版目录（requireAdministrator）-> dist\installed\transcript-lens\transcript-lens.exe ===" -ForegroundColor Cyan
+    $installedArgs = $Common + $installedMode + @('--name', 'transcript-lens', 'main.py')
+    if ((Invoke-Native $PythonExe @installedArgs) -ne 0) { throw 'PyInstaller 打包失败（release 安装版目录）' }
+    if (-not (Test-Path -LiteralPath $installedExe)) { throw "没找到安装版目录产物：$installedExe" }
+    $installedFolder = Get-ChildItem (Split-Path $installedExe) -Recurse -File
+    $installedSizeMb = [math]::Round(($installedFolder | Measure-Object Length -Sum).Sum / 1MB, 1)
+    Write-Host "安装版载荷：$installedDistRoot\transcript-lens（$installedSizeMb MB，$($installedFolder.Count) 个文件）" -ForegroundColor Green
 
-    return $exe
+    Invoke-UacManifestCheck -ExePath $installedExe -ExpectedLevel 'requireAdministrator'
+    if (-not $SkipSelfCheck) { Invoke-FrozenExeChecks -Name 'transcript-lens' -ExePath $installedExe -RequiresAdmin }
+
+    # 方案 1A 绿色免安装便携目录：onedir + --windowed，不启用 --uac-admin（asInvoker）。
+    # 与安装版目录（requireAdministrator）分别构建，清单互不复用；onedir 不需要运行时自解包，
+    # 放到非系统盘或任意可写目录解压即可直接运行，避免系统盘受控策略拦截 onefile 临时目录。
+    $portableDirRoot = Join-Path $Root 'dist\portable'
+    $portableDirWork = Join-Path $Root 'build\portable_work'
+    foreach ($stale in @($portableDirRoot, $portableDirWork)) {
+        if (Test-Path -LiteralPath $stale) {
+            Remove-Item -LiteralPath $stale -Recurse -Force
+        }
+    }
+    $portableDirMode = @(
+        '--onedir', '--windowed',
+        '--distpath', $portableDirRoot,
+        '--workpath', $portableDirWork
+    )
+    Write-Host "`n=== 打包 release 绿色免安装便携目录（asInvoker）-> dist\portable\transcript-lens\transcript-lens.exe ===" -ForegroundColor Cyan
+    $portableDirArgs = $Common + $portableDirMode + @('--name', 'transcript-lens', 'main.py')
+    if ((Invoke-Native $PythonExe @portableDirArgs) -ne 0) { throw 'PyInstaller 打包失败（release 绿色便携目录）' }
+    $portableDirExe = Join-Path $portableDirRoot 'transcript-lens\transcript-lens.exe'
+    if (-not (Test-Path -LiteralPath $portableDirExe)) { throw "没找到绿色便携目录产物：$portableDirExe" }
+    $portableDirFolder = Split-Path -Path $portableDirExe -Parent
+    $portableDirFiles = Get-ChildItem -LiteralPath $portableDirFolder -Recurse -File
+    $portableDirSizeMb = [math]::Round(($portableDirFiles | Measure-Object Length -Sum).Sum / 1MB, 1)
+    Write-Host "绿色便携目录：$portableDirFolder（$portableDirSizeMb MB，$($portableDirFiles.Count) 个文件）" -ForegroundColor Green
+
+    Invoke-UacManifestCheck -ExePath $portableDirExe -ExpectedLevel 'asInvoker'
+    if (-not $SkipSelfCheck) { Invoke-FrozenExeChecks -Name 'transcript-lens' -ExePath $portableDirExe }
+
+    $portableZip = Join-Path $portableDirRoot "朝夕工作台-${version}-便携版.zip"
+    if (Test-Path -LiteralPath $portableZip) {
+        Remove-Item -LiteralPath $portableZip -Force
+    }
+    Compress-Archive -LiteralPath $portableDirFolder -DestinationPath $portableZip -CompressionLevel Optimal
+    $zipCheck = @"
+import zipfile
+from pathlib import Path
+
+zip_path = Path(r'''$portableZip''')
+with zipfile.ZipFile(zip_path) as archive:
+    names = archive.namelist()
+    normalized = [name.replace('\\', '/') for name in names]
+    if not any(name.endswith('/transcript-lens.exe') or name == 'transcript-lens.exe' for name in normalized):
+        raise SystemExit('便携版 ZIP 缺少主程序 transcript-lens.exe')
+    if not any('/_internal/' in '/' + name for name in normalized):
+        raise SystemExit('便携版 ZIP 缺少 _internal 依赖目录')
+    print(f'便携版 ZIP 校验 OK: {len(names)} 个条目')
+"@
+    $zipCheck | & $PythonExe -B - | ForEach-Object { Write-Host $_ }
+    if ($LASTEXITCODE -ne 0) { throw "绿色便携版 ZIP 校验失败：$portableZip" }
+    Write-Host "便携版压缩包：$portableZip" -ForegroundColor Green
+
+    return @($portableExe, $installedExe, $portableZip)
 }
-
 Write-Host "`n=== 2/4 打包 ===" -ForegroundColor Cyan
 if ($Both) {
     $built = @()
@@ -565,6 +774,15 @@ if (($Both -or $Target -eq 'release') -and -not $ShowConsole) {
     $distShaLine = "$distSha  transcript-lens.exe`n"
     [IO.File]::WriteAllText("$distExe.sha256", $distShaLine, (New-Object System.Text.UTF8Encoding $false))
 
+    # 方案 1A 绿色免安装便携目录压缩包（onedir，零临时目录解包）
+    $distPortableZip = Join-Path $Root "dist\portable\朝夕工作台-${version}-便携版.zip"
+    if (-not (Test-Path -LiteralPath $distPortableZip)) { throw "没找到绿色便携版压缩包：$distPortableZip" }
+    $releasePortableZip = Join-Path $releaseDir "朝夕工作台-${version}-便携版.zip"
+    Copy-Item -LiteralPath $distPortableZip -Destination $releasePortableZip -Force
+    $zipSha = (Get-FileHash -LiteralPath $releasePortableZip -Algorithm SHA256).Hash.ToLowerInvariant()
+    $zipShaLine = "$zipSha  朝夕工作台-${version}-便携版.zip`n"
+    [IO.File]::WriteAllText("$releasePortableZip.sha256", $zipShaLine, (New-Object System.Text.UTF8Encoding $false))
+
     Get-ChildItem -LiteralPath $releaseDir -Force | ForEach-Object {
         if ($_.PSIsContainer -and $_.Name -like '*-备份') {
             Remove-Item -LiteralPath $_.FullName -Recurse -Force
@@ -575,13 +793,16 @@ if (($Both -or $Target -eq 'release') -and -not $ShowConsole) {
                              ($name -notlike '*-安装向导.exe*') -and
                              ($name -ne "朝夕工作台-${version}.exe") -and
                              ($name -ne "朝夕工作台-${version}.exe.sha256")
-            if ($isOldPortable) {
+            $isOldPortableZip = ($name -like '朝夕工作台-*-便携版.zip' -or $name -like '朝夕工作台-*-便携版.zip.sha256') -and
+                                ($name -ne "朝夕工作台-${version}-便携版.zip") -and
+                                ($name -ne "朝夕工作台-${version}-便携版.zip.sha256")
+            if ($isOldPortable -or $isOldPortableZip) {
                 Remove-Item -LiteralPath $_.FullName -Force
                 Write-Host "  已清理旧版产物  $name" -ForegroundColor Yellow
             }
         }
     }
-    $built += $releaseExe
+    $built += @($releaseExe, $releasePortableZip)
 }
 
 Write-Host "`n=== 4/4 完成 ===" -ForegroundColor Cyan

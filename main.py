@@ -12,10 +12,10 @@
 启动顺序（就这两条路）::
 
     QApplication（先设字体，再上 QSS）
-      → SplashScreen 淡入 → 停留 800ms → 淡出
       → 检查 AppData\\Local\\SGMS\\session.enc
-          ├─ 有效（7 天内）→ 直接 MainWindow（不弹登录）
-          └─ 没有 / 过期 / 损坏 → LoginWindow → 登录成功再起 MainWindow
+          ├─ 有效（7 天内）→ MainWindow + StartupIntro 覆盖层
+          └─ 没有 / 过期 / 损坏 → LoginWindow + LoginIntro 覆盖层
+                                    → 登录成功再起 MainWindow + StartupIntro
 
 ★ 为什么入口要单独放仓库根，而不是拿 ``ui/xxx.py`` 去打包：
 
@@ -79,6 +79,7 @@ APP_ICON_PATH = PROJECT_ROOT / "ui" / "assets" / "brand" / "app_icon_2.0.ico"
 CHECK_MODULES: tuple[str, ...] = (
     "ui.anim",
     "ui.materials",
+    "ui.startup_intro",
     "ui.splash",
     "ui.frameless",
     "ui.welcome",
@@ -2265,7 +2266,7 @@ def make_app(argv: list[str]):
 
 
 class AppFlow:
-    """把"splash → 登录 / 主界面 → 切换账号"这条流程收在一个对象里。
+    """把"验证登录凭据 → 登录 / 主界面 → 切换账号"这条流程收在一个对象里。
 
     做成类而不是一串闭包，是因为**窗口必须留引用** —— 局部变量一出作用域
     就被 GC，窗口会"自己消失"。这里所有窗口都挂在 ``self`` 上。
@@ -2278,140 +2279,59 @@ class AppFlow:
     def __init__(self, app, root: str | None = None) -> None:
         self.app = app
         self.root = root
-        self.splash = None
         self.login = None
         self.welcome = None
         self.main = None
-        #: 正在淡出的开屏。**必须留着引用**（见 _after_splash 的注释）
-        self._retiring_splash = None
 
-    # ---------------------------------------------------------------- 入口
     def start(self) -> None:
-        from ui.splash import SplashScreen
-
-        self.splash = SplashScreen()
-        self.splash.finished.connect(self._after_splash)
-        self.splash.run()
-
-    def _after_splash(self) -> None:
-        """开屏结束：有有效令牌就直接进主界面，否则弹登录。
-
-        ★ 这一段是**在开屏还盖着屏幕的时候**跑的。
-
-        ``SplashScreen._start_fade_out`` 的次序是"先发 ``finished``、
-          再淡出自己"，所以这个槽返回之前，用户看到的仍然是开屏。
-          下面这一整段 —— ``load_token`` + 建主窗 + 建欢迎页 ——
-          实测 **765ms**，全都被开屏遮住。改这个次序之前先读
-          ``ui/splash.py`` 的 ``HOLD_MS`` 注释。
-
-        ★ 开屏的 Python 引用**不能在这里就丢**（踩过 0xC0000409）。
-
-        顶层窗口没有 parent：引用一没，它的 C++ 对象就被析构，
-        而它的淡出动画 parent 就在它身上 —— 动画跑到一半源没了，
-        整个进程直接消失、一个字都不打。所以交给 ``_retiring_splash``
-        挂住，等它自己 ``dismissed`` 再放手。
-        """
+        """先验证七天登录凭据，只构建本次所需的窗口。"""
         from core.session_token import load_token
 
-        splash = self.splash
-        self.splash = None
-        if splash is not None:
-            self._retiring_splash = splash
-            splash.dismissed.connect(self._splash_gone)
-
-        user = load_token(self.root)
-        if user:
-            # 自动登录也算"登录成功"，同样先打一句招呼
-            self.greet_then_main(user)
+        username = load_token(self.root)
+        if username:
+            self.greet_then_main(username)
         else:
             self.show_login()
 
-    def _splash_gone(self) -> None:
-        """开屏已经淡出并关闭 —— 现在才可以放开它。"""
-        self._retiring_splash = None
-
-    # ---------------------------------------------------------------- 欢迎页
     def greet_then_main(self, username: str) -> None:
-        """登录成功之后：先欢迎页（停 0.9s），再淡入主界面。
+        """登录成功后在真实工作台上播放转场，关闭动画时直接显示。"""
+        from ui.main_window import DEFAULT_PAGE, MainWindow
+        from ui.materials import load_appearance_prefs
+        from PySide6.QtCore import QTimer
 
-        ★ 这一页不是装饰。登录窗淡出后直接跳出主界面，人会懵一下；
-          中间垫一句带时间的问候，也是确认"进来的是我，账号没选错"。
+        window = MainWindow(root=self.root)
+        window.switch_account.connect(self._on_switch_account)
+        window.set_user(username)
+        self.main = window
+        window._stack.setCurrentIndex(DEFAULT_PAGE)
+        window._sync_nav(DEFAULT_PAGE)
+        window.show()
 
-        ★ 主窗在**这一页的停留里**建好（``on_shown`` → :meth:`_prewarm_main`）。
-          实测 ``MainWindow()`` 构造 + ``set_user`` 要 **600ms**（6 个页面
-          全量 QSS polish + 解密这个人的意愿）。这 600ms 原来花在
-          "欢迎页还没出现、屏幕上什么都没有"的那一刻，现在落在
-          用户正看着问候语的时候。
+        def ready():
+            self.welcome = None
+            QTimer.singleShot(150, window, lambda: window._guide_new_user(username))
 
-        ★ 两条路径都被盖住了：
-          * 自动登录 → 这一段跑在开屏背后（开屏还没淡出）；
-          * 手动登录 → 登录窗淡出后欢迎页立刻 show 出来，再预热。
-        """
-        from ui.welcome import WelcomeWindow
-
-        self.welcome = WelcomeWindow(
-            username,
-            root=self.root,
-            on_shown=lambda: self._prewarm_main(username),
-        )
-        self.welcome.finished.connect(
-            lambda name=username: self._after_welcome(name)
-        )
-        self.welcome.run()
-
-    def _prewarm_main(self, username: str) -> None:
-        """提前把主窗建出来并映射（**透明度 0，看不见**）。
-
-        为什么敢 show()：``MainWindow.__init__`` 里已经 ``setWindowOpacity(0.0)``，
-        所以映射出来的是一扇全透明窗口 —— Windows 照样为它建好原生句柄、
-        跑完布局、加载好 QSS，但这些开销全落在用户看不见的时候。
-        等欢迎页淡出，主窗只剩一次 opacity 0→1。
-
-        失败**不抛**：预热是优化，不是功能。真出问题就退回
-        :meth:`show_main` 里现建现显的老路，启动不能因为优化而挂掉。
-        """
-        if self.main is not None:
+        if not load_appearance_prefs(self.root).startup_animation:
+            window.setWindowOpacity(1.0)
+            ready()
             return
-        from ui.main_window import MainWindow
-
         try:
-            window = MainWindow(root=self.root)
-            window.switch_account.connect(self._on_switch_account)
-            window.set_user(username)
-            window.show()
-        except Exception:  # noqa: BLE001 - 优化失败不能拦住启动
-            import traceback as _tb
+            from ui.startup_intro import StartupIntro
+
+            self.welcome = StartupIntro(window, window.intro_anchor)
+            self.welcome.finished.connect(ready)
+            self.welcome.run()
+            window.setWindowOpacity(1.0)
+        except Exception:
+            import traceback
             from core import applog
 
-            # ★ 以前这里只 print_exc() —— windowed exe 没有 stderr，
-            #   于是"预热失败"在现场完全不可见，用户只看到转场卡住。
-            applog.write(
-                "prewarm",
-                _tb.format_exc().replace("\n", "\n    "),
-                root=self.root,
-            )
-            _tb.print_exc()
-            self.main = None
-            return
-        self.main = window
-
-    def _after_welcome(self, username: str) -> None:
-        self.welcome = None
-        self.show_main(username)
-
-    # ---------------------------------------------------------------- 主界面
-    def show_main(self, username: str, *, fade: bool = True) -> None:
-        """起主界面。已经被 :meth:`_prewarm_main` 建好时直接复用那一扇。"""
-        if self.main is None:
-            from ui.main_window import MainWindow
-
-            self.main = MainWindow(root=self.root)
-            self.main.switch_account.connect(self._on_switch_account)
-        if fade:
-            self.main.show_and_fade_in(username)
-        else:
-            self.main.set_user(username)
-            self.main.show()
+            window.setWindowOpacity(1.0)
+            if self.welcome is not None:
+                self.welcome.skip_to_end()
+            else:
+                ready()
+            applog.write("intro", traceback.format_exc(), root=self.root)
 
     def _on_switch_account(self) -> None:
         """个人中心 →「切换账号」：清掉自动登录令牌再回登录窗。
@@ -2441,7 +2361,7 @@ class AppFlow:
         self.login.run()
 
     def _on_logged_in(self, username: str) -> None:
-        """登录窗已经自己淡出并 hide 了，这里接欢迎页，再让主窗口淡入。"""
+        """登录窗已经自己淡出并 hide 了，这里进入工作台转场。"""
         from core import applog
 
         applog.write("flow", f"收到 logged_in：{username}", root=self.root)
@@ -2466,7 +2386,7 @@ class AppFlow:
 
 
 def _any_visible_splash(app) -> bool:
-    """还有没有一块开屏挂在屏幕上（截图/启动检查用）。"""
+    """还有没有旧版 SplashScreen 挂在屏幕上（启动检查兼容守卫）。"""
     from ui.splash import SplashScreen
 
     for widget in app.topLevelWidgets():
@@ -2475,8 +2395,18 @@ def _any_visible_splash(app) -> bool:
     return False
 
 
+def _live_startup_intro(host) -> bool:
+    """宿主窗口内还有没有未销毁的启动覆盖层（``StartupIntro`` 子控件）。"""
+    from ui.anim import is_alive
+    from ui.startup_intro import StartupIntro
+
+    if host is None:
+        return False
+    return any(is_alive(widget) for widget in host.findChildren(StartupIntro))
+
+
 def run_bootcheck() -> int:
-    """跑一遍**真实启动流程**（开屏 → 欢迎页 → 主界面），把结果写进报告文件。
+    """跑一遍**真实启动流程**（验证令牌 → 工作台动画 → 主界面），把结果写进报告文件。
 
     ★ 为什么需要它：``--selfcheck`` 是**无窗口**的，它把数据链路跑通了，
       但一行 GUI 代码都没碰。而打包成 ``--windowed`` 的 exe **没有 stdout/
@@ -2501,7 +2431,7 @@ def run_bootcheck() -> int:
     #:
     #: ⚠ 它**不含** PyInstaller onefile 的解包时间（那一段在 Python 起来
     #:   之前），也不含本函数下面准备临时账户的 PBKDF2 —— 只覆盖
-    #:   "建 QApplication → 开屏 → 欢迎页 → 主窗可见"这条真实界面路径。
+    #:   "建 QApplication → 自动登录 → 工作台动画 → 主窗可见"这条真实界面路径。
     started_at = time.perf_counter()
 
     report_path = _Path(tempfile.gettempdir()) / "transcript-lens-bootcheck.txt"
@@ -2530,9 +2460,23 @@ def run_bootcheck() -> int:
     work = _Path(tempfile.mkdtemp(prefix="tl_bootcheck_"))
     data_root = work / "SGMS"
     app = None
+    ui_state_key: str | None = None
+    previous_ui_state: str | None = None
     try:
         from core.crypto_store import CryptoStore
         from core.session_token import save_token
+        from ui.materials import STATE_ENV, load_appearance_prefs, ui_state_path
+
+        # 外层可能设置了 TL_UI_STATE（如测试遗留的关闭开屏动画状态），
+        # bootcheck 必须使用自己的临时状态文件，否则会被外部偏好干扰。
+        ui_state_key = STATE_ENV
+        previous_ui_state = os.environ.get(STATE_ENV)
+        os.environ[STATE_ENV] = str(work / "ui_state.ini")
+        check(
+            "外观偏好已隔离（开屏动画默认开启）",
+            ui_state_path(str(data_root)) == work / "ui_state.ini"
+            and load_appearance_prefs(str(data_root)).startup_animation,
+        )
 
         store = CryptoStore(root=data_root)
         store.register("自检用户", "bootcheck123")
@@ -2543,7 +2487,7 @@ def run_bootcheck() -> int:
         check("应用图标可加载", not app.windowIcon().pixmap(32, 32).isNull())
         flow = AppFlow(app, root=str(data_root))
 
-        from PySide6.QtCore import QEventLoop, QTimer
+        from PySide6.QtCore import QEventLoop, QSize, QTimer
 
         def pump(ms: int) -> None:
             """推事件循环 ms 毫秒（QTest 不在打包产物里，所以手搓一个）。"""
@@ -2554,9 +2498,9 @@ def run_bootcheck() -> int:
         def wait_until(pred, timeout_ms: int, label: str) -> bool:
             """轮询等条件成立。
 
-            ★ 别用"睡够 X 毫秒应该就好了"：这条链上有 4 段动画 +
-              一个 1.5 秒停留，机器一忙就错开。第一次写的时候就
-              因为少等了一次 260ms 的淡入，把 opacity=0.000 判成了 FAIL。
+            ★ 别用"睡够 X 毫秒应该就好了"：这条链上有 4.25 秒工作台动画和
+              后续淡入，机器一忙就错开。以前还因为少等了一次 260ms 的淡入，
+              把 opacity=0.000 判成了 FAIL。
             """
             waited = 0
             while waited < timeout_ms:
@@ -2569,12 +2513,12 @@ def run_bootcheck() -> int:
         flow.start()
 
         check(
-            "开屏让位给欢迎页",
-            wait_until(lambda: flow.splash is None and flow.welcome is not None, 4000,
+            "有效令牌直接进入工作台动画",
+            wait_until(lambda: flow.login is None and flow.welcome is not None, 4000,
                        "welcome"),
         )
         check(
-            "欢迎页让位、主窗建出来",
+            "动画结束、主窗可用",
             wait_until(lambda: flow.welcome is None and flow.main is not None, 12000,
                        "main"),
         )
@@ -2591,14 +2535,31 @@ def run_bootcheck() -> int:
             check("★ 原生窗口句柄可见",
                   main.windowHandle() is not None and main.windowHandle().isVisible())
             check("★ 主窗口没被藏起来", not main.isHidden())
-            # ★ 开屏必须真的被关掉、并且引用被放开。
-            #   开屏现在自己负责淡出收尾（_start_fade_out 先 finished 再淡出），
-            #   如果 dismissed 没接上，AppFlow 会永远挂着它 —— 而且它是置顶窗口，
-            #   会一直盖在主界面上（界面上看就是"主窗出来了但被什么挡住"）。
+            # ★ 启动覆盖层必须真正收尾、侧栏品牌图标必须恢复。
+            #   StartupIntro.skip_to_end() 先 hide/deleteLater 再发 finished；
+            #   覆盖层残留会挡住主窗点击，锚点图标没写回则侧栏 Logo 变空白。
             pump(500)
-            check("★ 开屏已经关掉", not _any_visible_splash(app),
-                  f"retiring={flow._retiring_splash is not None}")
-            check("★ 开屏的引用已经放开", flow._retiring_splash is None)
+            check("★ 未显示旧版开屏", not _any_visible_splash(app))
+            check("★ 开屏覆盖层已清理",
+                  flow.welcome is None and not _live_startup_intro(main))
+            brand_icon = getattr(main, "brand_icon", None)
+            brand_pix = brand_icon.pixmap() if brand_icon is not None else None
+            brand_ok = (
+                brand_icon is not None
+                and getattr(main, "intro_anchor", None) is brand_icon
+                and brand_icon.size() == QSize(34, 34)
+                and brand_pix is not None
+                and not brand_pix.isNull()
+                and brand_pix.deviceIndependentSize().toSize() == QSize(34, 34)
+            )
+            brand_detail = ""
+            if brand_icon is not None and brand_pix is not None:
+                pix_size = brand_pix.deviceIndependentSize().toSize()
+                brand_detail = (
+                    f"icon={brand_icon.width()}x{brand_icon.height()}, "
+                    f"pixmap={pix_size.width()}x{pix_size.height()}"
+                )
+            check("★ 侧栏品牌图标已恢复 34x34", brand_ok, brand_detail)
             say(f"     （建 app → 主窗可见：{time.perf_counter() - started_at:.2f}s，"
                 f"不含 PyInstaller 解包）")
             pump(300)
@@ -2622,6 +2583,11 @@ def run_bootcheck() -> int:
                     widget.close()
                 except Exception:  # noqa: BLE001
                     pass
+        if ui_state_key is not None:
+            if previous_ui_state is None:
+                os.environ.pop(ui_state_key, None)
+            else:
+                os.environ[ui_state_key] = previous_ui_state
         import shutil
 
         shutil.rmtree(work, ignore_errors=True)
@@ -2887,7 +2853,7 @@ def main(argv: list[str] | None = None) -> int:
                 "  --selfcheck    无窗口跑一遍数据链路（解析 → 算分 → 锚点）\n"
                 "  --mailcheck    检查邮件配置能不能连上（不寄信）\n"
                 "  --mailcheck-send  连上并真的寄一封测试信\n"
-                "  --bootcheck    跑一遍真实启动流程（开屏 → 欢迎页 → 主界面）\n"
+                "  --bootcheck    跑一遍真实启动流程（验证令牌 → 工作台动画 → 主界面）\n"
             )
         return 0
 

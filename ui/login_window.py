@@ -87,7 +87,7 @@ from core.recovery import (
 )
 from core.session_token import AUTO_LOGIN_DAYS, clear_token, save_token, token_info
 from core.version import CURRENT_VERSION
-from ui.anim import window_fade_in, window_fade_out
+from ui.anim import reveal_page, window_fade_out
 from ui.frameless import (
     SHADOW_MARGIN,
     TITLE_BAR_HEIGHT,
@@ -286,7 +286,7 @@ class LoginWindow(QWidget):
         to_register.setObjectName("Ghost")
         to_register.setMinimumHeight(40)
         to_register.setMinimumWidth(110)
-        to_register.clicked.connect(lambda: self._goto_page(1))
+        to_register.clicked.connect(lambda: self._goto_page(1, to_register))
         buttons.addWidget(to_register)
         buttons.addStretch(1)
         box.addLayout(buttons)
@@ -410,7 +410,7 @@ class LoginWindow(QWidget):
         back.setObjectName("Ghost")
         back.setMinimumHeight(40)
         back.setMinimumWidth(110)
-        back.clicked.connect(lambda: self._goto_page(0))
+        back.clicked.connect(lambda: self._goto_page(0, back))
         buttons.addWidget(back)
         buttons.addStretch(1)
         box.addLayout(buttons)
@@ -432,10 +432,20 @@ class LoginWindow(QWidget):
         label.setObjectName("H3")
         return label
 
-    def _goto_page(self, index: int) -> None:
+    def _goto_page(self, index: int, trigger=None) -> None:
         """翻页。**必须同步把窗口尺寸重算一遍**（注册页比登录页高）。"""
+        from PySide6.QtCore import QPointF
+
+        changed = index != self._stack.currentIndex()
+        origin = QPointF(.5, .85)
+        if isinstance(trigger, QWidget) and self._stack.isAncestorOf(trigger):
+            point = trigger.mapTo(self._stack, trigger.rect().center())
+            origin = QPointF(point.x()/max(1, self._stack.width()),
+                             point.y()/max(1, self._stack.height()))
         self._stack.setCurrentIndex(index)
         self._ensure_page_fits()
+        if changed:
+            reveal_page(self._stack, origin=origin)
         if index == 0:
             self._pass_edit.setFocus()
         else:
@@ -732,7 +742,7 @@ class LoginWindow(QWidget):
             self._refresh_usernames()
             self._user_box.setCurrentText(name)
             self._pass_edit.clear()
-            self._stack.setCurrentIndex(0)
+            self._goto_page(0)
             if delivered:
                 self._set_status(f"账户「{name}」已建好，请输入密码登录。")
                 QMessageBox.information(
@@ -803,6 +813,33 @@ class LoginWindow(QWidget):
 
     # ---------------------------------------------------------------- 起窗
     def run(self) -> None:
-        """显示并淡入。"""
+        """不另开启动窗，直接在登录注册页上绘制晨光。"""
+        from ui.materials import load_appearance_prefs
+
         self.show()
-        window_fade_in(self, 240)
+        self.intro = None
+        try:
+            if load_appearance_prefs(self._data_root).startup_animation:
+                from ui.startup_intro import LoginIntro
+
+                self.intro = LoginIntro(self)
+                self.intro.finished.connect(self._intro_finished)
+                self.intro.run()
+        except Exception:
+            import traceback
+            from core import applog
+
+            if self.intro is not None:
+                self.intro.skip_to_end()
+            applog.write("login_intro", traceback.format_exc(), root=self._data_root)
+        finally:
+            self.setWindowOpacity(1.0)
+
+    def _intro_finished(self):
+        self.intro = None
+        if self._stack.currentIndex() == 1:
+            self._new_user.setFocus()
+        elif self._user_box.currentText().strip():
+            self._pass_edit.setFocus()
+        else:
+            self._user_box.setFocus()

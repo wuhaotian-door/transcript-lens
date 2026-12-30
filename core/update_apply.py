@@ -21,6 +21,7 @@ __all__ = [
     "APPLY_LOG_NAME",
     "BACKUP_EXE_DIR_NAME",
     "BAT_NAME",
+    "INSTALLED_UPDATE_BLOCK_MESSAGE",
     "UPDATE_DIR_NAME",
     "UPDATE_JSON_NAME",
     "ApplyResult",
@@ -30,6 +31,7 @@ __all__ = [
     "clear_pending_update",
     "current_exe",
     "is_frozen",
+    "is_installed_build",
     "launch_apply",
     "prepare_update",
     "read_pending_update",
@@ -55,6 +57,15 @@ APPLY_LOG_NAME = "apply_update.log"
 #: 旧 exe 的备份目录（charter v1.8 第六节：``%LOCALAPPDATA%/SGMS/backup_exe/``）
 BACKUP_EXE_DIR_NAME = "backup_exe"
 
+#: 安装版目录（onedir / Inno Setup 管理）拒绝被单文件便携包原地替换时的提示。
+INSTALLED_UPDATE_BLOCK_MESSAGE = (
+    "当前程序以安装版目录方式安装（onedir），不能使用单文件便携包原地替换主程序；"
+    "请下载并运行新版安装向导完成升级。"
+)
+
+#: Inno Setup 安装目录的卸载器标记文件（与主程序同目录）。
+_INSTALLED_MARKER_FILES = ("unins000.exe", "unins000.dat")
+
 
 def is_frozen() -> bool:
     """本进程是不是打包出来的 exe。
@@ -64,6 +75,22 @@ def is_frozen() -> bool:
       那是灾难。
     """
     return bool(getattr(sys, "frozen", False))
+
+
+def is_installed_build(target: str | Path | None = None) -> bool:
+    """目标 exe 是否属于安装版目录（onedir 载荷或 Inno Setup 管理的安装）。
+
+    ★ 安装版主程序内嵌 ``requireAdministrator`` 清单且依赖同目录的 ``_internal``
+      与卸载器；应用内更新下载的是 ``asInvoker`` 单文件便携包，原地覆盖会把安装版
+      降级成不请求管理员的单文件程序，并留下失配的安装目录。这里统一拦住。
+    """
+    exe = Path(target) if target is not None else current_exe()
+    if exe is None:
+        return False
+    folder = exe.parent
+    if (folder / "_internal").is_dir():
+        return True
+    return all((folder / name).is_file() for name in _INSTALLED_MARKER_FILES)
 
 
 def current_exe() -> Path | None:
@@ -181,6 +208,8 @@ def prepare_update(
     target = Path(target_path).resolve(strict=True)
     if source == target or not source.is_file() or not target.is_file():
         raise ValueError("更新文件或当前程序路径无效")
+    if is_installed_build(target):
+        raise RuntimeError(INSTALLED_UPDATE_BLOCK_MESSAGE)
     with NamedTemporaryFile(
         dir=target.parent, prefix=f".{target.name}.update-", suffix=".tmp", delete=False,
     ) as handle:
@@ -438,6 +467,15 @@ def apply_pending_update(
         running_exe = current_exe()
         if running_exe is not None and running_exe != target:
             return ApplyResult(False, "待安装的更新属于另一个程序路径。", pending)
+        if is_installed_build(target):
+            stale_source = Path(str(pending["pending_exe"])).resolve()
+            if _is_staged(stale_source, target):
+                try:
+                    stale_source.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            clear_pending_update(json_path)
+            return ApplyResult(False, INSTALLED_UPDATE_BLOCK_MESSAGE, pending)
         source = Path(str(pending["pending_exe"])).resolve()
         version = str(pending.get("version") or "")
         if not is_newer(version, CURRENT_VERSION):

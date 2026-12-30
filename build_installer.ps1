@@ -1,6 +1,6 @@
 ﻿param(
     [string]$CompilerPath = 'ISCC.exe',
-    [string]$Payload = (Join-Path $PSScriptRoot 'dist\transcript-lens.exe'),
+    [string]$Payload = (Join-Path $PSScriptRoot 'dist\installed\transcript-lens'),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot 'release'),
     [string]$LanguageFile = '',
     [string]$Python = 'python'
@@ -61,7 +61,13 @@ if (-not $compiler) {
 }
 $compilerExe = if ($compiler.PSObject.Properties['Source']) { $compiler.Source } else { $compiler.FullName }
 
+if (-not (Test-Path -LiteralPath $Payload -PathType Container)) {
+    throw "找不到安装版目录载荷：$Payload（请先运行 build_exe.ps1 -Target release 生成 dist\installed\transcript-lens）"
+}
 $app = (Resolve-Path -LiteralPath $Payload).Path
+if (-not (Test-Path -LiteralPath (Join-Path $app 'transcript-lens.exe') -PathType Leaf)) {
+    throw "安装版目录载荷缺少 transcript-lens.exe：$app"
+}
 $output = (New-Item -ItemType Directory -Path $OutputDirectory -Force).FullName
 $script = Join-Path $PSScriptRoot 'installer\transcript-lens.iss'
 if (-not $LanguageFile) {
@@ -83,7 +89,7 @@ try {
 
     $compilerArgs = @(
         "/DAppVersion=$version",
-        "/DAppFile=$app",
+        "/DAppDir=$app",
         "/DReleaseDir=$output",
         "/DAppIcon=$(Join-Path $PSScriptRoot 'ui\assets\brand\app_icon_2.0.ico')",
         "/DWizardBrand=$(Join-Path $PSScriptRoot 'ui\assets\brand\app_icon_2.0_128.png')",

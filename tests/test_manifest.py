@@ -584,6 +584,10 @@ def test_清单和Gitee都连不上就是检查失败(monkeypatch: pytest.Monkey
 
 
 def test_默认更新优先读GitHub并用Gitee备用(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert U.MANIFEST_SOURCES == (
+        ("GitHub", U.GITHUB_RAW_MANIFEST),
+        ("Gitee", U.GITEE_RAW_MANIFEST),
+    )
     with fake_net(monkeypatch, {U.GITHUB_RAW_MANIFEST: (200, GOOD_PAYLOAD)}) as net:
         result = U.check_for_update(current="1.8")
     assert result.status == U.STATUS_NEWER
@@ -656,6 +660,7 @@ def test_update_check默认字段不炸() -> None:
 def test_导出的名字都在() -> None:
     for name in (
         "GITEE_RAW_MANIFEST",
+        "GITHUB_RAW_MANIFEST",
         "MANIFEST_SCHEMA",
         "SOURCE_MANIFEST",
         "SOURCE_RELEASE",
@@ -667,3 +672,4 @@ def test_导出的名字都在() -> None:
         assert name in U.__all__, name
         assert hasattr(U, name), name
     assert U.GITEE_RAW_MANIFEST.endswith("update/manifest.json")
+    assert U.GITHUB_RAW_MANIFEST.endswith("update/manifest.json")

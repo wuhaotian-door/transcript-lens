@@ -98,6 +98,7 @@ STATE_ENV = "TL_UI_STATE"
 
 #: QSettings 键名（显式 IniFormat）
 AMBIENT_KEY = "appearance/ambient_materials"
+INTRO_KEY = "appearance/startup_animation"
 BREATHING_KEY = "appearance/breathing_motion"
 
 #: 静止态默认相位（在关闭动效、失焦、隐藏或离屏时保持柔和层次）
@@ -166,6 +167,7 @@ class AppearancePrefs:
 
     ambient_materials: bool = True
     breathing_motion: bool = True
+    startup_animation: bool = True
 
 
 _current_prefs: AppearancePrefs = AppearancePrefs()
@@ -208,7 +210,8 @@ def load_appearance_prefs(root: str | Path | None = None) -> AppearancePrefs:
         settings = _ini_settings(root)
         ambient = _parse_bool(settings.value(AMBIENT_KEY, True), default=True)
         breathing = _parse_bool(settings.value(BREATHING_KEY, True), default=True)
-        return AppearancePrefs(ambient_materials=ambient, breathing_motion=breathing)
+        intro = _parse_bool(settings.value(INTRO_KEY, True), default=True)
+        return AppearancePrefs(ambient, breathing, intro)
     except Exception:  # noqa: BLE001
         return AppearancePrefs()
 
@@ -222,6 +225,7 @@ def save_appearance_prefs(
     path.parent.mkdir(parents=True, exist_ok=True)
     settings = _ini_settings(root)
     settings.setValue(AMBIENT_KEY, "true" if prefs.ambient_materials else "false")
+    settings.setValue(INTRO_KEY, "true" if prefs.startup_animation else "false")
     settings.setValue(BREATHING_KEY, "true" if prefs.breathing_motion else "false")
     settings.sync()
     return path
@@ -281,6 +285,7 @@ def set_appearance_prefs(
     *,
     ambient_materials: bool | None = None,
     breathing_motion: bool | None = None,
+    startup_animation: bool | None = None,
     root: str | Path | None = None,
     persist: bool = True,
 ) -> AppearancePrefs:
@@ -299,6 +304,8 @@ def set_appearance_prefs(
     _current_prefs = AppearancePrefs(
         ambient_materials=next_ambient,
         breathing_motion=next_breathing,
+        startup_animation=(_current_prefs.startup_animation if startup_animation is None
+                           else bool(startup_animation)),
     )
     if persist:
         save_appearance_prefs(_current_prefs, root)

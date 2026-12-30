@@ -53,11 +53,20 @@ import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Sequence
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
 
-from core.updater import DownloadCancelled, DownloadError, download_exe, verify_checksum
+from core.updater import (
+    DEFAULT_DOWNLOAD_RETRIES,
+    DEFAULT_RETRY_DELAY,
+    DownloadCancelled,
+    DownloadError,
+    DownloadSource,
+    download_exe,
+    download_source_urls,
+    verify_checksum,
+)
 
 __all__ = [
     "MODEL_CATALOG",
@@ -114,10 +123,26 @@ class ModelInfo:
     url: str = ""
     note: str = ""
     path: Path | None = None
+    #: 备用镜像直链（与 ``url`` 指向同一文件、同 sha256；国内可达源优先）。
+    urls: tuple[str, ...] = ()
 
     @property
     def installed(self) -> bool:
         return self.path is not None
+
+    @property
+    def download_urls(self) -> tuple[str, ...]:
+        """候选下载源（主地址 + 镜像）；模型源策略：国内可达源优先、去重。"""
+        sources: list[str] = [self.url, *self.urls]
+        candidates = download_source_urls([url for url in sources if url])
+        if not candidates:
+            return ()
+        return DownloadSource(candidates, prefer_domestic=True).urls
+
+    def as_source(self) -> DownloadSource | None:
+        """把候选源包成带镜像的 ``DownloadSource``（无可下地址返回 ``None``）。"""
+        candidates = self.download_urls
+        return DownloadSource(candidates) if candidates else None
 
     @property
     def display(self) -> str:
@@ -305,7 +330,7 @@ class _DownloadTask(QRunnable):
 
     def __init__(
         self,
-        url: str,
+        urls: tuple[str, ...],
         model_name: str,
         base: Path,
         signals: _DownloadSignals,
@@ -314,7 +339,7 @@ class _DownloadTask(QRunnable):
         on_bytes: Callable[[int, int | None], None],
     ) -> None:
         super().__init__()
-        self._url = url
+        self._urls = tuple(urls)
         self._model_name = model_name
         self._base = base
         self._signals = signals
@@ -330,7 +355,7 @@ class _DownloadTask(QRunnable):
                 self._signals.progress.emit(_percent(done, total))
 
             final = stage_model(
-                self._url,
+                self._urls,
                 self._model_name,
                 self._base,
                 expected_sha256=self._sha,
@@ -376,13 +401,15 @@ def install_staged_model(
 
 
 def stage_model(
-    url: str,
+    url: "str | Sequence[str]",
     model_name: str,
     dest_dir: str | Path | None = None,
     *,
     expected_sha256: str = "",
     progress: Callable[[int, int | None], None] | None = None,
     cancel: Callable[[], bool] | None = None,
+    retries: int = DEFAULT_DOWNLOAD_RETRIES,
+    retry_delay: float = DEFAULT_RETRY_DELAY,
 ) -> Path:
     """**同步**下载一个模型并装好，返回最终路径。
 
@@ -391,32 +418,45 @@ def stage_model(
     * :class:`ModelDownloader`（后台线程，发信号）；
     * 更新向导里那条阻塞式流程（``QEventLoop`` + 模态进度条）。
 
+    ``url`` 可以是单个直链、直链列表或带镜像的 :class:`core.updater.DownloadSource`：
+    所有字节流都复用 :func:`core.updater.download_exe`（本模块保持零 HTTP import），
+    因而自动获得「显式声明的国内可达源优先 → 备用源回退 + 断流有限重试 + SHA-256 校验」。
+
     先下到 ``models/temp/``，校验通过再 :func:`install_staged_model` 搬进
     ``models/<名字>/`` —— 中途失败绝不会留下一个"看起来装好了"的半截模型。
     """
+    candidates = download_source_urls(url)
+    if not candidates:
+        raise DownloadError(f"模型「{model_name}」下载失败：没有可用的 http(s) 下载地址。")
+    # 模型源策略：国内可达源优先（应用更新清单保持声明的主/备顺序，此处单独处理）。
+    candidates = DownloadSource(candidates, prefer_domestic=True).urls
     base = Path(dest_dir) if dest_dir is not None else default_models_dir()
     temp = models_temp_dir(base)
     temp.mkdir(parents=True, exist_ok=True)
-    file_name = _file_name_from_url(url, model_name)
+    file_name = _file_name_from_url(candidates, model_name)
     staged = temp / f"{_safe_name(model_name)}__{file_name}"
 
     path = download_exe(
-        url,
+        candidates,
         staged,
         progress,
         cancel=cancel,
         expected_sha256=expected_sha256,
         min_bytes=MIN_MODEL_BYTES,
+        retries=retries,
+        retry_delay=retry_delay,
     )
     return install_staged_model(path, model_name, base)
 
 
-def _file_name_from_url(url: str, model_name: str) -> str:
-    """从直链里取文件名；取不到就用模型名造一个。"""
-    tail = str(url or "").split("?")[0].rstrip("/").rsplit("/", 1)[-1]
-    tail = "".join(ch for ch in tail if ch.isalnum() or ch in "._-")
-    if tail.lower().endswith(MODEL_SUFFIXES):
-        return tail
+def _file_name_from_url(url: "str | Sequence[str]", model_name: str) -> str:
+    """从直链（或候选源列表）里取文件名；取不到就用模型名造一个。"""
+    candidates = [url] if isinstance(url, str) else list(url)
+    for candidate in candidates:
+        tail = str(candidate or "").split("?")[0].rstrip("/").rsplit("/", 1)[-1]
+        tail = "".join(ch for ch in tail if ch.isalnum() or ch in "._-")
+        if tail.lower().endswith(MODEL_SUFFIXES):
+            return tail
     return f"{_safe_name(model_name)}.gguf"
 
 
@@ -487,19 +527,21 @@ class ModelDownloader(QObject):
     # ------------------------------------------------------------- 动作
     def download(
         self,
-        url: str,
+        url: "str | Sequence[str]",
         model_name: str,
         dest_dir: str | Path | None = None,
         *,
         expected_sha256: str = "",
+        urls: Sequence[str] = (),
     ) -> bool:
         """开始下载一个模型（异步，立刻返回）。
 
         Args:
-            url: 直链。空串直接报错（没什么可下的）。
+            url: 直链、直链列表或带镜像的 ``DownloadSource``。空串直接报错。
             model_name: 模型名，也是磁盘上的目录名。
             dest_dir: 覆盖默认目录。
             expected_sha256: 期望哈希；空串 = 不校验。
+            urls: 额外的备用镜像（与 ``url`` 同文件、同哈希）。
 
         Returns:
             ``True`` = 已经在下了；``False`` = 没开始（参数不对或正在下）。
@@ -508,7 +550,14 @@ class ModelDownloader(QObject):
         if self._busy:
             self.error.emit("已经有一个下载在进行中了。")
             return False
-        if not str(url or "").strip():
+        raw_urls: list[str] = []
+        if isinstance(url, str):
+            raw_urls.append(url)
+        else:
+            raw_urls.extend(str(item) for item in url)
+        raw_urls.extend(str(item) for item in urls)
+        candidates = download_source_urls(raw_urls)
+        if not candidates:
             self.error.emit(
                 f"「{model_name}」还没有可用的下载地址 —— "
                 "请到发行版页面查看最新的下载说明。"
@@ -526,7 +575,7 @@ class ModelDownloader(QObject):
         self.model_name = str(model_name)
 
         task = _DownloadTask(
-            str(url),
+            tuple(candidates),
             str(model_name),
             base,
             self._signals,

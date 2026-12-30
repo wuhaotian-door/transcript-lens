@@ -64,6 +64,39 @@ class PartyLegacyReadOnlyError(RuntimeError):
     """旧版党建数据已完成迁入后，拒绝继续通过旧接口（``branch_id=None``）改写主档。"""
 
 
+class PartyMemberConflictError(ValueError):
+    """批量写入在锁内复核时发现目标学生冲突，整批零落盘。
+
+    ``conflict_student_ids`` 是全部冲突学生的裸学号元组（按输入顺序、已去重），
+    与界面勾选口径一致；``existing_student_ids`` 是当前支部名册中已存在的学号，
+    ``archived_student_ids`` 是主档中已归档的学号。继承 :class:`ValueError`
+    以兼容既有按 ``ValueError`` 捕获的调用方。
+    """
+
+    def __init__(
+        self,
+        conflict_student_ids: Iterable[str],
+        *,
+        existing_student_ids: Iterable[str] = (),
+        archived_student_ids: Iterable[str] = (),
+        branch_id: str = "",
+        message: str = "",
+    ) -> None:
+        self.conflict_student_ids = tuple(dict.fromkeys(str(sid) for sid in conflict_student_ids))
+        self.existing_student_ids = tuple(dict.fromkeys(str(sid) for sid in existing_student_ids))
+        self.archived_student_ids = tuple(dict.fromkeys(str(sid) for sid in archived_student_ids))
+        self.branch_id = branch_id or ""
+        if not message:
+            reasons = []
+            if self.existing_student_ids:
+                reasons.append(f"已在当前支部：{'、'.join(self.existing_student_ids)}")
+            if self.archived_student_ids:
+                reasons.append(f"已归档：{'、'.join(self.archived_student_ids)}")
+            suffix = f"（{'；'.join(reasons)}）" if reasons else ""
+            message = f"目标学生存在冲突{suffix}，整批未写入。"
+        super().__init__(message)
+
+
 @dataclass(frozen=True, repr=False)
 class PartyMember:
     student_id: str
@@ -89,6 +122,34 @@ class PartyBranch:
 
 
 @dataclass(frozen=True)
+class LegacyPartyRecord:
+    """旧版主档中待迁入党支部的一条党建记录。
+
+    ``legacy_pending_records`` 返回的列表与 ``PartyWorkspace.legacy_count`` 以及
+    实际迁移逻辑共用同一个选取函数，保证「提示条数 == 可查看的待迁入条目数」。
+    归档学生（``archived=True``）与缺少学号的旧记录（``missing_sid=True``）同样
+    出现在列表里并带标记，不再只计数却不展示。
+    """
+
+    key: str
+    student_id: str
+    name: str
+    class_name: str
+    stage: str
+    note: str = ""
+    year: str = ""
+    since: str = ""
+    updated_at: str = ""
+    archived: bool = False
+    missing_sid: bool = False
+
+    @property
+    def migratable(self) -> bool:
+        """能否直接迁入支部（缺少学号的记录须先补齐学号）。"""
+        return not self.missing_sid
+
+
+@dataclass(frozen=True)
 class PartyWorkspace:
     """党建页一次性读取的总览。``branches`` 为空时前端切到空状态页。"""
 
@@ -96,6 +157,7 @@ class PartyWorkspace:
     has_legacy_data: bool
     legacy_count: int
     legacy_missing_sid_count: int = 0
+    legacy_records: tuple[LegacyPartyRecord, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -108,6 +170,42 @@ class PartyMembership:
     stage: str
     year: str
     since: str
+
+
+@dataclass(frozen=True)
+class PartyOrgNode:
+    """党建多级组织树节点（基于 ``org_path`` 包含关系构建）。
+
+    * 纯上级分组节点：``branch`` 为 ``None``，前端只用于展开/收起，不可选中。
+    * 真实支部节点：``branch`` 为对应的 :class:`PartyBranch`，可选；若其同时挂载下级支部，
+      ``children`` 非空。
+    """
+
+    key: str
+    name: str
+    full_path: str
+    depth: int
+    parent_key: str = ""
+    branch: PartyBranch | None = None
+    marked_count: int = 0
+    branch_count: int = 0
+    children: tuple[PartyOrgNode, ...] = ()
+
+    @property
+    def is_branch(self) -> bool:
+        return self.branch is not None
+
+    @property
+    def is_group_only(self) -> bool:
+        return self.branch is None
+
+    @property
+    def has_children(self) -> bool:
+        return bool(self.children)
+
+    @property
+    def branch_id(self) -> str:
+        return self.branch.branch_id if self.branch is not None else ""
 
 
 @dataclass(frozen=True)
@@ -441,25 +539,79 @@ def _branch_member(key: str, entry: dict[str, str], row: dict[str, Any], branch_
     )
 
 
+def _legacy_pending_records(
+    store: CryptoStore | None,
+    username: str,
+    migrated_keys: set[str],
+) -> list[LegacyPartyRecord]:
+    """旧版主档中尚未迁入的党建记录**唯一真源**（含归档学生）。
+
+    * 只读主档（``recover=False``，不触发导入日志恢复），且按 ``strict=True`` 读取，
+      与迁入写入路径完全一致，避免「统计时算 1 条、迁入时 0 条」的口径漂移；
+    * 缺少学号（``name:`` 键）的记录同样保留在列表里并标记 ``missing_sid``，
+      保证数量与弹窗可见条目一致；
+    * 已处理过的 ``sid:`` 键（``migrated_keys``）不再计入，防止重复提示/复活。
+    """
+    rows = StudentStore(store=store, username=username).all_rows(strict=True, recover=False)
+    records: list[LegacyPartyRecord] = []
+    for row in rows:
+        stage = str(row.get("party_stage") or "")
+        if stage not in _STAGE_ORDER:
+            continue
+        key = _student_id_of(row.get("student_id"))
+        valid_sid = key.startswith("sid:") and bool(key[4:].strip())
+        if valid_sid and key in migrated_keys:
+            continue
+        records.append(
+            LegacyPartyRecord(
+                key=key,
+                student_id=_bare_student_id(key) if valid_sid else "",
+                name=str(row.get("name") or ""),
+                class_name=str(row.get("class_name") or ""),
+                stage=stage,
+                note=str(row.get("party_note") or ""),
+                year=str(row.get("party_year") or ""),
+                since=str(row.get("party_since") or ""),
+                updated_at=str(row.get("updated_at") or ""),
+                archived=bool(row.get("archived")),
+                missing_sid=not valid_sid,
+            )
+        )
+    records.sort(
+        key=lambda record: (
+            _STAGE_ORDER[record.stage],
+            record.class_name,
+            record.student_id,
+            record.name,
+            record.key,
+        )
+    )
+    return records
+
+
+def legacy_pending_records(
+    store: CryptoStore | None, username: str
+) -> tuple[LegacyPartyRecord, ...]:
+    """只读返回旧版主档中待迁入党支部的记录列表（与提示条数同源）。
+
+    旧版迁入全部完成后返回空元组；``load_party_workspace`` 的
+    ``legacy_records`` / ``legacy_count`` / ``legacy_missing_sid_count`` 均由本函数
+    的结果推导，调用方据此展示待迁入明细即可保证「提示条数 == 可见条数」。
+    """
+    payload = _read_branch_payload(store, username)
+    if payload["legacy_migrated"]:
+        return ()
+    return tuple(_legacy_pending_records(store, username, set(payload["migrated_legacy_keys"])))
+
+
 def _legacy_stats(
     store: CryptoStore | None,
     username: str,
     migrated_keys: set[str],
 ) -> tuple[int, int]:
     """统计尚未迁入的旧主档党建记录总数，以及其中缺少学号的记录数。"""
-    rows = StudentStore(store=store, username=username).rows(include_archived=True, recover=False)
-    pending_total = 0
-    missing_sid = 0
-    for row in rows:
-        if str(row.get("party_stage") or "") not in _STAGE_ORDER:
-            continue
-        key = _student_id_of(row.get("student_id"))
-        if not key.startswith("sid:") or not key[4:].strip():
-            pending_total += 1
-            missing_sid += 1
-        elif key not in migrated_keys:
-            pending_total += 1
-    return pending_total, missing_sid
+    records = _legacy_pending_records(store, username, migrated_keys)
+    return len(records), sum(1 for record in records if record.missing_sid)
 
 
 def _ensure_legacy_writable(store: CryptoStore | None, username: str) -> None:
@@ -494,34 +646,29 @@ def _migrate_legacy_into_branch(
       并保留 ``legacy_migrated=False`` 以便补齐学号后继续迁入；已处理过的 ``sid:`` 键记录到
       ``migrated_legacy_keys``，防止后续补迁时重复迁入或复活已删除成员。
     """
-    rows = StudentStore(store=store, username=username).all_rows(strict=True, recover=False)
     roster = payload["members"][branch_id]
     processed_keys: list[str] = list(payload.get("migrated_legacy_keys", []))
     processed_set = set(processed_keys)
     migrated_keys: list[str] = []
     skipped_existing = 0
     skipped_missing_sid = 0
-    for row in rows:
-        stage = str(row.get("party_stage") or "")
-        if stage not in _STAGE_ORDER:
-            continue
-        key = _student_id_of(row.get("student_id"))
-        if not key.startswith("sid:") or not key[4:].strip():
+    # 与 load_party_workspace / legacy_pending_records 共用同一选取口径
+    for record in _legacy_pending_records(store, username, processed_set):
+        if record.missing_sid:
             skipped_missing_sid += 1
             continue
-        if key in processed_set:
-            continue
+        key = record.key
         if key in roster:
             skipped_existing += 1
             processed_set.add(key)
             processed_keys.append(key)
             continue
         roster[key] = {
-            "stage": stage,
-            "note": _clean_text(row.get("party_note", "")),
-            "year": _clean_text(row.get("party_year", "")),
-            "since": _clean_text(row.get("party_since", "")),
-            "updated_at": _clean_text(row.get("updated_at", "")) or stamp,
+            "stage": record.stage,
+            "note": _clean_text(record.note),
+            "year": _clean_text(record.year),
+            "since": _clean_text(record.since),
+            "updated_at": _clean_text(record.updated_at) or stamp,
         }
         migrated_keys.append(key)
         processed_set.add(key)
@@ -703,15 +850,15 @@ def load_party_workspace(store: CryptoStore | None, username: str) -> PartyWorks
         )
         for branch_id, record in payload["branches"].items()  # 按建支部顺序（即粘贴顺序）
     )
-    if payload["legacy_migrated"]:
-        legacy, missing_sid = 0, 0
-    else:
-        legacy, missing_sid = _legacy_stats(store, username, set(payload["migrated_legacy_keys"]))
+    records: list[LegacyPartyRecord] = []
+    if not payload["legacy_migrated"]:
+        records = _legacy_pending_records(store, username, set(payload["migrated_legacy_keys"]))
     return PartyWorkspace(
         branches=branches,
-        has_legacy_data=legacy > 0,
-        legacy_count=legacy,
-        legacy_missing_sid_count=missing_sid,
+        has_legacy_data=bool(records),
+        legacy_count=len(records),
+        legacy_missing_sid_count=sum(1 for record in records if record.missing_sid),
+        legacy_records=tuple(records),
     )
 
 
@@ -783,8 +930,18 @@ def set_party_stage(
 def set_party_stage_bulk(
     store: CryptoStore | None, username: str, sids: Iterable[str], stage: str,
     *, note: str = "", year: str = "", since: str = "", branch_id: str | None = None,
+    reject_existing: bool = False, require_active: bool = False,
 ) -> list[PartyMember]:
-    """整批保存发展阶段；任一学号不存在、支部无效或字段非法时不落盘。"""
+    """整批保存发展阶段；任一学号不存在、支部无效或字段非法时不落盘。
+
+    ``reject_existing=True`` / ``require_active=True`` 仅用于指定 ``branch_id`` 的支部名册
+    写入：在 ``ROSTER_WRITE_LOCK`` 临界区内、落盘前以同一次严格主档读取原子完成
+    「目标学生非归档」与「当前支部名册中尚不存在」复核，任一冲突即整批零落盘并抛
+    :class:`PartyMemberConflictError`，避免界面预检与写入之间的覆盖窗口。旧版主档字段
+    路径（``branch_id=None``）不支持这两项约束，传入即抛 :class:`ValueError`。
+    """
+    if branch_id is None and (reject_existing or require_active):
+        raise ValueError("reject_existing / require_active 仅支持指定 branch_id 的党支部名册写入。")
     clean_stage = _validated_stage(stage)
     if branch_id is None:
         with ROSTER_WRITE_LOCK:
@@ -806,6 +963,10 @@ def set_party_stage_bulk(
             return []
         roster_rows = _require_students(store, username, keys)
         roster = payload["members"][branch_id]
+        _reject_bulk_conflicts(
+            roster_rows, keys, roster,
+            branch_id=branch_id, reject_existing=reject_existing, require_active=require_active,
+        )
         stamp = _now()
         changed = []
         for key in keys:
@@ -818,6 +979,38 @@ def set_party_stage_bulk(
             _write_branch_payload(store, username, payload)
             _audit(store, username, changed)
         return [_branch_member(key, roster[key], roster_rows[key], branch_id) for key in keys]
+
+
+def _reject_bulk_conflicts(
+    rows: dict[str, dict[str, Any]],
+    keys: list[str],
+    roster: dict[str, dict[str, str]],
+    *,
+    branch_id: str,
+    reject_existing: bool,
+    require_active: bool,
+) -> None:
+    """锁内统一复核：任一目标学生已归档或已在当前支部名册中即整批拒绝（不写盘、不记审计）。"""
+    existing: list[str] = []
+    archived: list[str] = []
+    conflicts: list[str] = []
+    for key in keys:
+        bare = _bare_student_id(key)
+        hit_existing = reject_existing and key in roster
+        hit_archived = require_active and bool(rows[key].get("archived"))
+        if hit_existing:
+            existing.append(bare)
+        if hit_archived:
+            archived.append(bare)
+        if hit_existing or hit_archived:
+            conflicts.append(bare)
+    if conflicts:
+        raise PartyMemberConflictError(
+            conflicts,
+            existing_student_ids=existing,
+            archived_student_ids=archived,
+            branch_id=branch_id,
+        )
 
 
 def clear_party_stage(
@@ -878,3 +1071,158 @@ def party_year_options(today: date | None = None) -> tuple[str, ...]:
     today = today or date.today()
     start = today.year - int(today.month < 9)
     return tuple(f"{year:04d}-{year + 1:04d}" for year in range(start, start - 8, -1))
+
+
+def split_org_path(org_path: str | None) -> tuple[str, ...]:
+    """把 ``org_path`` 拆成由顶向下的非空上级组织名称序列。"""
+    if not isinstance(org_path, str):
+        return ()
+    cleaned = _clean_text(org_path)
+    if not cleaned:
+        return ()
+    parts: list[str] = []
+    for raw in re.split(r"\s*/\s*", cleaned):
+        segment = _clean_text(raw)
+        if segment:
+            parts.append(segment)
+    return tuple(parts)
+
+
+@dataclass
+class _MutableOrgNode:
+    key: str
+    name: str
+    full_path: str
+    depth: int
+    parent_key: str
+    branch: PartyBranch | None = None
+    marked_count: int = 0
+    children: list[_MutableOrgNode] = field(default_factory=list)
+
+
+def _branch_marked_count(branch: PartyBranch) -> int:
+    return sum(int(branch.stage_counts.get(stage, 0)) for stage in PARTY_STAGES)
+
+
+def build_party_org_tree(branches: Iterable[PartyBranch]) -> tuple[PartyOrgNode, ...]:
+    """依据各支部的 ``org_path`` 包含关系构建多级党组织树，保持支部输入顺序。
+
+    * 同一 ``org_path`` 前缀自动合并到同一个上级分组节点；
+    * ``org_path`` 为空的孤立支部直接置于顶层（``depth=0``）；
+    * 若某真实支部的完整路径恰好也是另一支部的上级 ``org_path`` 前缀，
+      二者合并为同一节点（既可选又含子节点）；
+    * 不同上级下同名支部各自挂载在对应父节点下，保持独立 ``branch_id``。
+    """
+    roots: list[_MutableOrgNode] = []
+    nodes_by_path: dict[tuple[str, ...], _MutableOrgNode] = {}
+    used_keys: set[str] = set()
+
+    def _unique_key(prefix_tokens: tuple[str, ...], extra: str = "") -> str:
+        digest = hashlib.sha256("\x1f".join((*prefix_tokens, extra)).encode("utf-8")).hexdigest()[:16]
+        base = f"org_{digest}"
+        candidate, suffix = base, 1
+        while candidate in used_keys:
+            suffix += 1
+            candidate = f"{base}_{suffix}"
+        used_keys.add(candidate)
+        return candidate
+
+    def _ensure_node(
+        prefix_tokens: tuple[str, ...],
+        display_names: list[str],
+        parent: _MutableOrgNode | None,
+        depth: int,
+    ) -> _MutableOrgNode:
+        existing = nodes_by_path.get(prefix_tokens)
+        if existing is not None:
+            return existing
+        node = _MutableOrgNode(
+            key=_unique_key(prefix_tokens),
+            name=display_names[-1],
+            full_path=" / ".join(display_names),
+            depth=depth,
+            parent_key=parent.key if parent is not None else "",
+        )
+        nodes_by_path[prefix_tokens] = node
+        if parent is None:
+            roots.append(node)
+        else:
+            parent.children.append(node)
+        return node
+
+    for branch in branches:
+        branch_name = _clean_text(branch.name) or branch.name
+        ancestors = split_org_path(branch.org_path)
+        parent: _MutableOrgNode | None = None
+        prefix_tokens: list[str] = []
+        display_names: list[str] = []
+
+        for depth, seg in enumerate(ancestors):
+            prefix_tokens.append(_name_key(seg))
+            display_names.append(seg)
+            parent = _ensure_node(tuple(prefix_tokens), display_names, parent, depth)
+
+        leaf_depth = len(ancestors)
+        branch_tokens = tuple([*prefix_tokens, _name_key(branch_name)])
+        branch_display = [*display_names, branch_name]
+        existing = nodes_by_path.get(branch_tokens)
+        if existing is None:
+            node = _ensure_node(branch_tokens, branch_display, parent, leaf_depth)
+            node.branch = branch
+            node.marked_count = _branch_marked_count(branch)
+        elif existing.branch is None:
+            existing.branch = branch
+            existing.marked_count = _branch_marked_count(branch)
+        elif existing.branch.branch_id != branch.branch_id:
+            # 异常情况下出现同路径不同 branch_id，保留两个独立节点避免丢失数据
+            dup = _MutableOrgNode(
+                key=_unique_key(branch_tokens, branch.branch_id),
+                name=branch_name,
+                full_path=" / ".join(branch_display),
+                depth=leaf_depth,
+                parent_key=parent.key if parent is not None else "",
+                branch=branch,
+                marked_count=_branch_marked_count(branch),
+            )
+            if parent is None:
+                roots.append(dup)
+            else:
+                parent.children.append(dup)
+
+    def _freeze(node: _MutableOrgNode) -> tuple[PartyOrgNode, int]:
+        frozen_children: list[PartyOrgNode] = []
+        total_branches = 1 if node.branch is not None else 0
+        for child in node.children:
+            frozen_child, child_branches = _freeze(child)
+            frozen_children.append(frozen_child)
+            total_branches += child_branches
+        return (
+            PartyOrgNode(
+                key=node.key,
+                name=node.name,
+                full_path=node.full_path,
+                depth=node.depth,
+                parent_key=node.parent_key,
+                branch=node.branch,
+                marked_count=node.marked_count,
+                branch_count=total_branches,
+                children=tuple(frozen_children),
+            ),
+            total_branches,
+        )
+
+    return tuple(_freeze(root)[0] for root in roots)
+
+
+def flatten_party_org_tree(nodes: Iterable[PartyOrgNode]) -> tuple[PartyOrgNode, ...]:
+    """按深度优先前序展平组织树（保持同级原顺序）。"""
+    ordered: list[PartyOrgNode] = []
+
+    def _walk(items: Iterable[PartyOrgNode]) -> None:
+        for item in items:
+            ordered.append(item)
+            if item.children:
+                _walk(item.children)
+
+    _walk(nodes)
+    return tuple(ordered)
